@@ -134,6 +134,17 @@ public final class ATAChannel {
         buffer = []; bufferIndex = 0; pendingRead = nil; pendingWrite = nil; packetPhase = false
     }
 
+    /// Hardware reset line: besides `reset()`, clears the remaining task-file state, the
+    /// interrupt, the timing register and each drive's negotiated settings.
+    func hardReset() {
+        features = 0; control = 0; timing = 0
+        atapiRemaining = []; atapiChunk = 0
+        readMultiple = 1; writeMultiple = 1; writtenInBlock = 0
+        if interruptPending { interruptPending = false; onInterrupt?(false) }
+        for d in devices { d?.senseKey = 0; d?.asc = 0; d?.mediaChanged = true; d?.multipleCount = 16 }
+        reset()
+    }
+
     public func read(register: Int, width: Int) -> UInt32 {
         if register == 0 {
             var value: UInt32 = 0

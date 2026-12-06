@@ -10,6 +10,11 @@ public final class SCC85C30 {
         var receive: [UInt8] = []
         var transmitted: [UInt8] = []
     }
+
+    /// Hard reset: write registers, pointers and queued bytes are cleared on both channels.
+    public func reset() {
+        for c in channels { c.write = [UInt8](repeating: 0, count: 16); c.pointer = 0; c.receive = []; c.transmitted = [] }
+    }
     let channels = [Channel(), Channel()] // [A, B]
     public var onTransmit: ((Int, UInt8) -> Void)?
     /// Access histogram (diagnostics): "A R0", "B W5", "B data R" …

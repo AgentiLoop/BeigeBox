@@ -83,7 +83,21 @@ public final class Machine {
         heathrow.mesh.targets[id] = SCSICDROM(image: try BlockImage(url: image, readOnly: true))
     }
 
+    /// Set when the guest asks CUDA to reset the system (Restart); `run` then resets.
     public var resetRequested = false
+    /// System resets performed since power-on.
+    public private(set) var resetCount = 0
+
+    /// System reset, as when CUDA pulses the reset line: processor, bridge, Heathrow and its
+    /// cells, video and the CUDA transaction return to their power-on state. RAM contents,
+    /// PRAM, NVRAM, the clock and attached media are kept.
+    public func reset() {
+        resetRequested = false
+        resetCount += 1
+        cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset()
+        viaPhase = 0; videoBlank = false
+    }
+
     public private(set) var serialOutput: [UInt8] = []
 
     /// Run up to `count` instructions; throws on emulator-level stops.
@@ -108,6 +122,7 @@ public final class Machine {
                 if channel.interruptRaised { channel.interruptRaised = false; heathrow.setInterrupt(index, true, edge: true); heathrow.setInterrupt(index, false) }
             }
             updateInterrupts()
+            if resetRequested { reset() }
         }
     }
 

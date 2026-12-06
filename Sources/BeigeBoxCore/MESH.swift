@@ -143,6 +143,19 @@ public final class MESH {
 
     public init() {}
 
+    /// Hard reset: registers return to their startup values and the bus is released.
+    /// Attached targets stay attached.
+    public func reset() {
+        busFree()
+        count = 0; fifo = []; sequence = 0
+        exception = 0; error = 0; intrMask = 0; interrupt = 0
+        sourceID = 7; destID = 0; syncParams = 2; selTimeout = 25
+        resetAsserted = false
+        commandBytes = []; dataOutBuffer = []; statusByte = 0
+        reqLowReads = 0; pendingDMAOut = []
+        updateIRQ()
+    }
+
     public func read(_ register: Int) -> UInt8 {
         switch register {
         case 0: return UInt8(count & 0xFF)

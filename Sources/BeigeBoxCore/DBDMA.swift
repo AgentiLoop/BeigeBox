@@ -22,6 +22,12 @@ public final class DBDMAChannel {
         guard let rate = bytesPerInstruction, status & 0x0400 != 0 else { return }
         credit = min(credit + rate * Double(instructions), 65536)
     }
+
+    /// Hard reset: the channel stops and its registers clear. Device wiring and pacing are kept.
+    public func reset() {
+        status = 0; commandPointer = 0; interruptSelect = 0; branchSelect = 0; waitSelect = 0
+        interruptRaised = false; credit = 0; waitingNext = nil
+    }
     private var waitingNext: UInt32? = nil
     /// Device side: called for OUTPUT commands with the bytes read from memory.
     public var output: (([UInt8]) -> Void)?

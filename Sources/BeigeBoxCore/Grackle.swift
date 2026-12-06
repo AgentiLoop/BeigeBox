@@ -28,7 +28,15 @@ public final class Grackle: MemoryMappedDevice {
     private var implemented = [Bool](repeating: false, count: 256)
     private var writeOneClears = Set<Int>()
 
-    public init() {
+    public init() { reset() }
+
+    /// Hard reset: every register returns to its reset value; PCI functions stay attached.
+    public func reset() {
+        configurationAddress = 0
+        processorInterfaceConfiguration1 = 0xFF10_0010
+        processorInterfaceConfiguration2 = 0x000C_060C
+        powerAndDriverConfiguration = 0xCD00_0000
+        file = [UInt8](repeating: 0, count: 256)
         func define(_ offset: Int, reset: UInt32, mask: UInt32, bytes: Int = 4) {
             for lane in 0..<bytes {
                 file[offset + lane] = UInt8(truncatingIfNeeded: reset >> (lane * 8))

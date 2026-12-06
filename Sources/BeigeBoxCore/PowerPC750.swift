@@ -81,6 +81,29 @@ public final class PowerPC750 {
     public init(bus: MemoryBus) { self.bus = bus }
 
     var fetchPage: UInt32 = 1 // never page-aligned: invalid
+
+    /// Hard reset: registers return to their power-on values and execution restarts at the
+    /// 0xFFF00100 vector. `retired` and the diagnostic counters keep counting.
+    public func reset() {
+        gpr = [UInt32](repeating: 0, count: 32)
+        fpr = [UInt64](repeating: 0, count: 32)
+        pc = 0xFFF0_0100
+        cr = 0; xer = 0; lr = 0; ctr = 0; fpscr = 0
+        msr = Self.msrIP
+        timeBase = 0; decrementer = 0xFFFF_FFFF; tbPhase = 0
+        dsisr = 0; dar = 0; sdr1 = 0; srr0 = 0; srr1 = 0
+        sprg = [0, 0, 0, 0]; ear = 0
+        hid0 = 0; hid1 = 0; iabr = 0; dabr = 0; l2cr = 0; ictc = 0
+        thrm = [0, 0, 0]
+        performance = [UInt32](repeating: 0, count: 8)
+        ibat = [UInt32](repeating: 0, count: 8)
+        dbat = [UInt32](repeating: 0, count: 8)
+        segments = [UInt32](repeating: 0, count: 16)
+        externalInterrupt = false; decrementerPending = false
+        reservation = nil
+        flushTLB()
+    }
+
     var fetchBase: UnsafeMutablePointer<UInt8>? = nil
 
     func flushTLB() {

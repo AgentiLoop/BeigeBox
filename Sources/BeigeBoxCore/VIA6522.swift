@@ -32,6 +32,16 @@ public final class VIA6522: MemoryMappedDevice {
     private var timer1Armed = false
     private var timer2Armed = false
 
+
+    /// Hard reset: registers, timers and flags return to this model's startup state.
+    /// Input pin levels belong to the attached peripherals and are left alone.
+    public func reset() {
+        outputA = 0; outputB = 0; directionA = 0; directionB = 0
+        interruptFlags = 0; interruptEnable = 0; auxiliary = 0; shiftRegister = 0
+        timer1Latch = 0; timer1 = 0; timer2Low = 0; timer2 = 0
+        timer1Running = false; timer2Running = false; timer1Armed = false; timer2Armed = false
+    }
+
     public init() {}
 
     public func read(offset: UInt32, width: Int) throws -> UInt32 {

@@ -44,6 +44,21 @@ public final class Cuda {
         // Default PRAM signature-free: Mac OS rebuilds it on first boot.
     }
 
+    /// System reset as CUDA sees it: the transaction in progress and everything queued for
+    /// the host are dropped and the ADB devices return to their default addresses. CUDA
+    /// itself keeps running, so PRAM, the clock and the I²C devices are untouched.
+    public func reset() {
+        state = .idle
+        incoming = []; outgoing = []; outgoingIndex = 0; queue = []; events = []
+        lastPortB = 0xFF
+        autopoll = false; oneSecondMode = 0; secondTimer = 0; pollTimer = 0; settle = nil
+        adb = ADBBus()
+        inputLock.lock()
+        hostKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; mouseButton = false
+        inputLock.unlock()
+        via.inputB = 0xFF
+    }
+
     private var treqAsserted: Bool { via.inputB & Self.treq == 0 }
     private func setTREQ(_ asserted: Bool) {
         via.inputB = asserted ? via.inputB & ~Self.treq : via.inputB | Self.treq

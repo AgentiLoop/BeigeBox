@@ -36,6 +36,21 @@ public final class Heathrow: MemoryMappedDevice {
     /// Sound codec revision reported in the status register (model choice).
     static let codecRevision: UInt32 = 3
 
+
+    /// Hard reset: PCI configuration, the interrupt controller, feature control and every
+    /// cell return to their startup state. NVRAM contents and attached media are kept.
+    public func reset() {
+        baseAddress = 0; command = 0; interruptLine = 0; latencyTimer = 0; cacheLineSize = 0
+        via.reset(); scc.reset(); mesh.reset()
+        for channel in dbdma { channel.reset() }
+        for channel in ide { channel.hardReset() }
+        interruptEvents = [0, 0]; interruptEnables = [0, 0]; interruptLevels = [0, 0]
+        outputLatch = false; previousActive = [0, 0]
+        featureControl = [0, 0, 0, 0]
+        soundRegisters = [UInt32](repeating: 0, count: 16)
+        scratch = [:]
+    }
+
     public init() {}
 
     public func read(offset: UInt32, width: Int) throws -> UInt32 {

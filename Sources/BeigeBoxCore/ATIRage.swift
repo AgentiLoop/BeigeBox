@@ -74,6 +74,19 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     public init() {
         vram = .allocate(capacity: Self.vramSize)
         vram.initialize(repeating: 0, count: Self.vramSize)
+        reset()
+    }
+
+    /// Hard reset: configuration space and chip registers return to their startup values, so
+    /// the display is off until firmware programs it again. VRAM contents are kept.
+    public func reset() {
+        registers = [UInt32](repeating: 0, count: 256)
+        pll = [UInt8](repeating: 0, count: 64)
+        block1 = [UInt8](repeating: 0, count: 1024)
+        palette = [UInt8](repeating: 0, count: 768)
+        dacWriteIndex = 0; dacWriteComponent = 0; dacReadIndex = 0; dacReadComponent = 0; dacMask = 0xFF
+        memoryBase = 0; ioBase = 0; command = 0; romBase = 0
+        configMisc = [UInt8](repeating: 0, count: 256)
         registers[0xB0 / 4] = 0x0000_0003           // MEM_CNTL: 4 MiB
         registers[0xE0 / 4] = 0x9A00_4755           // CONFIG_CHIP_ID: GT-B rev 0x9A
         registers[0xE4 / 4] = 0x0000_0207           // CONFIG_STAT0: PCI bus, SGRAM (model choice)

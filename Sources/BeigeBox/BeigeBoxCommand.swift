@@ -123,7 +123,7 @@ struct BeigeBoxCommand {
                 var done = 0
                 // Health log: one line per 100M instructions. A guest whose 60 Hz Ticks stopped, or
                 // whose sampled PC never left one 256-byte page, is flagged "LOOP?" with diagnostics.
-                var lastTicks: UInt32 = 0, pages: [UInt32: Int] = [:], flagged = false
+                var lastTicks: UInt32 = 0, pages: [UInt32: Int] = [:], flagged = false, resets = 0
                 func log(_ text: String) { print("[\(Date())] \(text)"); fflush(stdout) }
                 log("START live display, budget \(budget) instructions")
                 while done < budget && !shared.stop {
@@ -133,6 +133,7 @@ struct BeigeBoxCommand {
                         break
                     }
                     done += 2_000_000
+                    if m.resetCount != resets { resets = m.resetCount; lastTicks = 0; log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far") }
                     shared.publish(m.video.snapshot())
                     shared.status = "\(m.cpu.retired / 1_000_000)M instructions"
                     let c = m.cpu

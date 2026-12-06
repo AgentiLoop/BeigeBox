@@ -22,7 +22,7 @@ struct BeigeBoxCommand {
             print("""
             BeigeBox — original Swift Beige Power Macintosh G3 emulator (bring-up stage)
             Usage: BeigeBox --rom PATH [--steps N] [--ram-mib N] [--trace N] [--survey]
-              --steps N    bounded execution budget, default 1000000 (1...100000000)
+              --steps N    bounded execution budget, default 1000000 (1...100000000000000)
               --ram-mib N  zero-filled RAM, default 64 (1...768)
               --trace N    print first N attempted instructions, default 0 (0...10000)
               --cdrom PATH CD image (2048-byte sectors) on IDE channel 1 master (--cdrom-channel N)
@@ -80,7 +80,7 @@ struct BeigeBoxCommand {
             }
             return value
         }
-        let steps = try number("--steps", default: 1_000_000, range: 1...100_000_000_000)
+        let steps = try number("--steps", default: 1_000_000, range: 1...100_000_000_000_000)
         let ramMiB = try number("--ram-mib", default: 64, range: 1...768)
         let trace = try number("--trace", default: 0, range: 0...100_000_000)
         let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)

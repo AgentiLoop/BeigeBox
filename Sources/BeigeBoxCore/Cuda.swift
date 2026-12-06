@@ -55,12 +55,26 @@ public final class Cuda {
         events.append((total, action))
     }
 
+    /// Instructions for which the bus has been quiet: idle, TIP negated, and the host has
+    /// collected the last shift interrupt (VIA IFR bit 2 clear).
+    private var quiet = 0
+
     public func tick(_ instructions: Int) {
         if !events.isEmpty {
+            quiet = 0
             for k in events.indices { events[k].delay -= instructions }
             while let first = events.first, first.delay <= 0 { events.removeFirst(); first.action() }
-        } else if state == .idle && !queue.isEmpty && via.portBValue & Self.tip != 0 {
-            beginSend(queue.removeFirst())
+        } else if state == .idle && via.portBValue & Self.tip != 0 && via.interruptFlags & 0x04 == 0 {
+            // A new packet's attention byte raises the same VIA flag as the last byte of the
+            // previous transfer, and the host acknowledges both with one read: offered too
+            // early, the packet is never collected and all later input queues behind it.
+            // So CUDA offers a packet only once the host has collected the previous shift
+            // interrupt and the bus has then stayed quiet for about 3 ms. The gap length is
+            // a model choice, not a measured CUDA timing.
+            quiet += instructions
+            if quiet >= instructionsPerSecond / 300 && !queue.isEmpty { quiet = 0; beginSend(queue.removeFirst()) }
+        } else {
+            quiet = 0
         }
         if oneSecondMode != 0 {
             secondTimer += instructions

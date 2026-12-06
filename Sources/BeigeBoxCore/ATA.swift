@@ -14,6 +14,17 @@ public final class BlockImage {
         size = try handle.seekToEnd()
     }
 
+    /// Create a blank (all-zero, sparse) image file of `mebibytes` MiB. Never overwrites.
+    public static func createBlank(url: URL, mebibytes: Int) throws {
+        guard !FileManager.default.fileExists(atPath: url.path),
+              FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw EmulationError.configuration("Cannot create disk image at \(url.path)")
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(mebibytes) << 20)
+        try handle.close()
+    }
+
     public func read(_ offset: UInt64, _ count: Int) -> [UInt8] {
         guard offset < size else { return [UInt8](repeating: 0, count: count) }
         try? handle.seek(toOffset: offset)
@@ -98,6 +109,8 @@ public final class ATAChannel {
     var atapiRemaining: [UInt8] = []
     var atapiChunk = 0
     public var timing: UInt32 = 0
+    /// Commands received, by opcode (diagnostics only).
+    public private(set) var commandCounts: [UInt8: Int] = [:]
 
     public init() {}
 
@@ -188,6 +201,7 @@ public final class ATAChannel {
 
     private func command(_ op: UInt8) {
         guard let d = device else { return }
+        commandCounts[op, default: 0] += 1
         error = 0
         if d.kind == .cdrom && ![0xA0, 0xA1, 0x08, 0x90, 0xEF, 0xE5, 0x00].contains(op) {
             if op == 0xEC { setSignature(d); fail(0x04); return } // ATAPI aborts IDENTIFY DEVICE
@@ -201,6 +215,7 @@ public final class ATAChannel {
             nextReadBlock(d, multiple: op == 0xC4 ? d.multipleCount : 1)
         case 0x30, 0x31, 0xC5, 0xCA:
             pendingWrite = (lba, count == 0 ? 256 : Int(count))
+            writeMultiple = op == 0xC5 ? d.multipleCount : 1; writtenInBlock = 0
             buffer = []; bufferIndex = 0
             status[selected] = 0x58 // DRQ for first block (no interrupt before first data on PIO out)
         case 0x40, 0x41, 0x10, 0x70, 0x91, 0xE0, 0xE1, 0xE2, 0xE3, 0xE6, 0xE7, 0xEA, 0xEF, 0x00:
@@ -226,7 +241,8 @@ public final class ATAChannel {
     }
 
     private func nextReadBlock(_ d: ATADevice, multiple: Int) {
-        guard let pending = pendingRead, pending.sectors > 0 else { pendingRead = nil; return }
+        // Last block read: the transfer is over, DRQ drops (no further interrupt).
+        guard let pending = pendingRead, pending.sectors > 0 else { pendingRead = nil; status[selected] = 0x50; return }
         let n = min(multiple, pending.sectors)
         guard pending.lba + UInt64(n) <= d.sectorCount else { pendingRead = nil; fail(0x10); return }
         let data = d.image.read(pending.lba * 512, n * 512)
@@ -237,6 +253,8 @@ public final class ATAChannel {
         provide(data)
     }
     private var readMultiple = 1
+    /// Sectors per interrupt on the current write (WRITE MULTIPLE block size, else 1).
+    private var writeMultiple = 1, writtenInBlock = 0
 
     func readDataWord() -> UInt16 {
         guard bufferIndex + 1 < buffer.count else { return 0 }
@@ -251,12 +269,14 @@ public final class ATAChannel {
         buffer.append(UInt8(word & 0xFF)); buffer.append(UInt8(word >> 8))
         if packetPhase && buffer.count >= 12 { packetPhase = false; packet(Array(buffer.prefix(12))); return }
         if let pending = pendingWrite, buffer.count >= 512, let d = device {
+            guard pending.lba < d.sectorCount else { pendingWrite = nil; buffer = []; fail(0x10); return }
             d.image.write(pending.lba * 512, Array(buffer.prefix(512)))
             buffer = []
             pendingWrite = pending.sectors > 1 ? (pending.lba + 1, pending.sectors - 1) : nil
             setLBA(pending.lba)
             status[selected] = pendingWrite == nil ? 0x50 : 0x58
-            raise()
+            writtenInBlock += 1
+            if pendingWrite == nil || writtenInBlock >= writeMultiple { writtenInBlock = 0; raise() }
         }
     }
 

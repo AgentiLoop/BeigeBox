@@ -13,7 +13,7 @@ extension Machine {
         }
         lines.append("DIAG DBDMA: " + dma.joined(separator: " | "))
         var ide: [String] = []
-        for (k, c) in h.ide.enumerated() { ide.append("ch\(k) status \(c.status) irq \(c.interruptPending)") }
+        for (k, c) in h.ide.enumerated() { ide.append("ch\(k) status \(c.status) irq \(c.interruptPending) commands " + c.commandCounts.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " ")) }
         lines.append("DIAG IDE: " + ide.joined(separator: " | "))
         var scc: [String] = []
         for (k, c) in h.scc.channels.enumerated() {

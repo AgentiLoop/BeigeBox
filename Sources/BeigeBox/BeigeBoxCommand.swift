@@ -27,7 +27,9 @@ struct BeigeBoxCommand {
               --trace N    print first N attempted instructions, default 0 (0...10000)
               --cdrom PATH CD image (2048-byte sectors) on IDE channel 1 master (--cdrom-channel N)
               --scsi-cdrom PATH CD image as a SCSI CD-ROM (ID 3) on the MESH bus
-              --disk PATH  hard-disk image on IDE channel 0 master
+              --disk PATH  hard-disk image on IDE channel 0 master (writable)
+              --new-disk-mib N  with --disk: if PATH does not exist, create a blank N MiB image
+                           there first (16...8192); an existing image is never overwritten
               --display    open a live Metal window showing the emulated ATI display; click it to
                            capture mouse and keyboard, Escape releases the pointer to the host
               --survey     log unmapped accesses instead of stopping (reads = all ones,
@@ -63,7 +65,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--cdrom-channel", "--scsi-cdrom"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -90,8 +92,16 @@ struct BeigeBoxCommand {
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024)
         if let disk = options["--disk"] {
-            try machine.attach(.disk, image: URL(fileURLWithPath: (disk as NSString).expandingTildeInPath), channel: 0)
+            let image = URL(fileURLWithPath: (disk as NSString).expandingTildeInPath)
+            if options["--new-disk-mib"] != nil && !FileManager.default.fileExists(atPath: image.path) {
+                let size = try number("--new-disk-mib", default: 0, range: 16...8192)
+                try BlockImage.createBlank(url: image, mebibytes: size)
+                print("Created blank \(size) MiB disk image \(image.path)")
+            }
+            try machine.attach(.disk, image: image, channel: 0)
             print("IDE0 master: disk \(disk)")
+        } else if options["--new-disk-mib"] != nil {
+            throw EmulationError.configuration("--new-disk-mib requires --disk PATH")
         }
         if let cd = options["--scsi-cdrom"] {
             try machine.attachSCSICDROM(image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath))
@@ -148,6 +158,9 @@ struct BeigeBoxCommand {
             machine.cuda.trace = { ring.add("[\(cpu.retired)] \($0)") }
         }
         let sampleFrom = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SAMPLE_FROM"] ?? "") ?? .max
+        let scriptAt = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT_AT"] ?? "") ?? .max // TEMP-SCRIPT
+        let script = ((try? String(contentsOfFile: ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT"] ?? "", encoding: .utf8)) ?? "").split(separator: "\n").map { $0.split(separator: " ").map(String.init) }.filter { !$0.isEmpty }
+        var scriptPC = 0, scriptWait: UInt64 = 0, scriptButton = false
         var samples: [UInt32: Int] = [:]
         var ppcSamples: [UInt32: Int] = [:]
         if let from = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SCC_TRACE"] ?? "") {
@@ -203,6 +216,26 @@ struct BeigeBoxCommand {
                 }
                 if diagEvery > 0 && cpu.retired % diagEvery == 0 {
                     print("PROGRESS \(cpu.retired / 1_000_000)M sccB_R0 \(machine.heathrow.scc.stats["B R0", default: 0]) CDBs \(machine.heathrow.mesh.cdbCount) cudaPackets \(machine.cuda.packetCount) ticks \((try? bus.read(0x16A)) ?? 0) irq500 \(cpu.exceptionCounts[0x500, default: 0]) pc \(hex(cpu.pc))")
+                }
+                if cpu.retired >= scriptAt && cpu.retired % 400_000 == 0 && scriptPC < script.count && cpu.retired >= scriptWait { // TEMP-SCRIPT
+                    let c = script[scriptPC]
+                    switch c[0] {
+                    case "wait": scriptWait = cpu.retired + (UInt64(c[1]) ?? 1) * 1_000_000; scriptPC += 1
+                    case "moveto":
+                        let v = Int(cpu.peek(0x830, width: 2) ?? 0), h = Int(cpu.peek(0x832, width: 2) ?? 0)
+                        let dx = (Int(c[1]) ?? 0) - h, dy = (Int(c[2]) ?? 0) - v
+                        if abs(dx) <= 1 && abs(dy) <= 1 { scriptPC += 1 } else {
+                            func s(_ d: Int) -> Int { abs(d) > 40 ? (d > 0 ? 8 : -8) : abs(d) > 6 ? (d > 0 ? 3 : -3) : d.signum() }
+                            machine.cuda.mouse(dx: s(dx), dy: s(dy), button: scriptButton)
+                        }
+                        scriptWait = cpu.retired + 800_000
+                    case "down", "up": scriptButton = c[0] == "down"; machine.cuda.mouse(dx: 0, dy: 0, button: scriptButton); scriptPC += 1; scriptWait = cpu.retired + 3_000_000
+                    case "keydown", "keyup": machine.cuda.key(UInt8(c[1], radix: 16) ?? 0, down: c[0] == "keydown"); scriptPC += 1; scriptWait = cpu.retired + 2_000_000
+                    case "snap":
+                        print("SCRIPT snap \(c[1]) at \(cpu.retired / 1_000_000)M mouse v\(cpu.peek(0x830, width: 2) ?? 0) h\(cpu.peek(0x832, width: 2) ?? 0) IDE " + machine.heathrow.ide[0].commandCounts.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " "))
+                        screenshot(machine, c[1]); fflush(stdout); scriptPC += 1
+                    default: scriptPC += 1
+                    }
                 }
                 if cpu.retired >= sampleFrom && cpu.retired & 1023 == 0 {
                     if cpu.pc >> 24 == 0x68 { samples[cpu.gpr[24], default: 0] += 1 } else { ppcSamples[cpu.pc & ~0xFF, default: 0] += 1 }

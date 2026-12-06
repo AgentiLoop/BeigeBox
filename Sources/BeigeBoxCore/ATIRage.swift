@@ -333,6 +333,41 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
                 out[o] = b; out[o + 1] = g; out[o + 2] = r; out[o + 3] = 255
             }
         }
+        drawCursor(into: &out, width: width, height: height)
         return (width, height, out)
+    }
+
+    /// Hardware cursor registers: GEN_TEST_CNTL(0xD0) bit 7 enables it; CUR_CLR0/1(0x60/0x64)
+    /// hold RGB in bits 31–8; CUR_OFFSET(0x68) is the image address in 8-byte units;
+    /// CUR_HORZ_VERT_POSN(0x6C) and CUR_HORZ_VERT_OFF(0x70) hold X in the low half, Y in the high.
+    var cursorRegisters: [UInt32] { [0xD0, 0x60, 0x64, 0x68, 0x6C, 0x70].map { registers[$0 / 4] } }
+
+    /// Overlay the 64×64 hardware cursor: 2 bits per pixel, 16 bytes per row, leftmost pixel
+    /// in the low bits of each byte. Codes: 0 = CUR_CLR0, 1 = CUR_CLR1, 2 = transparent,
+    /// 3 = complement of the screen pixel. The OFF register skips leading columns/rows.
+    private func drawCursor(into out: inout [UInt8], width: Int, height: Int) {
+        guard registers[0xD0 / 4] & 0x80 != 0 else { return }
+        let base = Int(registers[0x68 / 4] & 0xF_FFFF) * 8
+        let position = registers[0x6C / 4], offset = registers[0x70 / 4]
+        let left = Int(position & 0x7FF), top = Int((position >> 16) & 0x7FF)
+        let skipX = Int(offset & 0x3F), skipY = Int((offset >> 16) & 0x3F)
+        let colors = [registers[0x60 / 4], registers[0x64 / 4]]
+        for row in 0..<(64 - skipY) where top + row < height {
+            for column in skipX..<64 {
+                let x = left + column - skipX
+                guard x < width else { break }
+                let a = base + row * 16 + column / 4
+                guard a < Self.vramSize else { return }
+                let code = Int(vram[a] >> UInt8((column & 3) * 2)) & 3
+                let o = ((top + row) * width + x) * 4
+                switch code {
+                case 2: continue
+                case 3: out[o] = ~out[o]; out[o + 1] = ~out[o + 1]; out[o + 2] = ~out[o + 2]
+                default:
+                    let c = colors[code]
+                    out[o] = UInt8((c >> 8) & 0xFF); out[o + 1] = UInt8((c >> 16) & 0xFF); out[o + 2] = UInt8(c >> 24)
+                }
+            }
+        }
     }
 }

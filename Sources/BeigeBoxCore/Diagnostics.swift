@@ -23,6 +23,7 @@ extension Machine {
         lines.append("DIAG SCC stats: " + h.scc.stats.sorted { $0.value > $1.value }.map { "\($0.key)x\($0.value)" }.joined(separator: " "))
         lines.append("DIAG Heathrow: output latch \(h.outputLatch) previousActive \(hex(h.previousActive[0]))/\(hex(h.previousActive[1]))")
         lines.append("DIAG ATI: CRTC_INT_CNTL \(hex(video.registers[0x18 / 4])) low-byte writes \(video.intControlWrites)")
+        lines.append("DIAG ATI cursor: GEN_TEST_CNTL/CLR0/CLR1/OFFSET/POSN/OFF " + video.cursorRegisters.map { hex($0) }.joined(separator: " "))
         var detail: [String] = []
         for (key, n) in h.unmodeledDetail.sorted(by: { $0.value > $1.value }).prefix(20) {
             let offset = key & 0x7FFF_FFFF

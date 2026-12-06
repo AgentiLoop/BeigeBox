@@ -20,7 +20,7 @@ final class DeviceTests: XCTestCase {
         try bridge.write(offset: 0x1FFFFC, width: 4, value: UInt32(0x80000008).byteSwapped)
         XCTAssertEqual(try bridge.read(offset: 0, width: 4), UInt32(0x80000008).byteSwapped)
         XCTAssertEqual(try bridge.read(offset: 0x2FFFFC, width: 4), 0x40000006)
-        try bridge.write(offset: 0, width: 4, value: UInt32(0x80000070).byteSwapped)
+        try bridge.write(offset: 0, width: 4, value: UInt32(0x80000074).byteSwapped)
         XCTAssertThrowsError(try bridge.read(offset: 0x200000, width: 4))
         try bridge.write(offset: 0, width: 4, value: UInt32(0x80000800).byteSwapped)
         XCTAssertThrowsError(try bridge.read(offset: 0x200000, width: 4))
@@ -118,6 +118,79 @@ final class DeviceTests: XCTestCase {
         // Firmware then removes the disabled-L2 flush request.
         try bus.write(0xFEE00000, value: UInt32(0x020C060C).byteSwapped)
         XCTAssertEqual(bridge.processorInterfaceConfiguration2, 0x020C060C)
+    }
+
+    func testPowerDriverResetAndReadLanes() throws {
+        let bridge = Grackle()
+        try selectPICR(bridge, 0x70)
+        XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0x000000CD)
+        for lane in 0..<4 {
+            XCTAssertEqual(try bridge.read(offset: 0x200000 + UInt32(lane), width: 1), lane == 3 ? 0xCD : 0)
+        }
+        XCTAssertEqual(try bridge.read(offset: 0x200000, width: 2), 0)
+        XCTAssertEqual(try bridge.read(offset: 0x200002, width: 2), 0x00CD)
+        XCTAssertEqual(try bridge.read(offset: 0x2FFFFC, width: 4), 0x000000CD)
+    }
+
+    func testPowerDriverPartialWritesAndReservedBits() throws {
+        let bridge = Grackle()
+        try selectPICR(bridge, 0x70)
+        try bridge.write(offset: 0x200000, width: 1, value: 0x7F)
+        try bridge.write(offset: 0x200001, width: 1, value: 0xFF)
+        try bridge.write(offset: 0x200002, width: 1, value: 0xFF)
+        try bridge.write(offset: 0x200003, width: 1, value: 0x11)
+        XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0x3FFE0111)
+        try bridge.write(offset: 0x200000, width: 2, value: 0x4001)
+        XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0x00000111)
+        try bridge.write(offset: 0x200002, width: 2, value: 0xFE10)
+        XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0x00000010)
+        try bridge.write(offset: 0x2FFFFC, width: 4, value: 0x7FFFFFCD)
+        XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0x3FFE01CD)
+    }
+
+    func testPowerEnableAndInvalidWritesAreAtomic() throws {
+        let bridge = Grackle()
+        try selectPICR(bridge, 0x70)
+        for (offset, width, value) in [(UInt32(0x200000), 1, UInt32(0x80)),
+                                      (0x200000, 2, 0x80FF), (0x200000, 4, 0xFFFF0111),
+                                      (0x200003, 1, 0xEC), (0x200002, 2, 0x0100),
+                                      (0x200000, 4, 0), (0x200001, 2, 0), (0x200000, 3, 0)] {
+            XCTAssertThrowsError(try bridge.write(offset: offset, width: width, value: value))
+            XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0x000000CD)
+        }
+    }
+
+    func testOutputDriverAllEncodings() throws {
+        let bridge = Grackle()
+        try selectPICR(bridge, 0x70)
+        for value: UInt32 in 0...255 {
+            let before = try bridge.read(offset: 0x200000, width: 4)
+            if value & 0x11 == 0 {
+                XCTAssertThrowsError(try bridge.write(offset: 0x200003, width: 1, value: value))
+                XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), before)
+            } else {
+                try bridge.write(offset: 0x200003, width: 1, value: value)
+                XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), value)
+            }
+        }
+    }
+
+    func testPowerDriverROMSequenceThroughCPU() throws {
+        let bus = try MemoryBus(ramSize: 4096, rom: [UInt8](repeating: 0, count: MemoryBus.romSize))
+        let bridge = Grackle()
+        try bus.map(base: Grackle.base, size: Grackle.size, device: bridge)
+        let cpu = PowerPC750(bus: bus)
+        cpu.pc = 0
+        cpu.gpr[4] = 0x80000070
+        cpu.gpr[5] = 0x11FFFFFF
+        cpu.gpr[16] = 0xFEC00000; cpu.gpr[17] = 0xFEE00000
+        // stwbrx; lwbrx; and r3,r3,r5; oris r3,r3,0x1100; stwbrx
+        let words: [UInt32] = [0x7C80852C, 0x7C608C2C, 0x7C632838, 0x64631100, 0x7C608D2C]
+        for (index, word) in words.enumerated() { try bus.write(UInt32(index * 4), value: word) }
+        for _ in words { try cpu.step() }
+        XCTAssertEqual(cpu.gpr[3], 0x11000000)
+        XCTAssertEqual(try bus.read(0xFEE00000), 0x00000011)
+        XCTAssertEqual(cpu.retired, 5)
     }
 
     func testMMIOBoundariesAndOverlaps() throws {

@@ -29,8 +29,12 @@ public protocol MemoryMappedDevice: AnyObject {
 public final class MemoryBus {
     public static let romBase: UInt32 = 0xFFC0_0000
     public static let romSize = 4 * 1024 * 1024
-    public private(set) var ram: [UInt8]
+    /// RAM contents (copy; use `ramPointer` for fast access).
+    public var ram: [UInt8] { Array(UnsafeBufferPointer(start: ramPointer, count: ramSize)) }
+    public let ramPointer: UnsafeMutablePointer<UInt8>
+    public let ramSize: Int
     public let rom: [UInt8]
+    let romPointer: UnsafeMutablePointer<UInt8>
     public private(set) var writeGeneration: UInt64 = 0
     /// Count of (ignored) processor writes into ROM space.
     public private(set) var romWrites: UInt64 = 0
@@ -53,13 +57,42 @@ public final class MemoryBus {
         guard rom.count == Self.romSize else {
             throw EmulationError.configuration("Expected a 4 MiB Beige G3 ROM; got \(rom.count) bytes")
         }
-        self.ram = [UInt8](repeating: 0, count: ramSize)
+        self.ramSize = ramSize
+        ramPointer = .allocate(capacity: ramSize)
+        ramPointer.initialize(repeating: 0, count: ramSize)
         self.rom = rom
+        romPointer = .allocate(capacity: rom.count)
+        romPointer.initialize(from: rom, count: rom.count)
+    }
+
+    deinit { ramPointer.deallocate(); romPointer.deallocate() }
+
+    @inline(__always) static func load(_ p: UnsafeMutablePointer<UInt8>, _ width: Int) -> UInt32 {
+        switch width {
+        case 4: return UInt32(bigEndian: UnsafeRawPointer(p).loadUnaligned(as: UInt32.self))
+        case 2: return UInt32(UInt16(bigEndian: UnsafeRawPointer(p).loadUnaligned(as: UInt16.self)))
+        default: return UInt32(p.pointee)
+        }
+    }
+
+    @inline(__always) static func store(_ p: UnsafeMutablePointer<UInt8>, _ width: Int, _ value: UInt32) {
+        switch width {
+        case 4: UnsafeMutableRawPointer(p).storeBytes(of: value.bigEndian, as: UInt32.self)
+        case 2: UnsafeMutableRawPointer(p).storeBytes(of: UInt16(truncatingIfNeeded: value).bigEndian, as: UInt16.self)
+        default: p.pointee = UInt8(truncatingIfNeeded: value)
+        }
+    }
+
+    /// Direct pointer to RAM/ROM backing `address` for `width` bytes, if plain memory.
+    @inline(__always) public func memoryPointer(_ address: UInt32, _ width: Int) -> UnsafeMutablePointer<UInt8>? {
+        if Int(address) + width <= ramSize { return ramPointer + Int(address) }
+        if address >= Self.romBase && UInt64(address) + UInt64(width) <= 0x1_0000_0000 { return romPointer + Int(address - Self.romBase) }
+        return nil
     }
 
     public func map(base: UInt32, size: UInt32, device: any MemoryMappedDevice) throws {
         let start = UInt64(base), end = start + UInt64(size)
-        guard size > 0, start >= UInt64(ram.count), end <= UInt64(Self.romBase),
+        guard size > 0, start >= UInt64(ramSize), end <= UInt64(Self.romBase),
               !devices.contains(where: {
                   start < UInt64($0.base) + UInt64($0.size) && UInt64($0.base) < end
               }) else {
@@ -75,13 +108,28 @@ public final class MemoryBus {
         return UInt64(address) + UInt64(width)
     }
 
+    @inline(__always)
     public func read(_ address: UInt32, width: Int = 4) throws -> UInt32 {
-        let end = try endAddress(address, width, write: false)
-        if end <= UInt64(ram.count) {
-            return bytes(ram, at: Int(address), width: width)
+        if Int(address) + width <= ramSize && (width == 4 || width == 2 || width == 1) { return Self.load(ramPointer + Int(address), width) }
+        return try slowRead(address, width: width)
+    }
+
+    /// Optional observer of non-RAM accesses (address, width, write, value).
+    public var accessHook: ((UInt32, Int, Bool, UInt32) -> Void)?
+
+    func slowRead(_ address: UInt32, width: Int) throws -> UInt32 {
+        if let hook = accessHook, address < Self.romBase {
+            let value = try slowRead2(address, width: width)
+            hook(address, width, false, value)
+            return value
         }
+        return try slowRead2(address, width: width)
+    }
+
+    func slowRead2(_ address: UInt32, width: Int) throws -> UInt32 {
+        let end = try endAddress(address, width, write: false)
         if address >= Self.romBase {
-            return bytes(rom, at: Int(address - Self.romBase), width: width)
+            return Self.load(romPointer + Int(address - Self.romBase), width)
         }
         if let mapping = devices.first(where: {
             address >= $0.base && end <= UInt64($0.base) + UInt64($0.size)
@@ -103,15 +151,19 @@ public final class MemoryBus {
         throw EmulationError.bus(address: address, width: width, write: false)
     }
 
+    @inline(__always)
     public func write(_ address: UInt32, width: Int = 4, value: UInt32) throws {
-        let end = try endAddress(address, width, write: true)
-        if end <= UInt64(ram.count) {
-            for i in 0..<width {
-                ram[Int(address) + i] = UInt8(truncatingIfNeeded: value >> ((width - 1 - i) * 8))
-            }
+        if Int(address) + width <= ramSize && (width == 4 || width == 2 || width == 1) {
+            Self.store(ramPointer + Int(address), width, value)
             writeGeneration &+= 1
             return
         }
+        try slowWrite(address, width: width, value: value)
+    }
+
+    func slowWrite(_ address: UInt32, width: Int, value: UInt32) throws {
+        accessHook?(address, width, true, value)
+        let end = try endAddress(address, width, write: true)
         if address >= Self.romBase { romWrites &+= 1; return } // ROM ignores writes
         if let mapping = devices.first(where: {
             address >= $0.base && end <= UInt64($0.base) + UInt64($0.size)

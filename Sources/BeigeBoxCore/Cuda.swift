@@ -78,6 +78,13 @@ public final class Cuda {
         let changed = value ^ lastPortB
         lastPortB = value
         let tipAsserted = value & Self.tip == 0
+        if state == .sending && !tipAsserted && changed & Self.tip == 0 && changed & Self.tack != 0 {
+            // A TACK pulse without TIP while CUDA is offering a packet is a host
+            // resynchronisation request: abandon the transfer and handle it as a sync.
+            state = .idle
+            outgoing = []
+            events.removeAll()
+        }
         switch state {
         case .idle:
             if changed & Self.tip != 0 && tipAsserted && via.shiftOut {

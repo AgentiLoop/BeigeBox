@@ -78,7 +78,11 @@ public final class PowerPC750 {
 
     public init(bus: MemoryBus) { self.bus = bus }
 
+    var fetchPage: UInt32 = 1 // never page-aligned: invalid
+    var fetchBase: UnsafeMutablePointer<UInt8>? = nil
+
     func flushTLB() {
+        fetchPage = 1; fetchBase = nil
         for i in 0..<Self.tlbSize { iTag[i] = 0; rTag[i] = 0; wTag[i] = 0 }
     }
 

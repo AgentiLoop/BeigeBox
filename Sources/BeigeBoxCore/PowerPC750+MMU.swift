@@ -6,8 +6,15 @@ extension PowerPC750 {
 
     @inline(__always)
     func fetch(_ address: UInt32) throws -> UInt32 {
+        if address & ~0xFFF == fetchPage, let base = fetchBase {
+            return UInt32(bigEndian: UnsafeRawPointer(base + Int(address & 0xFFF)).load(as: UInt32.self))
+        }
         if address & 3 != 0 { throw PPCInterrupt.program(0x80000) }
         let physical = try translate(address, kind: .fetch)
+        if let pointer = bus.memoryPointer(physical & ~0xFFF, 0x1000) {
+            fetchPage = address & ~0xFFF
+            fetchBase = pointer
+        }
         return try bus.read(physical)
     }
 

@@ -19,6 +19,8 @@ public final class Heathrow: MemoryMappedDevice {
     public internal(set) var interruptEvents: [UInt32] = [0, 0]   // [irq 0–31, irq 32–63]
     public internal(set) var interruptEnables: [UInt32] = [0, 0]
     public var interruptLevels: [UInt32] = [0, 0]
+    var outputLatch = false
+    var previousActive: [UInt32] = [0, 0]
     public internal(set) var featureControl: [UInt32] = [0, 0, 0, 0] // 0x30–0x3C
     public let dbdma = (0..<13).map { _ in DBDMAChannel() }
     /// IDE channels at +0x20000 and +0x21000 (Heathrow interrupts 13 and 14).

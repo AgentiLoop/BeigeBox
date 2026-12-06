@@ -70,7 +70,7 @@ struct BeigeBoxCommand {
             }
             return value
         }
-        let steps = try number("--steps", default: 1_000_000, range: 1...100_000_000)
+        let steps = try number("--steps", default: 1_000_000, range: 1...100_000_000_000)
         let ramMiB = try number("--ram-mib", default: 64, range: 1...768)
         let trace = try number("--trace", default: 0, range: 0...100_000_000)
         let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
@@ -91,25 +91,44 @@ struct BeigeBoxCommand {
         print("ROM: \(url.lastPathComponent) | header \(hex(try bus.read(MemoryBus.romBase)))")
         print("SHA-256: \(digest)")
         print("Reset PC: \(hex(cpu.pc)) | budget: \(steps)")
+        if let start = ProcessInfo.processInfo.environment["BEIGEBOX_MMIO_TRACE"].flatMap({ UInt64($0) }) {
+            var printed = 0
+            bus.accessHook = { address, width, write, value in
+                guard cpu.retired >= start, printed < 2_000_000 else { return }
+                printed += 1
+                print("MMIO[\(cpu.retired)] pc=\(hex(cpu.pc)) \(write ? "W" : "R")\(width * 8) \(hex(address)) = \(hex(value))")
+            }
+        }
         let breakpoints = Set((ProcessInfo.processInfo.environment["BEIGEBOX_BREAK"] ?? "")
             .split(separator: ",").compactMap { UInt32($0.replacingOccurrences(of: "0x", with: ""), radix: 16) })
         var recent = [(UInt32, UInt32)](repeating: (0, 0), count: 32)
         var cursor = 0, executed = 0
         let started = Date()
         do {
+            var traceFrom = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_TRACE_FROM"] ?? "0") ?? 0
+            let traceAtPC = UInt32(ProcessInfo.processInfo.environment["BEIGEBOX_TRACE_PC"] ?? "", radix: 16)
+            var hits = Int(ProcessInfo.processInfo.environment["BEIGEBOX_TRACE_HIT"] ?? "1") ?? 1
+            if traceAtPC != nil { traceFrom = .max }
+            let slow = trace > 0 || !breakpoints.isEmpty
             try machine.run(steps) { cpu in
-                let instruction = (try? cpu.fetchInstruction()) ?? 0
-                if breakpoints.contains(cpu.pc) { print("BREAK at \(hex(cpu.pc))"); dump(cpu) }
-                recent[cursor] = (cpu.pc, instruction)
+                recent[cursor] = (cpu.pc, 0)
                 cursor = (cursor + 1) & 31
-                if executed < trace { print("\(hex(cpu.pc)): \(hex(instruction))") }
-                executed += 1
+                guard slow else { return }
+                if let at = traceAtPC, cpu.pc == at, traceFrom == .max { hits -= 1; if hits == 0 { traceFrom = cpu.retired } }
+                if breakpoints.contains(cpu.pc) { print("BREAK at \(hex(cpu.pc))"); dump(cpu) }
+                if cpu.retired >= traceFrom && executed < trace { executed += 1; print("\(hex(cpu.pc)): \(hex((try? cpu.fetchInstruction()) ?? 0))") }
             }
             print("Instruction budget exhausted; this is not a successful OS boot.")
         } catch {
             print("STOP: \(error)")
             print("Recent attempted instructions:")
-            for k in 0..<32 { let (pc, instruction) = recent[(cursor + k) & 31]; print("  \(hex(pc)): \(hex(instruction))") }
+            for k in 0..<32 {
+                let pc = recent[(cursor + k) & 31].0
+                let saved = cpu.pc; cpu.pc = pc
+                let instruction = (try? cpu.fetchInstruction()) ?? 0
+                cpu.pc = saved
+                print("  \(hex(pc)): \(hex(instruction))")
+            }
             dump(cpu)
             summary(machine, started)
             report(bus)
@@ -126,6 +145,10 @@ struct BeigeBoxCommand {
         print(String(format: "Elapsed %.2fs, %.1f MIPS", seconds, Double(cpu.retired) / max(seconds, 0.001) / 1e6))
         print("SRR0=\(hex(cpu.srr0)) SRR1=\(hex(cpu.srr1)) DAR=\(hex(cpu.dar)) DSISR=\(hex(cpu.dsisr)) SDR1=\(hex(cpu.sdr1)) HID0=\(hex(cpu.hid0)) DEC=\(hex(cpu.decrementer))")
         print("Exceptions: " + cpu.exceptionCounts.sorted { $0.key < $1.key }.map { "\(String(format: "0x%X", $0.key))×\($0.value)" }.joined(separator: " "))
+        let h = machine.heathrow, via = h.via
+        print("Heathrow: events \(hex(h.interruptEvents[0]))/\(hex(h.interruptEvents[1])) enables \(hex(h.interruptEnables[0]))/\(hex(h.interruptEnables[1])) levels \(hex(h.interruptLevels[0]))/\(hex(h.interruptLevels[1])) FCR \(h.featureControl.map { hex($0) })")
+        print("VIA: IFR \(String(via.interruptFlags, radix: 16)) IER \(String(via.interruptEnable, radix: 16)) ACR \(String(via.auxiliary, radix: 16)) PB \(String(via.portBValue, radix: 16)) DIRB \(String(via.directionB, radix: 16))")
+        print("Unmodeled Heathrow blocks: \(h.unmodeledAccesses.sorted { $0.key < $1.key }.map { "\(hex($0.key))×\($0.value)" })  ROM writes: \(machine.bus.romWrites)")
         if !machine.cuda.log.isEmpty { print("CUDA packets: " + machine.cuda.log.suffix(12).joined(separator: " | ")) }
         if !machine.serialOutput.isEmpty {
             let text = machine.serialOutput.suffix(600).map { $0 >= 32 && $0 < 127 || $0 == 10 ? String(UnicodeScalar($0)) : String(format: "<%02X>", $0) }.joined()

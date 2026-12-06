@@ -16,17 +16,39 @@ extension Heathrow: PCIMemoryTarget {
             address >= baseAddress && UInt64(address) < UInt64(baseAddress) + UInt64(Self.apertureSize)
     }
 
-    /// CPU external interrupt line: any enabled latched event or asserted level.
-    public var interruptPending: Bool {
-        ((interruptEvents[0] | interruptLevels[0]) & interruptEnables[0]) |
-            ((interruptEvents[1] | interruptLevels[1]) & interruptEnables[1]) != 0
+    /// Enabled active sources per bank.
+    func activeSources(_ bank: Int) -> UInt32 {
+        (interruptEvents[bank] | interruptLevels[bank]) & interruptEnables[bank] & 0x7FFF_FFFF
     }
 
-    /// Drive interrupt source `number` (0–63); rising edges latch into the event register.
-    public func setInterrupt(_ number: Int, _ asserted: Bool) {
+    /// CPU external interrupt output. Modeled as a latch: it sets when an enabled
+    /// source becomes newly active and is cleared when the handler writes bit 31
+    /// to a clear register, as the Old World nanokernel does at 0xFFF168D4 before
+    /// reading enables & levels to find the cause. This assumption avoids an
+    /// interrupt livelock with level sources still asserted until the 68k-level
+    /// handler services them.
+    public var interruptPending: Bool {
+        let now = [activeSources(0), activeSources(1)]
+        if now[0] & ~previousActive[0] != 0 || now[1] & ~previousActive[1] != 0 { outputLatch = true }
+        previousActive = now
+        return outputLatch
+    }
+
+    /// Clear the CPU output; sources still active re-raise it only on a new edge,
+    /// except that anything active is remembered so a later re-enable re-raises.
+    func rearmOutput() {
+        outputLatch = false
+        previousActive = [activeSources(0), activeSources(1)]
+    }
+
+    /// Drive interrupt source `number` (0–63). Edge sources (DMA) latch into the
+    /// event register until acknowledged; level sources (VIA, IDE, SCC, …) are
+    /// visible only while asserted. The ROM's handler (0xFFF168D4) computes the
+    /// cause as enables & levels, so latched edges are also reported there.
+    public func setInterrupt(_ number: Int, _ asserted: Bool, edge: Bool = false) {
         let bank = number < 32 ? 0 : 1, bit = UInt32(1) << UInt32(number & 31)
         if asserted {
-            if interruptLevels[bank] & bit == 0 { interruptEvents[bank] |= bit }
+            if edge && interruptLevels[bank] & bit == 0 { interruptEvents[bank] |= bit }
             interruptLevels[bank] |= bit
         } else {
             interruptLevels[bank] &= ~bit
@@ -50,7 +72,7 @@ extension Heathrow: PCIMemoryTarget {
             case 0x0: return interruptEvents[bank].byteSwapped
             case 0x4: return interruptEnables[bank].byteSwapped
             case 0x8: return 0
-            default: return interruptLevels[bank].byteSwapped
+            default: return (interruptLevels[bank] | interruptEvents[bank]).byteSwapped
             }
         case 0x30..<0x40 where width == 4 && offset & 3 == 0:
             return featureControl[Int(offset - 0x30) / 4].byteSwapped
@@ -110,7 +132,9 @@ extension Heathrow: PCIMemoryTarget {
                 let bank = word < 0x20 ? 1 : 0
                 switch word & 0xC {
                 case 0x4: interruptEnables[bank] = (interruptEnables[bank] & ~laneMask) | raw
-                case 0x8: interruptEvents[bank] &= ~raw
+                case 0x8:
+                    interruptEvents[bank] &= ~raw
+                    if raw & 0x8000_0000 != 0 { rearmOutput() }
                 default: break
                 }
             }
@@ -121,7 +145,9 @@ extension Heathrow: PCIMemoryTarget {
             let bank = offset < 0x20 ? 1 : 0, raw = value.byteSwapped
             switch offset & 0xC {
             case 0x4: interruptEnables[bank] = raw
-            case 0x8: interruptEvents[bank] &= ~raw
+            case 0x8:
+                interruptEvents[bank] &= ~raw
+                if raw & 0x8000_0000 != 0 { rearmOutput() }
             default: return // events and levels are read-only
             }
         case 0x30..<0x40 where width == 4 && offset & 3 == 0:

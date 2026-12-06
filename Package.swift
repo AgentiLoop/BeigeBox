@@ -9,7 +9,7 @@ let package = Package(
         .executable(name: "BeigeBox", targets: ["BeigeBox"])
     ],
     targets: [
-        .target(name: "BeigeBoxCore"),
+        .target(name: "BeigeBoxCore", swiftSettings: [.unsafeFlags(["-Ounchecked", "-enforce-exclusivity=unchecked"], .when(configuration: .release))]),
         .executableTarget(name: "BeigeBox", dependencies: ["BeigeBoxCore"]),
         .testTarget(name: "BeigeBoxCoreTests", dependencies: ["BeigeBoxCore"])
     ]

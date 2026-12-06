@@ -70,7 +70,7 @@ public final class Machine {
             cuda.tick(slice)
             for (index, channel) in heathrow.dbdma.enumerated() where channel.status & 0x0400 != 0 {
                 channel.run(bus: bus, budget: 1)
-                if channel.interruptRaised { channel.interruptRaised = false; heathrow.setInterrupt(index, true); heathrow.setInterrupt(index, false) }
+                if channel.interruptRaised { channel.interruptRaised = false; heathrow.setInterrupt(index, true, edge: true); heathrow.setInterrupt(index, false) }
             }
             updateInterrupts()
         }

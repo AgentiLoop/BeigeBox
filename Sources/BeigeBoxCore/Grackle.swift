@@ -1,4 +1,4 @@
-/// MPC106 (Grackle) map-B configuration transport, identification and PICR1 subset.
+/// MPC106 (Grackle) map-B configuration transport, identification and PICR subset.
 /// Motorola MPC106UM rev. 2, sections 3.2.1–3.2.3 and 7.4.5.2.
 /// Unimplemented bridge controls stop rather than behaving like writable RAM.
 public final class Grackle: MemoryMappedDevice {
@@ -8,6 +8,8 @@ public final class Grackle: MemoryMappedDevice {
     // MPC106UM Table 3-38. Board model straps: map B, ROM on memory bus.
     // PROC_TYPE resets to 601 encoding; firmware selects 750 timing later.
     public private(set) var processorInterfaceConfiguration1: UInt32 = 0xFF10_0010
+    // Table 3-40: snoop, L2-hit and address-phase wait states reset to 3.
+    public private(set) var processorInterfaceConfiguration2: UInt32 = 0x000C_060C
     private let header: [UInt8] = [
         0x57, 0x10, 0x02, 0x00, 0x06, 0x00, 0x80, 0x00,
         0x40, 0x00, 0x00, 0x06, 0x08, 0x00, 0x00, 0x00
@@ -20,11 +22,12 @@ public final class Grackle: MemoryMappedDevice {
         if offset < 0x0020_0000 { return configurationAddress.byteSwapped }
         try validateTarget()
         let register = Int(configurationAddress & 0xFC) + Int(offset & 3)
-        if register >= 0xA8 && register + width <= 0xAC {
+        if register >= 0xA8 && register + width <= 0xB0 {
+            let contents = register < 0xAC ? processorInterfaceConfiguration1 : processorInterfaceConfiguration2
             var value: UInt32 = 0
             for lane in 0..<width {
-                let shift = (register - 0xA8 + lane) * 8
-                value = (value << 8) | ((processorInterfaceConfiguration1 >> shift) & 0xFF)
+                let shift = ((register & 3) + lane) * 8
+                value = (value << 8) | ((contents >> shift) & 0xFF)
             }
             return value
         }
@@ -44,12 +47,26 @@ public final class Grackle: MemoryMappedDevice {
         }
         try validateTarget()
         let register = Int(configurationAddress & 0xFC) + Int(offset & 3)
-        if register >= 0xA8 && register + width <= 0xAC {
-            var candidate = processorInterfaceConfiguration1
+        if register >= 0xA8 && register + width <= 0xB0 {
+            var candidate = register < 0xAC ? processorInterfaceConfiguration1 : processorInterfaceConfiguration2
             for lane in 0..<width {
-                let shift = (register - 0xA8 + lane) * 8
+                let shift = ((register & 3) + lane) * 8
                 let byte = (value >> ((width - 1 - lane) * 8)) & 0xFF
                 candidate = (candidate & ~(UInt32(0xFF) << shift)) | (byte << shift)
+            }
+            if register >= 0xAC {
+                // No bridge-managed L2 is present. Reject enable/update requests.
+                // CF_FLUSH_L2 is inert when L2_EN=0 (Table 3-40), so retain it.
+                guard candidate & 0xC000_0000 == 0 else {
+                    throw EmulationError.configuration("Unsupported Grackle PICR2 L2 operation \(hex(candidate))")
+                }
+                // Reserved bit 15 reads zero. Flash lockout is sticky until hard reset.
+                candidate &= ~UInt32(0x8000)
+                candidate |= processorInterfaceConfiguration2 & 0x0200_0000
+                // Other fields control timing, snooping, or an absent bridge L2.
+                // FF0_LOCAL has no effect with this board's RCS0=1 strap.
+                processorInterfaceConfiguration2 = candidate
+                return
             }
             // RCS0 (20) and CF_MP_ID (15:14) are read-only.
             let readOnly: UInt32 = 0x0010_C000

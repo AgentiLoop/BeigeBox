@@ -1,0 +1,271 @@
+import Foundation
+
+/// CUDA (68HC05-based system controller) as seen through the VIA:
+/// PB3 = TREQ (CUDA → host, active low), PB4 = TACK/BYTEACK and PB5 = TIP
+/// (host → CUDA, active low); bytes travel through the VIA shift register,
+/// externally clocked by CUDA. The handshake follows the host side as
+/// documented in Apple's CUDA notes and the Linux via-cuda driver's
+/// description of the protocol (a driver, not an emulator).
+///
+/// Packets: [type, ...]. Type 0 = ADB, 1 = CUDA pseudo-command.
+/// Replies: [type, flags, command, data...].
+public final class Cuda {
+    static let treq: UInt8 = 0x08, tack: UInt8 = 0x10, tip: UInt8 = 0x20
+
+    public let via: VIA6522
+    public var pram = [UInt8](repeating: 0, count: 256)
+    public var adb = ADBBus()
+    /// I²C devices behind CUDA, keyed by 8-bit write address (e.g. DIMM SPD at 0xA0).
+    public var i2c: [UInt8: [UInt8]] = [:]
+    /// Seconds since 1904-01-01 00:00 local; follows host time by default.
+    public var clockOffset: Int64 = 0
+    public private(set) var log: [String] = []
+    public var onReset: (() -> Void)?
+    public var onPowerDown: (() -> Void)?
+
+    private enum State { case idle, receiving, sending, sendingTail }
+    private var state = State.idle
+    private var incoming: [UInt8] = []
+    private var outgoing: [UInt8] = []
+    private var outgoingIndex = 0
+    private var queue: [[UInt8]] = []
+    private var lastPortB: UInt8 = 0xFF
+    private var events: [(delay: Int, action: () -> Void)] = []
+    private var autopoll = false
+    private var oneSecondMode = 0
+    private var secondTimer = 0
+    public var instructionsPerSecond = 16_700_000 * 8 / 8
+
+    public init(via: VIA6522) {
+        self.via = via
+        via.inputB = 0xFF
+        via.onPortBChange = { [unowned self] value in self.portB(value) }
+        via.onShiftRegisterAccess = { [unowned self] _ in }
+        // Default PRAM signature-free: Mac OS rebuilds it on first boot.
+    }
+
+    private var treqAsserted: Bool { via.inputB & Self.treq == 0 }
+    private func setTREQ(_ asserted: Bool) {
+        via.inputB = asserted ? via.inputB & ~Self.treq : via.inputB | Self.treq
+    }
+
+    /// Schedule a CUDA-side reaction a short time after a host handshake edge.
+    private func later(_ delay: Int = 40, _ action: @escaping () -> Void) {
+        let total = (events.last?.delay ?? 0) + delay
+        events.append((total, action))
+    }
+
+    public func tick(_ instructions: Int) {
+        if !events.isEmpty {
+            for k in events.indices { events[k].delay -= instructions }
+            while let first = events.first, first.delay <= 0 { events.removeFirst(); first.action() }
+        } else if state == .idle && !queue.isEmpty && via.portBValue & Self.tip != 0 {
+            beginSend(queue.removeFirst())
+        }
+        if oneSecondMode != 0 {
+            secondTimer += instructions
+            if secondTimer >= instructionsPerSecond {
+                secondTimer = 0
+                if queue.count < 4 { queue.append([3, 0x40, 0, 0]) }
+            }
+        }
+    }
+
+    public var trace: ((String) -> Void)?
+
+    private func portB(_ value: UInt8) {
+        trace?("PB \(String(value, radix: 16)) state \(state) SR \(String(via.shiftRegister, radix: 16)) out \(via.shiftOut)")
+        let changed = value ^ lastPortB
+        lastPortB = value
+        let tipAsserted = value & Self.tip == 0
+        switch state {
+        case .idle:
+            if changed & Self.tip != 0 && tipAsserted && via.shiftOut {
+                // Host starts a packet: first byte already in SR.
+                state = .receiving
+                incoming = []
+                later { [unowned self] in self.incoming.append(self.via.shiftRegister); self.via.completeShift() }
+            } else if changed & Self.tack != 0 && !tipAsserted {
+                // Sync handshake: TACK asserted → TREQ asserted; TACK negated → TREQ negated.
+                let asserted = value & Self.tack == 0
+                later { [unowned self] in self.setTREQ(asserted) }
+                later(200) { [unowned self] in self.via.completeShift() }
+            }
+        case .receiving:
+            if changed & Self.tip != 0 && !tipAsserted {
+                state = .idle
+                let packet = incoming
+                incoming = []
+                later { [unowned self] in self.process(packet) }
+            } else if changed & Self.tack != 0 {
+                later { [unowned self] in self.incoming.append(self.via.shiftRegister); self.via.completeShift() }
+            }
+        case .sending:
+            if changed & Self.tip != 0 && tipAsserted || (changed & Self.tack != 0 && tipAsserted) {
+                later { [unowned self] in self.sendNextByte() }
+            } else if changed & Self.tip != 0 && !tipAsserted {
+                // Host ends the transfer early (e.g. it has read enough I²C bytes):
+                // CUDA drops TREQ and clocks one final byte, as at a normal end.
+                setTREQ(false)
+                later { [unowned self] in
+                    self.state = .idle
+                    self.via.shiftRegister = 0
+                    self.via.completeShift()
+                }
+            }
+        case .sendingTail:
+            if changed & Self.tip != 0 && !tipAsserted {
+                later { [unowned self] in
+                    self.state = .idle
+                    self.via.shiftRegister = 0
+                    self.via.completeShift()
+                }
+            }
+        }
+    }
+
+    private func beginSend(_ packet: [UInt8]) {
+        trace?("begin send \(packet)")
+        outgoing = packet
+        outgoingIndex = 0
+        state = .sending
+        setTREQ(true)
+        via.shiftRegister = 0x01 // attention byte, discarded by the host
+        via.completeShift()
+    }
+
+    private func sendNextByte() {
+        trace?("send byte index \(outgoingIndex) of \(outgoing.count)")
+        guard outgoingIndex < outgoing.count else { return }
+        let byte = outgoing[outgoingIndex]
+        outgoingIndex += 1
+        if outgoingIndex == outgoing.count { setTREQ(false); state = .sendingTail }
+        via.shiftRegister = byte
+        via.completeShift()
+    }
+
+    private func reply(_ bytes: [UInt8]) { queue.append(bytes) }
+
+    private var now: UInt32 {
+        let unix = Int64(Date().timeIntervalSince1970) + Int64(TimeZone.current.secondsFromGMT())
+        return UInt32(truncatingIfNeeded: unix + 2_082_844_800 + clockOffset)
+    }
+
+    private func process(_ packet: [UInt8]) {
+        guard let type = packet.first else { return }
+        log.append(packet.map { String(format: "%02X", $0) }.joined(separator: " "))
+        if log.count > 64 { log.removeFirst() }
+        if type == 0 {
+            guard packet.count >= 2 else { return }
+            let (data, timeout) = adb.command(packet[1], Array(packet.dropFirst(2)))
+            reply([0, timeout ? 0x02 : 0x00, packet[1]] + data)
+            return
+        }
+        guard type == 1, packet.count >= 2 else {
+            reply([2, 0x02, type]) // error packet
+            return
+        }
+        let command = packet[1], args = Array(packet.dropFirst(2))
+        var data: [UInt8] = []
+        switch command {
+        case 0x01: autopoll = args.first.map { $0 != 0 } ?? false
+        case 0x03: let t = now; data = [UInt8(t >> 24), UInt8((t >> 16) & 0xFF), UInt8((t >> 8) & 0xFF), UInt8(t & 0xFF)]
+        case 0x07: // get PRAM: address hi, lo
+            let address = args.count >= 2 ? Int(args[0]) << 8 | Int(args[1]) : 0
+            data = [pram[address & 0xFF]]
+        case 0x09:
+            if args.count >= 4 {
+                let t = UInt32(args[0]) << 24 | UInt32(args[1]) << 16 | UInt32(args[2]) << 8 | UInt32(args[3])
+                clockOffset += Int64(t) - Int64(now)
+            }
+        case 0x0A: onPowerDown?()
+        case 0x0C: // set PRAM: address hi, lo, bytes...
+            if args.count >= 2 {
+                var address = Int(args[0]) << 8 | Int(args[1])
+                for byte in args.dropFirst(2) { pram[address & 0xFF] = byte; address += 1 }
+            }
+        case 0x11: onReset?()
+        case 0x1B: oneSecondMode = Int(args.first ?? 0)
+        case 0x22, 0x25: // GET_SET_IIC: [address, sub, data...]; COMBINED_FORMAT_IIC: [address, sub, readAddress]
+            guard !args.isEmpty else { break }
+            let device = args[0] & 0xFE
+            guard i2c[device] != nil || device == 0x8A else {
+                reply([2, 0x02, 1, command, 0, 0, 0, 0]) // no acknowledge from the I²C device
+                return
+            }
+            let reading = command == 0x25 || args[0] & 1 != 0
+            if reading {
+                let contents = i2c[device] ?? []
+                let index = args.count > 1 ? Int(args[1]) : 0
+                // I²C reads stream until the host ends the transfer by negating TIP.
+                data = (index..<(index + 32)).map { $0 < contents.count ? contents[$0] : 0xFF }
+            } else if device != 0x8A, args.count > 2 {
+                for (k, byte) in args.dropFirst(2).enumerated() where Int(args[1]) + k < 256 {
+                    i2c[device]![Int(args[1]) + k] = byte
+                }
+            }
+        default: break // Accepted without side effects (rates, IPL, power messages, tickle, etc.).
+        }
+        reply([1, 0x00, command] + data)
+    }
+
+    /// JEDEC SDRAM serial-presence-detect image for one DIMM of 1–2 equal ranks.
+    /// Rank size = 2^(rows+cols) × 4 internal banks × 8 bytes.
+    public static func spd(rankMiB: Int, ranks: Int) -> [UInt8] {
+        var rom = [UInt8](repeating: 0, count: 256)
+        let (rows, cols): (UInt8, UInt8) = rankMiB >= 128 ? (12, 10) : rankMiB >= 64 ? (12, 9) : rankMiB >= 32 ? (12, 8) : (11, 8)
+        let header: [UInt8] = [0x80, 0x08, 0x04, rows, cols, UInt8(ranks), 0x40, 0x00, 0x01, 0xA0, 0x60,
+                               0x00, 0x80, 0x08, 0x00, 0x01, 0x8F, 0x04, 0x06, 0x01, 0x01, 0x00, 0x0E,
+                               0xA0, 0x60, 0x00, 0x00, 0x14, 0x0F, 0x14, 0x32]
+        for (k, byte) in header.enumerated() { rom[k] = byte }
+        rom[31] = UInt8(truncatingIfNeeded: max(4, rankMiB) / 4) // bank density: bit n = 4 MiB << n
+        rom[62] = 0x12 // SPD revision 1.2
+        rom[63] = UInt8(truncatingIfNeeded: rom[0..<63].reduce(0) { $0 + Int($1) })
+        return rom
+    }
+}
+
+/// Minimal Apple Desktop Bus: keyboard at address 2, mouse at address 3.
+/// Command byte: aaaa ccrr — Talk = 11, Listen = 10, Flush = 0001, SendReset = 0000.
+public struct ADBBus {
+    public struct Device { var address: UInt8; var handler: UInt8; var pending: [UInt8] = [] }
+    public var devices = [Device(address: 2, handler: 1), Device(address: 3, handler: 1)]
+
+    public init() {}
+
+    mutating func command(_ command: UInt8, _ data: [UInt8]) -> ([UInt8], Bool) {
+        let address = command >> 4
+        let kind = (command >> 2) & 3
+        let register = command & 3
+        if command & 0x0F == 0 { // SendReset
+            for k in devices.indices { devices[k].pending = [] }
+            return ([], false)
+        }
+        guard let index = devices.firstIndex(where: { $0.address == address }) else { return ([], true) }
+        switch kind {
+        case 3: // Talk
+            if register == 3 {
+                return ([0x60 | devices[index].address, devices[index].handler], false)
+            }
+            if register == 0 {
+                if devices[index].pending.isEmpty { return ([], true) }
+                let bytes = Array(devices[index].pending.prefix(2))
+                devices[index].pending.removeFirst(bytes.count)
+                return (bytes, false)
+            }
+            return ([], true)
+        case 2: // Listen
+            if register == 3 && data.count >= 2 {
+                let newHandler = data[1]
+                if newHandler == 0xFE { // address change
+                    devices[index].address = data[0] & 0x0F
+                } else if newHandler != 0 && newHandler < 0xFD {
+                    devices[index].handler = newHandler
+                }
+            }
+            return ([], false)
+        default:
+            return ([], false)
+        }
+    }
+}

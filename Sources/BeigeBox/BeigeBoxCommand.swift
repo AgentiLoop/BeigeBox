@@ -72,7 +72,7 @@ struct BeigeBoxCommand {
         }
         let steps = try number("--steps", default: 1_000_000, range: 1...100_000_000)
         let ramMiB = try number("--ram-mib", default: 64, range: 1...768)
-        let trace = try number("--trace", default: 0, range: 0...10_000)
+        let trace = try number("--trace", default: 0, range: 0...100_000_000)
         let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         guard (attributes[.size] as? NSNumber)?.intValue == MemoryBus.romSize else {
@@ -80,43 +80,57 @@ struct BeigeBoxCommand {
         }
         let data = try Data(contentsOf: url)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let bus = try MemoryBus(ramSize: ramMiB * 1024 * 1024, rom: Array(data))
-        let bridge = Grackle()
-        let heathrow = Heathrow()
-        try bridge.attachPCIConfiguration(device: 16, configuration: heathrow)
-        let pciMemory = PCIMemorySpace()
-        pciMemory.attach(heathrow)
-        try bus.map(base: PCIMemorySpace.base, size: PCIMemorySpace.size, device: pciMemory)
-        try bus.map(base: Grackle.base, size: Grackle.size, device: bridge)
-        try bus.map(base: BoardRegisters.base, size: BoardRegisters.size, device: BoardRegisters())
-        let cpu = PowerPC750(bus: bus)
+        let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024)
+        let bus = machine.bus, cpu = machine.cpu
         if survey { bus.surveyLog = [:] }
+        if ProcessInfo.processInfo.environment["BEIGEBOX_CUDA_TRACE"] != nil {
+            machine.cuda.trace = { print("CUDA[\(machine.cpu.retired)]: \($0)") }
+        }
         print("BeigeBox | PowerPC 750 bring-up | \(ramMiB) MiB RAM")
         if survey { print("SURVEY MODE: unmapped accesses are tolerated; results are NOT faithful emulation") }
         print("ROM: \(url.lastPathComponent) | header \(hex(try bus.read(MemoryBus.romBase)))")
         print("SHA-256: \(digest)")
         print("Reset PC: \(hex(cpu.pc)) | budget: \(steps)")
-        var recent: [(UInt32, UInt32)] = []
+        let breakpoints = Set((ProcessInfo.processInfo.environment["BEIGEBOX_BREAK"] ?? "")
+            .split(separator: ",").compactMap { UInt32($0.replacingOccurrences(of: "0x", with: ""), radix: 16) })
+        var recent = [(UInt32, UInt32)](repeating: (0, 0), count: 32)
+        var cursor = 0, executed = 0
+        let started = Date()
         do {
-            for index in 0..<steps {
-                let pc = cpu.pc
-                let instruction = try cpu.fetchInstruction()
-                if recent.count == 16 { recent.removeFirst() }
-                recent.append((pc, instruction))
-                if index < trace { print("\(hex(pc)): \(hex(instruction))") }
-                try cpu.step()
+            try machine.run(steps) { cpu in
+                let instruction = (try? cpu.fetchInstruction()) ?? 0
+                if breakpoints.contains(cpu.pc) { print("BREAK at \(hex(cpu.pc))"); dump(cpu) }
+                recent[cursor] = (cpu.pc, instruction)
+                cursor = (cursor + 1) & 31
+                if executed < trace { print("\(hex(cpu.pc)): \(hex(instruction))") }
+                executed += 1
             }
             print("Instruction budget exhausted; this is not a successful OS boot.")
         } catch {
             print("STOP: \(error)")
             print("Recent attempted instructions:")
-            for (pc, instruction) in recent { print("  \(hex(pc)): \(hex(instruction))") }
+            for k in 0..<32 { let (pc, instruction) = recent[(cursor + k) & 31]; print("  \(hex(pc)): \(hex(instruction))") }
             dump(cpu)
+            summary(machine, started)
             report(bus)
             exit(2)
         }
         dump(cpu)
+        summary(machine, started)
         report(bus)
+    }
+
+    static func summary(_ machine: Machine, _ started: Date) {
+        let seconds = Date().timeIntervalSince(started)
+        let cpu = machine.cpu
+        print(String(format: "Elapsed %.2fs, %.1f MIPS", seconds, Double(cpu.retired) / max(seconds, 0.001) / 1e6))
+        print("SRR0=\(hex(cpu.srr0)) SRR1=\(hex(cpu.srr1)) DAR=\(hex(cpu.dar)) DSISR=\(hex(cpu.dsisr)) SDR1=\(hex(cpu.sdr1)) HID0=\(hex(cpu.hid0)) DEC=\(hex(cpu.decrementer))")
+        print("Exceptions: " + cpu.exceptionCounts.sorted { $0.key < $1.key }.map { "\(String(format: "0x%X", $0.key))×\($0.value)" }.joined(separator: " "))
+        if !machine.cuda.log.isEmpty { print("CUDA packets: " + machine.cuda.log.suffix(12).joined(separator: " | ")) }
+        if !machine.serialOutput.isEmpty {
+            let text = machine.serialOutput.suffix(600).map { $0 >= 32 && $0 < 127 || $0 == 10 ? String(UnicodeScalar($0)) : String(format: "<%02X>", $0) }.joined()
+            print("Serial output: \(text)")
+        }
     }
 
     static func report(_ bus: MemoryBus) {

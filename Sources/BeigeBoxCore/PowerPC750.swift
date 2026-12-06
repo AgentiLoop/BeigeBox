@@ -1,125 +1,248 @@
 import Foundation
 
-/// Original, instruction-at-a-time, 32-bit PowerPC interpreter.
-/// Reference: Motorola MPCFPE32B ch. 8 and MPC750UM ch. 2/4.
-/// This bring-up core supports BAT translation, not page tables, FPU, or exceptions.
+/// Architectural interrupt raised while executing one instruction.
+/// Reference: MPC750UM ch. 4 (exceptions) and MPCFPE32B ch. 6.
+enum PPCInterrupt: Error {
+    case dsi(dar: UInt32, dsisr: UInt32)
+    case isi(UInt32)
+    case alignment(dar: UInt32, dsisr: UInt32)
+    case program(UInt32)          // SRR1 bits: 0x100000 FP, 0x80000 illegal, 0x40000 privileged, 0x20000 trap
+    case fpUnavailable
+    case systemCall
+}
+
+/// Original, instruction-at-a-time 32-bit PowerPC 750 interpreter.
+/// Reference: Motorola MPCFPE32B (Programming Environments) ch. 2–8 and MPC750UM ch. 2–5.
 public final class PowerPC750 {
+    // MSR bits (MPCFPE32B Table 2-15).
+    public static let msrPOW: UInt32 = 0x0004_0000, msrILE: UInt32 = 0x0001_0000
+    public static let msrEE: UInt32 = 0x8000, msrPR: UInt32 = 0x4000, msrFP: UInt32 = 0x2000
+    public static let msrME: UInt32 = 0x1000, msrIP: UInt32 = 0x40, msrIR: UInt32 = 0x20
+    public static let msrDR: UInt32 = 0x10, msrRI: UInt32 = 0x2, msrLE: UInt32 = 0x1
+
     public var gpr = [UInt32](repeating: 0, count: 32)
+    public var fpr = [UInt64](repeating: 0, count: 32)
     public var pc: UInt32 = 0xFFF0_0100
     public var cr: UInt32 = 0
     public var xer: UInt32 = 0
     public var lr: UInt32 = 0
     public var ctr: UInt32 = 0
-    public var msr: UInt32 = 0x40
-    public private(set) var timeBase: UInt64 = 0
-    public private(set) var retired: UInt64 = 0
-    public private(set) var lastInstruction: UInt32 = 0
+    public var fpscr: UInt32 = 0
+    public var msr: UInt32 = 0x40 {
+        didSet { if (oldValue ^ msr) & (Self.msrPR | Self.msrIR | Self.msrDR) != 0 { flushTLB() } }
+    }
+    public var timeBase: UInt64 = 0
+    public var decrementer: UInt32 = 0xFFFF_FFFF
+    public internal(set) var retired: UInt64 = 0
+    public internal(set) var lastInstruction: UInt32 = 0
     public let bus: MemoryBus
-    private var spr: [Int: UInt32] = [18: 0, 19: 0, 22: 0xFFFF_FFFF, 25: 0,
-                                     26: 0, 27: 0, 272: 0, 273: 0, 274: 0, 275: 0,
-                                     1008: 0, 1010: 0, 1013: 0, 1017: 0]
-    private var segments = [UInt32](repeating: 0, count: 16)
-    private var reservation: (address: UInt32, generation: UInt64)?
-    private static let carry: UInt32 = 0x2000_0000
-    private static let overflow: UInt32 = 0x4000_0000
-    private static let summaryOverflow: UInt32 = 0x8000_0000
+
+    // Supervisor SPRs.
+    public var dsisr: UInt32 = 0, dar: UInt32 = 0
+    public var sdr1: UInt32 = 0 { didSet { flushTLB() } }
+    public var srr0: UInt32 = 0, srr1: UInt32 = 0
+    public var sprg = [UInt32](repeating: 0, count: 4)
+    public var ear: UInt32 = 0
+    public var hid0: UInt32 = 0, hid1: UInt32 = 0, iabr: UInt32 = 0, dabr: UInt32 = 0
+    public var l2cr: UInt32 = 0, ictc: UInt32 = 0
+    public var thrm = [UInt32](repeating: 0, count: 3)
+    public var performance = [UInt32](repeating: 0, count: 8) // MMCR0, MMCR1, PMC1–4, SIA, SDA (stored)
+    public var ibat = [UInt32](repeating: 0, count: 8) { didSet { flushTLB() } }
+    public var dbat = [UInt32](repeating: 0, count: 8) { didSet { flushTLB() } }
+    public var segments = [UInt32](repeating: 0, count: 16) { didSet { flushTLB() } }
+    public var pvr: UInt32 = 0x0008_0202 // MPC750 (selected model; not a measured part)
+
+    /// External interrupt input (driven by the machine's interrupt controller).
+    public var externalInterrupt = false
+    public internal(set) var decrementerPending = false
+    /// Instructions per time-base tick (a model choice; TB runs at bus/4).
+    public var timeBaseDivider: UInt32 = 8
+    private var tbPhase: UInt32 = 0
+    /// Count of exceptions taken, by vector offset (diagnostics only).
+    public internal(set) var exceptionCounts: [UInt32: Int] = [:]
+    /// When set, illegal/unimplemented instructions stop instead of raising a program exception.
+    public var stopOnIllegal = false
+
+    var reservation: UInt32? = nil
+    var reservationGeneration: UInt64 = 0
+
+    // Software TLB: direct-mapped, tag = page | PR<<20 | valid<<21.
+    static let tlbSize = 1024
+    var iTag = [UInt32](repeating: 0, count: tlbSize), iPhys = [UInt32](repeating: 0, count: tlbSize)
+    var rTag = [UInt32](repeating: 0, count: tlbSize), rPhys = [UInt32](repeating: 0, count: tlbSize)
+    var wTag = [UInt32](repeating: 0, count: tlbSize), wPhys = [UInt32](repeating: 0, count: tlbSize)
+
+    static let carry: UInt32 = 0x2000_0000
+    static let overflow: UInt32 = 0x4000_0000
+    static let summaryOverflow: UInt32 = 0x8000_0000
 
     public init(bus: MemoryBus) { self.bus = bus }
 
+    func flushTLB() {
+        for i in 0..<Self.tlbSize { iTag[i] = 0; rTag[i] = 0; wTag[i] = 0 }
+    }
+
+    /// Executes one instruction or takes one pending interrupt.
+    /// Guest-visible exceptions are delivered architecturally; only emulator
+    /// limitations (unmapped hardware, unimplemented features) throw.
     @discardableResult
     public func step() throws -> UInt32 {
-        guard msr & 0x4001 == 0 else {
-            throw stop(0, "User mode or little-endian execution is not implemented")
+        advanceTime()
+        if msr & Self.msrEE != 0 {
+            if externalInterrupt { deliver(0x500, srr1Bits: 0, returnPC: pc); return 0 }
+            if decrementerPending { decrementerPending = false; deliver(0x900, srr1Bits: 0, returnPC: pc); return 0 }
         }
-        guard pc & 3 == 0 else { throw stop(0, "Unaligned instruction address") }
-        let instruction = try fetchInstruction()
-        lastInstruction = instruction
-        let op = instruction >> 26
-        let d = Int((instruction >> 21) & 31)
-        let a = Int((instruction >> 16) & 31)
-        let b = Int((instruction >> 11) & 31)
-        let uimm = instruction & 0xFFFF
-        let simm = Self.signExtend(uimm, bits: 16)
+        guard msr & Self.msrLE == 0 else { throw stop(0, "Little-endian mode is not implemented") }
+        let start = pc
+        do {
+            let instruction = try fetch(pc)
+            lastInstruction = instruction
+            try execute(instruction)
+            retired &+= 1
+            return instruction
+        } catch let interrupt as PPCInterrupt {
+            switch interrupt {
+            case .dsi(let address, let status): dar = address; dsisr = status; deliver(0x300, srr1Bits: 0, returnPC: start)
+            case .isi(let bits): deliver(0x400, srr1Bits: bits, returnPC: start)
+            case .alignment(let address, let status): dar = address; dsisr = status; deliver(0x600, srr1Bits: 0, returnPC: start)
+            case .program(let bits):
+                if stopOnIllegal && bits & 0x80000 != 0 { pc = start; throw stop(lastInstruction, "Illegal instruction") }
+                deliver(0x700, srr1Bits: bits, returnPC: start)
+            case .fpUnavailable: deliver(0x800, srr1Bits: 0, returnPC: start)
+            case .systemCall: retired &+= 1; deliver(0xC00, srr1Bits: 0, returnPC: start &+ 4)
+            }
+            return lastInstruction
+        }
+    }
+
+    private func advanceTime() {
+        tbPhase &+= 1
+        guard tbPhase >= timeBaseDivider else { return }
+        tbPhase = 0
+        timeBase &+= 1
+        let before = decrementer
+        decrementer &-= 1
+        if before & 0x8000_0000 == 0 && decrementer & 0x8000_0000 != 0 { decrementerPending = true }
+    }
+
+    /// MPCFPE32B section 6.4: save state, enter supervisor real mode at the vector.
+    func deliver(_ offset: UInt32, srr1Bits: UInt32, returnPC: UInt32) {
+        exceptionCounts[offset, default: 0] += 1
+        srr0 = returnPC
+        srr1 = (msr & 0x87C0_FF73) | srr1Bits
+        let keep = msr & (Self.msrME | Self.msrIP)
+        msr = keep | (msr & Self.msrILE != 0 ? Self.msrLE : 0)
+        pc = (msr & Self.msrIP != 0 ? 0xFFF0_0000 : 0) | offset
+        reservation = nil
+    }
+
+    // MARK: - Decode and execute
+
+    func execute(_ i: UInt32) throws {
+        let op = i >> 26
+        let d = Int((i >> 21) & 31), a = Int((i >> 16) & 31), b = Int((i >> 11) & 31)
+        let uimm = i & 0xFFFF
+        let simm = UInt32(bitPattern: Int32(Int16(bitPattern: UInt16(uimm))))
         let base = a == 0 ? 0 : gpr[a]
         var next = pc &+ 4
 
         switch op {
-        case 3: // twi
-            if trapCondition(UInt32(d), gpr[a], simm) { throw stop(instruction, "Trap exception not implemented") }
-        case 7: gpr[d] = gpr[a] &* simm // mulli
-        case 8: gpr[d] = add(~gpr[a], simm, carryIn: 1, setCarry: true) // subfic
-        case 10, 11:
-            guard instruction & 0x0020_0000 == 0 else { throw stop(instruction, "64-bit compare") }
-            compare(gpr[a], op == 10 ? uimm : simm, field: d >> 2, signed: op == 11)
-        case 12, 13:
-            gpr[d] = add(gpr[a], simm, setCarry: true)
-            if op == 13 { record(gpr[d]) }
+        case 3: if trapCondition(UInt32(d), gpr[a], simm) { throw PPCInterrupt.program(0x20000) }
+        case 7: gpr[d] = gpr[a] &* simm
+        case 8: gpr[d] = add(~gpr[a], simm, carryIn: 1, setCarry: true)
+        case 10: compare(gpr[a], uimm, field: d >> 2, signed: false)
+        case 11: compare(gpr[a], simm, field: d >> 2, signed: true)
+        case 12: gpr[d] = add(gpr[a], simm, setCarry: true)
+        case 13: gpr[d] = add(gpr[a], simm, setCarry: true); record(gpr[d])
         case 14: gpr[d] = base &+ simm
-        case 15: gpr[d] = base &+ (simm << 16)
+        case 15: gpr[d] = base &+ (uimm << 16)
         case 16:
             let taken = branchCondition(bo: d, bi: a)
-            if instruction & 1 != 0 { lr = next }
+            if i & 1 != 0 { lr = next }
             if taken {
-                let displacement = Self.signExtend(instruction & 0xFFFC, bits: 16)
-                next = instruction & 2 == 0 ? pc &+ displacement : displacement
+                let displacement = UInt32(bitPattern: Int32(Int16(bitPattern: UInt16(uimm & 0xFFFC))))
+                next = i & 2 == 0 ? pc &+ displacement : displacement
             }
-        case 17: throw stop(instruction, "System-call exception not implemented")
+        case 17:
+            guard i & 2 != 0 else { throw PPCInterrupt.program(0x80000) }
+            throw PPCInterrupt.systemCall
         case 18:
-            let displacement = Self.signExtend(instruction & 0x03FF_FFFC, bits: 26)
-            if instruction & 1 != 0 { lr = next }
-            next = instruction & 2 == 0 ? pc &+ displacement : displacement
-        case 19: try group19(instruction, next: &next)
+            let displacement = UInt32(bitPattern: Int32(bitPattern: (i & 0x03FF_FFFC) << 6) >> 6)
+            if i & 1 != 0 { lr = next }
+            next = i & 2 == 0 ? pc &+ displacement : displacement
+        case 19: try group19(i, next: &next)
         case 20, 21, 23:
             let shift = op == 23 ? Int(gpr[b] & 31) : b
-            let mask = Self.mask(begin: Int((instruction >> 6) & 31), end: Int((instruction >> 1) & 31))
+            let mask = Self.mask(begin: Int((i >> 6) & 31), end: Int((i >> 1) & 31))
             let rotated = Self.rotate(gpr[d], by: shift)
             gpr[a] = op == 20 ? (gpr[a] & ~mask) | (rotated & mask) : rotated & mask
-            if instruction & 1 != 0 { record(gpr[a]) }
+            if i & 1 != 0 { record(gpr[a]) }
         case 24: gpr[a] = gpr[d] | uimm
         case 25: gpr[a] = gpr[d] | (uimm << 16)
         case 26: gpr[a] = gpr[d] ^ uimm
         case 27: gpr[a] = gpr[d] ^ (uimm << 16)
         case 28: gpr[a] = gpr[d] & uimm; record(gpr[a])
         case 29: gpr[a] = gpr[d] & (uimm << 16); record(gpr[a])
-        case 31: try group31(instruction)
-        case 32...45:
-            let width: Int = [32, 33, 36, 37].contains(op) ? 4 : ([34, 35, 38, 39].contains(op) ? 1 : 2)
-            let store = [36, 37, 38, 39, 44, 45].contains(op)
-            let update = op & 1 != 0
-            try transfer(instruction, register: d, base: a, address: base &+ simm,
-                         width: width, store: store, update: update, signed: op == 42 || op == 43)
+        case 31: try group31(i)
+        case 32, 33: // lwz, lwzu
+            let ea = base &+ simm
+            if op == 33 && (a == 0 || a == d) { throw PPCInterrupt.program(0x80000) }
+            gpr[d] = try load(ea, 4); if op == 33 { gpr[a] = ea }
+        case 34, 35:
+            let ea = base &+ simm
+            if op == 35 && (a == 0 || a == d) { throw PPCInterrupt.program(0x80000) }
+            gpr[d] = try load(ea, 1); if op == 35 { gpr[a] = ea }
+        case 36, 37:
+            let ea = base &+ simm
+            if op == 37 && a == 0 { throw PPCInterrupt.program(0x80000) }
+            try store(ea, 4, gpr[d]); if op == 37 { gpr[a] = ea }
+        case 38, 39:
+            let ea = base &+ simm
+            if op == 39 && a == 0 { throw PPCInterrupt.program(0x80000) }
+            try store(ea, 1, gpr[d]); if op == 39 { gpr[a] = ea }
+        case 40, 41, 42, 43:
+            let ea = base &+ simm
+            if op & 1 != 0 && (a == 0 || a == d) { throw PPCInterrupt.program(0x80000) }
+            let value = try load(ea, 2)
+            gpr[d] = op >= 42 ? UInt32(bitPattern: Int32(Int16(bitPattern: UInt16(value)))) : value
+            if op & 1 != 0 { gpr[a] = ea }
+        case 44, 45:
+            let ea = base &+ simm
+            if op == 45 && a == 0 { throw PPCInterrupt.program(0x80000) }
+            try store(ea, 2, gpr[d]); if op == 45 { gpr[a] = ea }
         case 46, 47:
-            let address = base &+ simm
-            try aligned(address, width: 4, instruction: instruction)
-            if op == 46 && a >= d { throw stop(instruction, "Invalid lmw base register") }
+            let ea = base &+ simm
+            if ea & 3 != 0 { throw PPCInterrupt.alignment(dar: ea, dsisr: alignmentDSISR(i)) }
+            if op == 46 && a >= d && a != 0 { throw PPCInterrupt.program(0x80000) }
             for r in d..<32 {
-                let ea = address &+ UInt32((r - d) * 4)
-                if op == 46 { gpr[r] = try readData(ea) }
-                else { try writeData(ea, value: gpr[r]) }
+                let address = ea &+ UInt32((r - d) * 4)
+                if op == 46 { gpr[r] = try load(address, 4) } else { try store(address, 4, gpr[r]) }
             }
-        default: throw stop(instruction, "Unsupported primary opcode \(op)")
+        case 48...55: try floatingLoadStore(i, op: op, d: d, a: a, ea: base &+ simm)
+        case 59: try floatingSingle(i)
+        case 63: try floatingDouble(i)
+        default: throw PPCInterrupt.program(0x80000)
         }
         pc = next
-        retired &+= 1
-        timeBase &+= 1 // Diagnostic time only; not a modeled bus clock.
-        return instruction
     }
 
     private func group19(_ i: UInt32, next: inout UInt32) throws {
         let xo = (i >> 1) & 1023
         let d = Int((i >> 21) & 31), a = Int((i >> 16) & 31), b = Int((i >> 11) & 31)
         switch xo {
-        case 0:
-            let source = (cr >> (28 - (a >> 2) * 4)) & 15
-            setField(d >> 2, source)
+        case 0: setField(d >> 2, (cr >> (28 - (a >> 2) * 4)) & 15)
         case 16, 528:
-            if xo == 528 && d & 4 == 0 { throw stop(i, "bcctr may not decrement CTR") }
+            if xo == 528 && d & 4 == 0 { throw PPCInterrupt.program(0x80000) }
             let target = (xo == 16 ? lr : ctr) & ~3
             let taken = branchCondition(bo: d, bi: a)
             if i & 1 != 0 { lr = next }
             if taken { next = target }
-        case 50: throw stop(i, "Return-from-interrupt not implemented")
-        case 150: break // isync: execution is already serial and memory is coherent.
+        case 50:
+            try supervisor()
+            msr = (msr & ~0x87C0_FF73) | (srr1 & 0x87C0_FF73)
+            next = srr0 & ~3
+            reservation = nil
+        case 150: break
         case 33, 129, 193, 225, 257, 289, 417, 449:
             let left = crBit(a), right = crBit(b)
             let result: Bool
@@ -135,7 +258,7 @@ public final class PowerPC750 {
             }
             let bit = UInt32(1) << (31 - d)
             cr = result ? cr | bit : cr & ~bit
-        default: throw stop(i, "Unsupported opcode 19 XO \(xo)")
+        default: throw PPCInterrupt.program(0x80000)
         }
     }
 
@@ -145,13 +268,12 @@ public final class PowerPC750 {
         let x = gpr[a], y = gpr[b], s = gpr[d]
         let ea = (a == 0 ? 0 : x) &+ y
         let rc = i & 1 != 0
-        // XO-form arithmetic uses bit 21 as OE rather than part of the opcode.
-        let arithmetic = xo & 511
-        if [8, 10, 40, 104, 136, 138, 200, 202, 232, 234, 235, 266, 459, 491].contains(arithmetic) {
+        switch xo & 511 {
+        case 8, 10, 40, 104, 136, 138, 200, 202, 232, 234, 235, 266, 459, 491:
             let oe = xo & 512 != 0
             let carryIn: UInt32 = xer & Self.carry == 0 ? 0 : 1
             let result: UInt32
-            switch arithmetic {
+            switch xo & 511 {
             case 8: result = add(~x, y, carryIn: 1, setCarry: true, setOverflow: oe)
             case 10: result = add(x, y, setCarry: true, setOverflow: oe)
             case 40: result = add(~x, y, carryIn: 1, setOverflow: oe)
@@ -167,48 +289,57 @@ public final class PowerPC750 {
                 result = UInt32(truncatingIfNeeded: product)
                 if oe { setOverflow(product < Int64(Int32.min) || product > Int64(Int32.max)) }
             case 266: result = add(x, y, setOverflow: oe)
-            case 459, 491:
-                let signed = arithmetic == 491
-                let invalid = y == 0 || (signed && x == 0x8000_0000 && y == 0xFFFF_FFFF)
-                if invalid { throw stop(i, "Undefined integer division result") }
-                result = signed ? UInt32(bitPattern: Int32(bitPattern: x) / Int32(bitPattern: y)) : x / y
-                if oe { setOverflow(false) }
-            default: throw stop(i, "Arithmetic decode error")
+            case 459:
+                // Division by zero leaves an undefined result; 0 is this model's choice.
+                result = y == 0 ? 0 : x / y
+                if oe { setOverflow(y == 0) }
+            default:
+                let invalid = y == 0 || (x == 0x8000_0000 && y == 0xFFFF_FFFF)
+                result = invalid ? (Int32(bitPattern: x) < 0 && y == 0 ? 0xFFFF_FFFF : 0)
+                                 : UInt32(bitPattern: Int32(bitPattern: x) / Int32(bitPattern: y))
+                if oe { setOverflow(invalid) }
             }
             gpr[d] = result
             if rc { record(result) }
             return
+        default: break
         }
         switch xo {
-        case 0, 32:
-            guard i & 0x0020_0000 == 0 else { throw stop(i, "64-bit compare") }
-            compare(x, y, field: d >> 2, signed: xo == 0)
-        case 4:
-            if trapCondition(UInt32(d), x, y) { throw stop(i, "Trap exception not implemented") }
+        case 0, 32: compare(x, y, field: d >> 2, signed: xo == 0)
+        case 4: if trapCondition(UInt32(d), x, y) { throw PPCInterrupt.program(0x20000) }
         case 11, 75:
             if xo == 11 { gpr[d] = UInt32((UInt64(x) * UInt64(y)) >> 32) }
             else { gpr[d] = UInt32(truncatingIfNeeded: (Int64(Int32(bitPattern: x)) * Int64(Int32(bitPattern: y))) >> 32) }
             if rc { record(gpr[d]) }
         case 19: gpr[d] = cr
         case 20:
-            try aligned(ea, width: 4, instruction: i)
-            let physical = try translate(ea, instruction: false, write: false)
-            guard UInt64(physical) + 4 <= UInt64(bus.ram.count) else { throw stop(i, "lwarx outside RAM") }
+            if ea & 3 != 0 { throw PPCInterrupt.alignment(dar: ea, dsisr: alignmentDSISR(i)) }
+            let physical = try translate(ea, kind: .read)
             gpr[d] = try bus.read(physical)
-            reservation = (physical, bus.writeGeneration)
+            reservation = physical
+            reservationGeneration = bus.writeGeneration
         case 150:
-            guard rc else { throw stop(i, "stwcx requires Rc=1") }
-            try aligned(ea, width: 4, instruction: i)
-            let physical = try translate(ea, instruction: false, write: true)
-            let success = reservation?.address == physical && reservation?.generation == bus.writeGeneration
+            if ea & 3 != 0 { throw PPCInterrupt.alignment(dar: ea, dsisr: alignmentDSISR(i)) }
+            let physical = try translate(ea, kind: .write)
+            let success = reservation == physical && reservationGeneration == bus.writeGeneration
             if success { try bus.write(physical, value: s) }
             reservation = nil
             setField(0, (success ? 2 : 0) | ((xer >> 31) & 1))
-        case 23, 55, 87, 119, 151, 183, 215, 247, 279, 311, 343, 375, 407, 439:
-            let store = [151, 183, 215, 247, 407, 439].contains(xo)
-            let width = [87, 119, 215, 247].contains(xo) ? 1 : ([279, 311, 343, 375, 407, 439].contains(xo) ? 2 : 4)
-            try transfer(i, register: d, base: a, address: ea, width: width, store: store,
-                         update: xo & 32 != 0, signed: xo == 343 || xo == 375)
+        case 23, 55: // lwzx, lwzux
+            if xo == 55 && (a == 0 || a == d) { throw PPCInterrupt.program(0x80000) }
+            gpr[d] = try load(ea, 4); if xo == 55 { gpr[a] = ea }
+        case 87, 119:
+            if xo == 119 && (a == 0 || a == d) { throw PPCInterrupt.program(0x80000) }
+            gpr[d] = try load(ea, 1); if xo == 119 { gpr[a] = ea }
+        case 279, 311, 343, 375:
+            if xo & 32 != 0 && (a == 0 || a == d) { throw PPCInterrupt.program(0x80000) }
+            let value = try load(ea, 2)
+            gpr[d] = xo >= 343 ? UInt32(bitPattern: Int32(Int16(bitPattern: UInt16(value)))) : value
+            if xo & 32 != 0 { gpr[a] = ea }
+        case 151, 183, 215, 247, 407, 439:
+            if xo & 32 != 0 && a == 0 { throw PPCInterrupt.program(0x80000) }
+            let width = xo == 151 || xo == 183 ? 4 : (xo == 215 || xo == 247 ? 1 : 2)
+            try store(ea, width, s); if xo & 32 != 0 { gpr[a] = ea }
         case 24, 26, 28, 60, 124, 284, 316, 412, 444, 476, 536, 792, 824, 922, 954:
             var result: UInt32
             let shift = Int(y & 63)
@@ -229,162 +360,203 @@ public final class PowerPC750 {
                 result = UInt32(bitPattern: Int32(bitPattern: s) >> min(count, 31))
                 let lost = count >= 32 ? s != 0 : (count > 0 && s & ((UInt32(1) << count) - 1) != 0)
                 setCarry(s & 0x8000_0000 != 0 && lost)
-            case 922: result = Self.signExtend(s & 0xFFFF, bits: 16)
-            default: result = Self.signExtend(s & 0xFF, bits: 8)
+            case 922: result = UInt32(bitPattern: Int32(Int16(truncatingIfNeeded: s)))
+            default: result = UInt32(bitPattern: Int32(Int8(truncatingIfNeeded: s)))
             }
             gpr[a] = result
             if rc { record(result) }
-        case 83: gpr[d] = msr
+        case 83: try supervisor(); gpr[d] = msr
         case 144:
             let fields = (i >> 12) & 255
             for field in 0..<8 where fields & (UInt32(0x80) >> field) != 0 {
                 setField(field, (s >> (28 - field * 4)) & 15)
             }
-        case 146: msr = s
-        case 210: segments[a & 15] = s
-        case 242: segments[Int(y >> 28)] = s
+        case 146: try supervisor(); msr = s
+        case 210: try supervisor(); segments[a & 15] = s
+        case 242: try supervisor(); segments[Int(y >> 28)] = s
+        case 595: try supervisor(); gpr[d] = segments[a & 15]
+        case 659: try supervisor(); gpr[d] = segments[Int(y >> 28)]
         case 339, 371:
             let number = Int((i >> 16) & 31) | Int((i >> 11) & 31) << 5
-            if xo == 371 && number != 268 && number != 269 { throw stop(i, "Invalid time-base register") }
-            gpr[d] = try readSPR(number, instruction: i)
+            gpr[d] = try readSPR(number, timeBaseForm: xo == 371)
         case 467:
             let number = Int((i >> 16) & 31) | Int((i >> 11) & 31) << 5
-            try writeSPR(number, value: s, instruction: i)
+            try writeSPR(number, value: s)
         case 512:
             setField(d >> 2, xer >> 28)
             xer &= 0x0FFF_FFFF
         case 534, 790:
             let width = xo == 534 ? 4 : 2
-            try aligned(ea, width: width, instruction: i)
-            let value = try readData(ea, width: width)
-            gpr[d] = width == 4 ? value.byteSwapped : UInt32(UInt16(value).byteSwapped)
+            let value = try load(ea, width)
+            gpr[d] = width == 4 ? value.byteSwapped : UInt32(UInt16(truncatingIfNeeded: value).byteSwapped)
         case 662, 918:
             let width = xo == 662 ? 4 : 2
-            try aligned(ea, width: width, instruction: i)
             let value = width == 4 ? s.byteSwapped : UInt32(UInt16(truncatingIfNeeded: s).byteSwapped)
-            try writeData(ea, width: width, value: value)
-        case 595: gpr[d] = segments[a & 15]
-        case 659: gpr[d] = segments[Int(y >> 28)]
-        case 598, 854: break // sync/eieio: all accesses execute synchronously.
-        case 54, 86, 246, 278, 470, 982: break // No data/instruction cache in this interpreter.
-        case 306, 370, 566: break // BAT translation has no cached TLB entries.
-        case 1014:
-            guard spr[1008, default: 0] & 0x4000 != 0 else { throw stop(i, "dcbz with data cache disabled") }
-            let start = try translate(ea & ~UInt32(31), instruction: false, write: true, zeroBlock: true)
-            guard UInt64(start) + 32 <= UInt64(bus.ram.count) else { throw stop(i, "dcbz outside RAM") }
+            try store(ea, width, value)
+        case 533, 597: // lswx, lswi
+            var count = xo == 597 ? (b == 0 ? 32 : b) : Int(xer & 0x7F)
+            var address = xo == 597 ? (a == 0 ? 0 : x) : ea
+            var register = d, lane = 0
+            while count > 0 {
+                if lane == 0 { gpr[register] = 0 }
+                gpr[register] |= try load(address, 1) << UInt32(24 - lane * 8)
+                lane += 1; address &+= 1; count -= 1
+                if lane == 4 { lane = 0; register = (register + 1) & 31 }
+            }
+        case 661, 725: // stswx, stswi
+            var count = xo == 725 ? (b == 0 ? 32 : b) : Int(xer & 0x7F)
+            var address = xo == 725 ? (a == 0 ? 0 : x) : ea
+            var register = d, lane = 0
+            while count > 0 {
+                try store(address, 1, gpr[register] >> UInt32(24 - lane * 8))
+                lane += 1; address &+= 1; count -= 1
+                if lane == 4 { lane = 0; register = (register + 1) & 31 }
+            }
+        case 598, 854, 566: break // sync, eieio, tlbsync: accesses are synchronous.
+        case 54, 86, 246, 278, 982: // dcbst, dcbf, dcbtst, dcbt, icbi: no caches modeled
+            if xo == 54 || xo == 86 || xo == 982 { _ = try? translate(ea, kind: .read) }
+        case 470: try supervisor() // dcbi
+        case 306, 370: try supervisor(); flushTLB() // tlbie, tlbia
+        case 310, 438: // eciwx, ecowx
+            guard ear & 0x8000_0000 != 0 else { throw PPCInterrupt.dsi(dar: ea, dsisr: 0x0010_0000) }
+            throw stop(i, "External control (eciwx/ecowx) not implemented")
+        case 535, 567, 599, 631, 663, 695, 727, 759, 983:
+            try floatingIndexed(i, xo: xo, d: d, a: a, ea: ea)
+        case 1014: // dcbz
+            guard hid0 & 0x4000 != 0 else { throw PPCInterrupt.alignment(dar: ea, dsisr: alignmentDSISR(i)) }
+            let line = ea & ~UInt32(31)
+            let start = try translate(line, kind: .write)
             for offset in stride(from: UInt32(0), to: 32, by: 4) { try bus.write(start + offset, value: 0) }
-        default: throw stop(i, "Unsupported opcode 31 XO \(xo)")
+        default: throw PPCInterrupt.program(0x80000)
         }
     }
 
-    private func readSPR(_ number: Int, instruction: UInt32) throws -> UInt32 {
+    // MARK: - Special-purpose registers (MPC750UM Table 2-1)
+
+    private func readSPR(_ number: Int, timeBaseForm: Bool) throws -> UInt32 {
+        if timeBaseForm {
+            switch number {
+            case 268: return UInt32(truncatingIfNeeded: timeBase)
+            case 269: return UInt32(timeBase >> 32)
+            default: throw PPCInterrupt.program(0x80000)
+            }
+        }
         switch number {
         case 1: return xer
         case 8: return lr
         case 9: return ctr
-        case 268: return UInt32(truncatingIfNeeded: timeBase)
-        case 269: return UInt32(timeBase >> 32)
-        case 287: return 0x0008_0000 // Selected MPC750 v1.0 model, not host CPU identity.
-        case 528...543: return spr[number, default: 0]
-        default:
-            guard let value = spr[number] else { throw stop(instruction, "Unsupported SPR \(number)") }
-            return value
+        case 936, 937, 938, 939, 940, 941, 942, 943: // user-readable performance monitor copies
+            return performance[[936: 0, 940: 1, 937: 2, 938: 3, 941: 4, 942: 5, 939: 6, 943: 7][number]!]
+        default: break
+        }
+        try supervisor()
+        switch number {
+        case 18: return dsisr
+        case 19: return dar
+        case 22: return decrementer
+        case 25: return sdr1
+        case 26: return srr0
+        case 27: return srr1
+        case 272...275: return sprg[number - 272]
+        case 282: return ear
+        case 287: return pvr
+        case 528...535: return ibat[number - 528]
+        case 536...543: return dbat[number - 536]
+        case 952: return performance[0]
+        case 956: return performance[1]
+        case 953, 954, 957, 958: return performance[[953: 2, 954: 3, 957: 4, 958: 5][number]!]
+        case 955: return performance[6]
+        case 959: return performance[7]
+        case 1008: return hid0
+        case 1009: return hid1
+        case 1010: return iabr
+        case 1013: return dabr
+        case 1017: return l2cr
+        case 1019: return ictc
+        case 1020...1022: return thrm[number - 1020]
+        default: throw PPCInterrupt.program(0x80000)
         }
     }
 
-    private func writeSPR(_ number: Int, value: UInt32, instruction: UInt32) throws {
+    private func writeSPR(_ number: Int, value: UInt32) throws {
         switch number {
-        case 1: xer = value
-        case 8: lr = value
-        case 9: ctr = value
+        case 1: xer = value & 0xE000_007F; return
+        case 8: lr = value; return
+        case 9: ctr = value; return
+        default: break
+        }
+        try supervisor()
+        switch number {
+        case 18: dsisr = value
+        case 19: dar = value
+        case 22:
+            if decrementer & 0x8000_0000 == 0 && value & 0x8000_0000 != 0 { decrementerPending = true }
+            decrementer = value
+        case 25: sdr1 = value
+        case 26: srr0 = value
+        case 27: srr1 = value
+        case 272...275: sprg[number - 272] = value
+        case 282: ear = value
         case 284: timeBase = (timeBase & 0xFFFF_FFFF_0000_0000) | UInt64(value)
         case 285: timeBase = (timeBase & 0xFFFF_FFFF) | UInt64(value) << 32
-        case 528...543: spr[number] = value
-        case 1008: spr[number] = value & ~0xC00 // Immediate I/D cache flash invalidation.
-        case 1017:
-            guard value & 0x8020_0000 != 0x8020_0000 else {
-                throw stop(instruction, "L2 invalidation requested while enabled")
-            }
-            // No cache lines are retained: invalidation completes synchronously (L2IP=0).
-            spr[number] = value & 0xFFFF_E000
-        default:
-            guard spr[number] != nil else { throw stop(instruction, "Unsupported/read-only SPR \(number)") }
-            spr[number] = value
+        case 528...535: ibat[number - 528] = value
+        case 536...543: dbat[number - 536] = value
+        case 952: performance[0] = value
+        case 956: performance[1] = value
+        case 953, 954, 957, 958: performance[[953: 2, 954: 3, 957: 4, 958: 5][number]!] = value
+        case 955: performance[6] = value
+        case 959: performance[7] = value
+        case 1008: hid0 = value & ~0x0000_0C00 // ICFI/DCFI flash invalidates complete immediately.
+        case 1009: hid1 = value
+        case 1010: iabr = value
+        case 1013: dabr = value
+        case 1017: l2cr = value & ~0x0020_0001 // L2I completes at once; L2IP (bit 31) reads 0.
+        case 1019: ictc = value
+        case 1020...1022: thrm[number - 1020] = value
+        default: throw PPCInterrupt.program(0x80000)
         }
     }
 
-    private func transfer(_ i: UInt32, register: Int, base: Int, address: UInt32,
-                          width: Int, store: Bool, update: Bool, signed: Bool) throws {
-        if update && (base == 0 || (!store && base == register)) { throw stop(i, "Invalid update-form operands") }
-        try aligned(address, width: width, instruction: i)
-        if store { try writeData(address, width: width, value: gpr[register]) }
-        else {
-            let value = try readData(address, width: width)
-            gpr[register] = signed ? Self.signExtend(value, bits: 16) : value
+    func supervisor() throws {
+        if msr & Self.msrPR != 0 { throw PPCInterrupt.program(0x40000) }
+    }
+
+    // MARK: - Helpers
+
+    func alignmentDSISR(_ i: UInt32) -> UInt32 {
+        var value: UInt32
+        if i >> 26 == 31 {
+            value = ((i >> 1) & 3) << 15 | ((i >> 6) & 1) << 14 | ((i >> 7) & 0xF) << 10
+        } else {
+            value = ((i >> 26) & 1) << 14 | ((i >> 27) & 0xF) << 10
         }
-        if update { gpr[base] = address }
+        value |= ((i >> 21) & 31) << 5 | ((i >> 16) & 31)
+        return value
     }
 
-    public func fetchInstruction() throws -> UInt32 {
-        try bus.read(translate(pc, instruction: true, write: false))
-    }
-
-    private func readData(_ address: UInt32, width: Int = 4) throws -> UInt32 {
-        try bus.read(translate(address, instruction: false, write: false), width: width)
-    }
-
-    private func writeData(_ address: UInt32, width: Int = 4, value: UInt32) throws {
-        try bus.write(translate(address, instruction: false, write: true), width: width, value: value)
-    }
-
-    /// BAT-only MMU. A miss is a diagnostic stop, never an identity-map fallback.
-    private func translate(_ address: UInt32, instruction: Bool, write: Bool, zeroBlock: Bool = false) throws -> UInt32 {
-        guard msr & (instruction ? 0x20 : 0x10) != 0 else { return address }
-        let first = instruction ? 528 : 536
-        for index in stride(from: first, to: first + 8, by: 2) {
-            let upper = spr[index, default: 0], lower = spr[index + 1, default: 0]
-            guard upper & 2 != 0 else { continue } // Supervisor-valid; PR mode is stopped above.
-            let length = (upper >> 2) & 0x7FF
-            guard length & (length + 1) == 0 else { throw stop(lastInstruction, "Invalid BAT block length") }
-            let offsetMask = (length << 17) | 0x1FFFF
-            guard address & ~offsetMask == upper & 0xFFFE_0000 & ~offsetMask else { continue }
-            let permission = lower & 3
-            guard permission != 0 && (!write || permission == 2) else {
-                throw stop(lastInstruction, "BAT protection fault at \(hex(address)); guest exception not implemented")
-            }
-            if zeroBlock && lower & 0x60 != 0 { throw stop(lastInstruction, "dcbz on write-through/cache-inhibited BAT") }
-            return (lower & 0xFFFE_0000 & ~offsetMask) | (address & offsetMask)
-        }
-        throw stop(lastInstruction, "\(instruction ? "Instruction" : "Data") BAT miss at \(hex(address)); page-table translation not implemented")
-    }
-
-    private func aligned(_ address: UInt32, width: Int, instruction: UInt32) throws {
-        if address & UInt32(width - 1) != 0 { throw stop(instruction, "Alignment exception at \(hex(address)) not implemented") }
-    }
-
-    private func branchCondition(bo: Int, bi: Int) -> Bool {
+    func branchCondition(bo: Int, bi: Int) -> Bool {
         if bo & 4 == 0 { ctr &-= 1 }
         let countOK = bo & 4 != 0 || ((ctr != 0) != (bo & 2 != 0))
         let conditionOK = bo & 16 != 0 || (crBit(bi) == (bo & 8 != 0))
         return countOK && conditionOK
     }
 
-    private func crBit(_ bit: Int) -> Bool { cr & (UInt32(1) << (31 - bit)) != 0 }
-    private func setField(_ field: Int, _ value: UInt32) {
+    func crBit(_ bit: Int) -> Bool { cr & (UInt32(1) << (31 - bit)) != 0 }
+    func setField(_ field: Int, _ value: UInt32) {
         let shift = 28 - field * 4
         cr = (cr & ~(UInt32(15) << shift)) | ((value & 15) << shift)
     }
-    private func compare(_ left: UInt32, _ right: UInt32, field: Int, signed: Bool) {
+    func compare(_ left: UInt32, _ right: UInt32, field: Int, signed: Bool) {
         let less = signed ? Int32(bitPattern: left) < Int32(bitPattern: right) : left < right
         setField(field, (left == right ? 2 : (less ? 8 : 4)) | (xer >> 31))
     }
-    private func record(_ value: UInt32) { compare(value, 0, field: 0, signed: true) }
-    private func setCarry(_ value: Bool) { xer = value ? xer | Self.carry : xer & ~Self.carry }
-    private func setOverflow(_ value: Bool) {
+    func record(_ value: UInt32) { compare(value, 0, field: 0, signed: true) }
+    func setCarry(_ value: Bool) { xer = value ? xer | Self.carry : xer & ~Self.carry }
+    func setOverflow(_ value: Bool) {
         xer = value ? xer | Self.overflow | Self.summaryOverflow : xer & ~Self.overflow
     }
-    private func add(_ x: UInt32, _ y: UInt32, carryIn: UInt32 = 0,
-                     setCarry: Bool = false, setOverflow: Bool = false) -> UInt32 {
+    func add(_ x: UInt32, _ y: UInt32, carryIn: UInt32 = 0,
+             setCarry: Bool = false, setOverflow: Bool = false) -> UInt32 {
         let sum = UInt64(x) + UInt64(y) + UInt64(carryIn)
         let result = UInt32(truncatingIfNeeded: sum)
         if setCarry { self.setCarry(sum > UInt64(UInt32.max)) }
@@ -394,21 +566,18 @@ public final class PowerPC750 {
         }
         return result
     }
-    private func trapCondition(_ options: UInt32, _ x: UInt32, _ y: UInt32) -> Bool {
+    func trapCondition(_ options: UInt32, _ x: UInt32, _ y: UInt32) -> Bool {
         (options & 16 != 0 && Int32(bitPattern: x) < Int32(bitPattern: y)) ||
         (options & 8 != 0 && Int32(bitPattern: x) > Int32(bitPattern: y)) ||
         (options & 4 != 0 && x == y) || (options & 2 != 0 && x < y) || (options & 1 != 0 && x > y)
     }
-    private func stop(_ instruction: UInt32, _ reason: String) -> EmulationError {
+    func stop(_ instruction: UInt32, _ reason: String) -> EmulationError {
         .unsupported(pc: pc, instruction: instruction, reason: reason)
     }
-    private static func signExtend(_ value: UInt32, bits: Int) -> UInt32 {
-        UInt32(bitPattern: Int32(bitPattern: value << (32 - bits)) >> (32 - bits))
-    }
-    private static func rotate(_ value: UInt32, by shift: Int) -> UInt32 {
+    static func rotate(_ value: UInt32, by shift: Int) -> UInt32 {
         shift == 0 ? value : (value << shift) | (value >> (32 - shift))
     }
-    private static func mask(begin: Int, end: Int) -> UInt32 {
+    static func mask(begin: Int, end: Int) -> UInt32 {
         let left = UInt32.max >> begin, right = UInt32.max << (31 - end)
         return begin <= end ? left & right : left | right
     }

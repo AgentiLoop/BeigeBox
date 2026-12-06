@@ -1,4 +1,4 @@
-/// Standalone VIA register/timer foundation, not yet wired into Heathrow/CUDA.
+/// VIA register/timer model, wired to Heathrow and CUDA by Machine.
 /// Register semantics: WDC W65C22S data sheet, sections 2.1, 2.5–2.9, 2.13.
 /// tick() is an abstract decrement tick, NOT a pin/cycle-accurate PHI2 model.
 public final class VIA6522: MemoryMappedDevice {
@@ -11,7 +11,18 @@ public final class VIA6522: MemoryMappedDevice {
     public private(set) var interruptFlags: UInt8 = 0
     public private(set) var interruptEnable: UInt8 = 0
     public var irq: Bool { interruptFlags & interruptEnable & 0x7F != 0 }
-    private var auxiliary: UInt8 = 0
+    public private(set) var auxiliary: UInt8 = 0
+    /// Shift register contents; external-clock modes are clocked by the attached peripheral.
+    public var shiftRegister: UInt8 = 0
+    /// Called after port B output or direction changes (peripheral handshake lines).
+    public var onPortBChange: ((UInt8) -> Void)?
+    /// Called after the CPU writes or reads the shift register.
+    public var onShiftRegisterAccess: ((_ write: Bool) -> Void)?
+    /// ACR bits 4–2 (W65C22 Table 2-6): 3 = shift in, 7 = shift out, external clock.
+    public var shiftOut: Bool { auxiliary & 0x10 != 0 }
+    /// Peripheral completed an 8-bit shift (sets IFR bit 2).
+    public func completeShift() { interruptFlags |= 0x04 }
+    public var portBValue: UInt8 { (outputB & directionB) | (inputB & ~directionB) }
     private var timer1Latch: UInt16 = 0
     private var timer1: UInt16 = 0
     private var timer2Low: UInt8 = 0
@@ -37,6 +48,10 @@ public final class VIA6522: MemoryMappedDevice {
         case 7: value = UInt8(timer1Latch >> 8)
         case 8: interruptFlags &= ~0x20; value = UInt8(truncatingIfNeeded: timer2)
         case 9: value = UInt8(timer2 >> 8)
+        case 10:
+            interruptFlags &= ~0x04
+            value = shiftRegister
+            onShiftRegisterAccess?(false)
         case 11: value = auxiliary
         case 12: value = 0 // Only reset PCR state is modeled; handshake lines are not wired.
         case 13: value = interruptFlags | (irq ? 0x80 : 0)
@@ -50,9 +65,9 @@ public final class VIA6522: MemoryMappedDevice {
         try validate(offset, width: width, write: true)
         let byte = UInt8(truncatingIfNeeded: value)
         switch offset {
-        case 0: outputB = byte
+        case 0: outputB = byte; onPortBChange?(portBValue)
         case 1, 15: outputA = byte
-        case 2: directionB = byte
+        case 2: directionB = byte; onPortBChange?(portBValue)
         case 3: directionA = byte
         case 4, 6: timer1Latch = (timer1Latch & 0xFF00) | UInt16(byte)
         case 5:
@@ -68,9 +83,14 @@ public final class VIA6522: MemoryMappedDevice {
             timer2 = UInt16(byte) << 8 | UInt16(timer2Low)
             timer2Running = true; timer2Armed = true
             interruptFlags &= ~0x20
+        case 10:
+            interruptFlags &= ~0x04
+            shiftRegister = byte
+            onShiftRegisterAccess?(true)
         case 11:
-            guard byte & ~0x40 == 0 else {
-                throw EmulationError.configuration("VIA PB7 output, pulse counting, shift modes, and input latching not implemented")
+            let shiftMode = (byte >> 2) & 7
+            guard byte & 0xA3 == 0, [0, 3, 7].contains(shiftMode) else {
+                throw EmulationError.configuration("VIA ACR \(String(format: "0x%02X", byte)): PB7 output, pulse counting, latching or internally clocked shift modes not implemented")
             }
             auxiliary = byte
         case 12:
@@ -79,7 +99,7 @@ public final class VIA6522: MemoryMappedDevice {
         case 14:
             if byte & 0x80 != 0 { interruptEnable |= byte & 0x7F }
             else { interruptEnable &= ~(byte & 0x7F) }
-        default: throw EmulationError.configuration("VIA shift register not implemented")
+        default: throw EmulationError.configuration("VIA register \(offset) not implemented")
         }
     }
 

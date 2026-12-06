@@ -1,0 +1,79 @@
+import Foundation
+
+/// Beige Power Macintosh G3 board: MPC750 + MPC106 (Grackle) + Heathrow
+/// (VIA/CUDA, interrupts, DBDMA, NVRAM) + board ID latch.
+/// Time model: one instruction per CPU step; time base every
+/// `cpu.timeBaseDivider` instructions; the VIA runs at 783.36 kHz, i.e. one
+/// VIA tick per ~21.3 time-base ticks (TB = 66.82 MHz bus / 4).
+public final class Machine {
+    public let bus: MemoryBus
+    public let cpu: PowerPC750
+    public let grackle = Grackle()
+    public let heathrow = Heathrow()
+    public let pciMemory = PCIMemorySpace()
+    public let board: BoardRegisters
+    public let cuda: Cuda
+    /// Heathrow interrupt number of the VIA/CUDA source.
+    public static let viaInterrupt = 18
+
+    private var viaPhase = 0
+    private let instructionsPerVIATick: Int
+
+    public init(rom: [UInt8], ramSize: Int, machineID: UInt16 = 0x00EC) throws {
+        bus = try MemoryBus(ramSize: ramSize, rom: rom)
+        board = BoardRegisters(machineID: machineID)
+        cpu = PowerPC750(bus: bus)
+        cuda = Cuda(via: heathrow.via)
+        try grackle.attachPCIConfiguration(device: 16, configuration: heathrow)
+        pciMemory.attach(heathrow)
+        try bus.map(base: PCIMemorySpace.base, size: PCIMemorySpace.size, device: pciMemory)
+        try bus.map(base: Grackle.base, size: Grackle.size, device: grackle)
+        try bus.map(base: BoardRegisters.base, size: BoardRegisters.size, device: board)
+        // 16.705 MHz TB / 783.36 kHz VIA ≈ 21.33 TB ticks per VIA tick.
+        instructionsPerVIATick = max(1, Int(cpu.timeBaseDivider) * 64 / 3)
+        cuda.instructionsPerSecond = 16_705_000 * Int(cpu.timeBaseDivider)
+        cuda.onReset = { [unowned self] in self.resetRequested = true }
+        // Describe RAM as up to three SDRAM DIMMs (SPD at I²C 0xA0, 0xA2, 0xA4).
+        var remaining = ramSize >> 20
+        for slot in 0..<3 where remaining >= 16 {
+            var rank = 128
+            while rank > remaining { rank >>= 1 }
+            let ranks = remaining >= rank * 2 ? 2 : 1
+            cuda.i2c[UInt8(0xA0 + slot * 2)] = Cuda.spd(rankMiB: rank, ranks: ranks)
+            remaining -= rank * ranks
+        }
+        heathrow.scc.onTransmit = { [unowned self] _, byte in
+            self.serialOutput.append(byte)
+            if self.serialOutput.count > 65536 { self.serialOutput.removeFirst(32768) }
+        }
+    }
+
+    public var resetRequested = false
+    public private(set) var serialOutput: [UInt8] = []
+
+    /// Run up to `count` instructions; throws on emulator-level stops.
+    public func run(_ count: Int, perInstruction: ((PowerPC750) -> Void)? = nil) throws {
+        var remaining = count
+        while remaining > 0 {
+            let slice = min(remaining, 64)
+            for _ in 0..<slice {
+                perInstruction?(cpu)
+                try cpu.step()
+            }
+            remaining -= slice
+            viaPhase += slice
+            while viaPhase >= instructionsPerVIATick { viaPhase -= instructionsPerVIATick; heathrow.via.tick() }
+            cuda.tick(slice)
+            for (index, channel) in heathrow.dbdma.enumerated() where channel.status & 0x0400 != 0 {
+                channel.run(bus: bus, budget: 1)
+                if channel.interruptRaised { channel.interruptRaised = false; heathrow.setInterrupt(index, true); heathrow.setInterrupt(index, false) }
+            }
+            updateInterrupts()
+        }
+    }
+
+    public func updateInterrupts() {
+        heathrow.setInterrupt(Self.viaInterrupt, heathrow.via.irq)
+        cpu.externalInterrupt = heathrow.interruptPending
+    }
+}

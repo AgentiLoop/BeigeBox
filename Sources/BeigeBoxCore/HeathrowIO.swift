@@ -16,14 +16,21 @@ extension Heathrow: PCIMemoryTarget {
             address >= baseAddress && UInt64(address) < UInt64(baseAddress) + UInt64(Self.apertureSize)
     }
 
-    /// True when an enabled interrupt event is pending (CPU external interrupt line).
+    /// CPU external interrupt line: any enabled latched event or asserted level.
     public var interruptPending: Bool {
-        latchLevels()
-        return (interruptEvents[0] & interruptEnables[0]) | (interruptEvents[1] & interruptEnables[1]) != 0
+        ((interruptEvents[0] | interruptLevels[0]) & interruptEnables[0]) |
+            ((interruptEvents[1] | interruptLevels[1]) & interruptEnables[1]) != 0
     }
 
-    private func latchLevels() {
-        for bank in 0..<2 { interruptEvents[bank] |= interruptLevels[bank] & interruptEnables[bank] }
+    /// Drive interrupt source `number` (0–63); rising edges latch into the event register.
+    public func setInterrupt(_ number: Int, _ asserted: Bool) {
+        let bank = number < 32 ? 0 : 1, bit = UInt32(1) << UInt32(number & 31)
+        if asserted {
+            if interruptLevels[bank] & bit == 0 { interruptEvents[bank] |= bit }
+            interruptLevels[bank] |= bit
+        } else {
+            interruptLevels[bank] &= ~bit
+        }
     }
 
     public func memoryRead(_ address: UInt32, width: Int) throws -> UInt32 {
@@ -31,7 +38,6 @@ extension Heathrow: PCIMemoryTarget {
         switch offset {
         case 0x10..<0x30 where width == 4 && offset & 3 == 0:
             let bank = offset < 0x20 ? 1 : 0
-            latchLevels()
             switch offset & 0xC {
             case 0x0: return interruptEvents[bank].byteSwapped
             case 0x4: return interruptEnables[bank].byteSwapped
@@ -40,11 +46,28 @@ extension Heathrow: PCIMemoryTarget {
             }
         case 0x30..<0x40 where width == 4 && offset & 3 == 0:
             return featureControl[Int(offset - 0x30) / 4].byteSwapped
-        case 0x8000..<0x9000 where width == 4 && offset & 3 == 0:
-            let channel = Int(offset - 0x8000) >> 8, register = Int(offset & 0xFF) >> 2
-            return dbdma[channel][register].byteSwapped
+        case 0x8000..<0x8C00 where width == 4 && offset & 3 == 0:
+            let channel = dbdma[Int(offset - 0x8000) >> 8]
+            let value: UInt32
+            switch offset & 0xFF {
+            case 0x00, 0x04: value = channel.status
+            case 0x0C: value = channel.commandPointer
+            case 0x10: value = channel.interruptSelect
+            case 0x14: value = channel.branchSelect
+            case 0x18: value = channel.waitSelect
+            default: value = 0
+            }
+            return value.byteSwapped
+        case 0x14000..<0x14100 where width == 4 && offset & 0xF == 0:
+            // Sound codec (AWACS-family) block. Status: ready (bit 22) and
+            // codec revision in bits 15–12, as polled by the ROM at 0xFFF042DC.
+            // Codec control's busy bit (24) always reads clear: commands complete at once.
+            if offset == 0x14020 { return (0x0040_0000 | Self.codecRevision << 12).byteSwapped }
+            return soundRegisters[Int(offset - 0x14000) >> 4].byteSwapped & (offset == 0x14010 ? ~0x0000_0001 : ~0)
         case 0x16000..<0x18000 where width == 1 && offset & 0x1FF == 0:
             return try via.read(offset: (offset - 0x16000) >> 9, width: 1)
+        case 0x13000..<0x13040 where width == 1 && offset & 0xF == 0:
+            return UInt32(scc.read(offset - 0x13000))
         case 0x60000..<0x80000 where width == 1 && offset & 0xF == 0:
             return UInt32(nvram[Int(offset - 0x60000) >> 4])
         default:
@@ -64,21 +87,23 @@ extension Heathrow: PCIMemoryTarget {
             }
         case 0x30..<0x40 where width == 4 && offset & 3 == 0:
             featureControl[Int(offset - 0x30) / 4] = value.byteSwapped
-        case 0x8000..<0x9000 where width == 4 && offset & 3 == 0:
-            let channel = Int(offset - 0x8000) >> 8, register = Int(offset & 0xFF) >> 2
+        case 0x8000..<0x8C00 where width == 4 && offset & 3 == 0:
+            let channel = dbdma[Int(offset - 0x8000) >> 8]
             let raw = value.byteSwapped
-            if register == 0 {
-                // DBDMA ChannelControl: upper 16 bits select which status bits change.
-                let mask = raw >> 16
-                guard (raw & mask) & 0x8000 == 0 else {
-                    throw EmulationError.configuration("Heathrow DBDMA channel \(channel) RUN not implemented")
-                }
-                dbdma[channel][1] = (dbdma[channel][1] & ~mask) | (raw & mask & 0xFFFF)
-            } else if register != 1 {
-                dbdma[channel][register] = raw
+            switch offset & 0xFF {
+            case 0x00: channel.writeControl(raw)
+            case 0x0C: if channel.status & 0x0400 == 0 { channel.commandPointer = raw & ~0xF }
+            case 0x10: channel.interruptSelect = raw
+            case 0x14: channel.branchSelect = raw
+            case 0x18: channel.waitSelect = raw
+            default: break // CommandPtrHi and data2ptr are unused on 32-bit Heathrow
             }
+        case 0x14000..<0x14100 where width == 4 && offset & 0xF == 0:
+            soundRegisters[Int(offset - 0x14000) >> 4] = value.byteSwapped & (offset == 0x14010 ? ~0x0100_0000 : ~0)
         case 0x16000..<0x18000 where width == 1 && offset & 0x1FF == 0:
             try via.write(offset: (offset - 0x16000) >> 9, width: 1, value: value)
+        case 0x13000..<0x13040 where width == 1 && offset & 0xF == 0:
+            scc.write(offset - 0x13000, UInt8(truncatingIfNeeded: value))
         case 0x60000..<0x80000 where width == 1 && offset & 0xF == 0:
             nvram[Int(offset - 0x60000) >> 4] = UInt8(truncatingIfNeeded: value)
         default:

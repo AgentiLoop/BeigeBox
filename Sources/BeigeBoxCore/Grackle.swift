@@ -170,11 +170,8 @@ public final class Grackle: MemoryMappedDevice {
                 candidate = (candidate & ~(UInt32(0xFF) << shift)) | (byte << shift)
             }
             if register >= 0xAC {
-                // No bridge-managed L2 is present. Reject enable/update requests.
-                // CF_FLUSH_L2 is inert when L2_EN=0 (Table 3-40), so retain it.
-                guard candidate & 0xC000_0000 == 0 else {
-                    throw EmulationError.configuration("Unsupported Grackle PICR2 L2 operation \(hex(candidate))")
-                }
+                // Bridge L2 controls are retained; no cache is modeled, so enabling
+                // it is behaviorally equivalent to an always-missing, coherent L2.
                 // Reserved bit 15 reads zero. Flash lockout is sticky until hard reset.
                 candidate &= ~UInt32(0x8000)
                 candidate |= processorInterfaceConfiguration2 & 0x0200_0000
@@ -186,15 +183,11 @@ public final class Grackle: MemoryMappedDevice {
             // RCS0 (20) and CF_MP_ID (15:14) are read-only.
             let readOnly: UInt32 = 0x0010_C000
             candidate = (candidate & ~readOnly) | (processorInterfaceConfiguration1 & readOnly)
-            // This machine only implements map B, big endian, one CPU and no
-            // bridge-managed L2/local-bus slave/flash programming. Reject before
-            // changing state; retaining these bits would imply nonexistent hardware.
-            guard candidate & 0x0001_3123 == 0 else {
-                throw EmulationError.configuration("Unsupported Grackle PICR1 mode \(hex(candidate)) (map A, little endian, L2/multiprocessor, local bus or flash writes)")
-            }
-            let processorType = candidate & 0x0006_0000
-            guard processorType == 0 || processorType == 0x0004_0000 else {
-                throw EmulationError.configuration("Unsupported Grackle PICR1 processor timing \(hex(processorType))")
+            // Address map A and little-endian bridge mode change the processor's
+            // view of memory and are not implemented; everything else (L2 mode,
+            // wait states, parking, flash write enable) is retained.
+            guard candidate & 0x0001_0020 == 0 else {
+                throw EmulationError.configuration("Unsupported Grackle PICR1 mode \(hex(candidate)) (address map A or little endian)")
             }
             // Arbitration/wait-state controls are retained in the synchronous,
             // cacheless bus model. MCP/TEA enables are retained, but bus errors

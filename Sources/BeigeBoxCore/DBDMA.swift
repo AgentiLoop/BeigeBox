@@ -1,0 +1,94 @@
+/// Apple descriptor-based DMA (DBDMA) channel engine.
+/// Channel registers (little-endian): 0x00 ChannelControl (mask<<16 | value),
+/// 0x04 ChannelStatus, 0x08 CommandPtrHi, 0x0C CommandPtrLo, 0x10 InterruptSelect,
+/// 0x14 BranchSelect, 0x18 WaitSelect. Status: RUN 0x8000, PAUSE 0x4000,
+/// FLUSH 0x2000, WAKE 0x1000, DEAD 0x0800, ACTIVE 0x0400, BT 0x0100, S7–S0.
+/// Descriptor (16 bytes LE): reqCount | cmd<<28 | key<<24 | i<<20 | b<<18 | w<<16;
+/// address; cmdDep; resCount | xferStatus<<16.
+/// Reference: Apple "DBDMA" chapter of the Macintosh Technology in the Common
+/// Hardware Reference Platform (CHRP Mac I/O) documentation.
+public final class DBDMAChannel {
+    public var control: UInt32 { status }
+    public private(set) var status: UInt32 = 0
+    public var commandPointer: UInt32 = 0
+    public var interruptSelect: UInt32 = 0, branchSelect: UInt32 = 0, waitSelect: UInt32 = 0
+    public var interruptRaised = false
+    private var waitingNext: UInt32? = nil
+    /// Device side: called for OUTPUT commands with the bytes read from memory.
+    public var output: (([UInt8]) -> Void)?
+    /// Device side: supplies bytes for INPUT commands (nil = device not ready, wait).
+    public var input: ((Int) -> [UInt8]?)?
+
+    public init() {}
+
+    public func writeControl(_ raw: UInt32) {
+        let mask = (raw >> 16) & 0xF0FF, value = raw & mask
+        let wasRunning = status & 0x8000 != 0
+        status = (status & ~mask) | value
+        if status & 0x8000 != 0 && !wasRunning { status |= 0x0400; status &= ~0x0800 }
+        if status & 0x8000 == 0 { status &= ~0x0400 }
+        if status & 0x2000 != 0 { status &= ~0x2000 } // FLUSH completes immediately
+    }
+
+    private func condition(_ select: UInt32, _ mode: UInt32) -> Bool {
+        let mask = (select >> 16) & 0xFF, value = select & 0xFF
+        let hit = (status & mask) == (value & mask)
+        switch mode { case 1: return hit; case 2: return !hit; case 3: return true; default: return false }
+    }
+
+    /// Execute up to `budget` descriptors against physical memory.
+    public func run(bus: MemoryBus, budget: Int) {
+        var remaining = budget
+        if let next = waitingNext {
+            if condition(waitSelect, 1) && status & 0x8400 == 0x8400 { return }
+            waitingNext = nil
+            commandPointer = next
+        }
+        while remaining > 0 && status & 0x8400 == 0x8400 && status & 0x4000 == 0 {
+            remaining -= 1
+            let p = commandPointer
+            guard let w0 = try? bus.read(p).byteSwapped,
+                  let address = try? bus.read(p + 4).byteSwapped,
+                  let dependency = try? bus.read(p + 8).byteSwapped else {
+                status |= 0x0800; status &= ~0x0400; return // DEAD
+            }
+            let command = w0 >> 28, key = (w0 >> 24) & 7
+            let i = (w0 >> 20) & 3, b = (w0 >> 18) & 3, w = (w0 >> 16) & 3
+            let count = Int(w0 & 0xFFFF)
+            var residual = 0
+            switch command {
+            case 0, 1: // OUTPUT_MORE / OUTPUT_LAST
+                guard key == 0 else { status |= 0x0800; status &= ~0x0400; return }
+                var bytes = [UInt8](); bytes.reserveCapacity(count)
+                for k in 0..<count { bytes.append(UInt8((try? bus.read(address &+ UInt32(k), width: 1)) ?? 0)) }
+                output?(bytes)
+            case 2, 3: // INPUT_MORE / INPUT_LAST
+                guard key == 0 else { status |= 0x0800; status &= ~0x0400; return }
+                guard let bytes = input?(count) else { return } // device not ready: retry later
+                for (k, byte) in bytes.prefix(count).enumerated() { try? bus.write(address &+ UInt32(k), width: 1, value: UInt32(byte)) }
+                residual = max(0, count - bytes.count)
+            case 4: // STORE_QUAD: store cmdDep (1, 2 or 4 bytes) at address
+                let width = count & 7 == 4 ? 4 : (count & 7 == 2 ? 2 : 1)
+                let value = width == 4 ? dependency.byteSwapped : (width == 2 ? UInt32(UInt16(truncatingIfNeeded: dependency).byteSwapped) : dependency & 0xFF)
+                try? bus.write(address, width: width, value: value)
+            case 5: // LOAD_QUAD
+                let width = count & 7 == 4 ? 4 : (count & 7 == 2 ? 2 : 1)
+                if let raw = try? bus.read(address, width: width) {
+                    let value = width == 4 ? raw.byteSwapped : (width == 2 ? UInt32(UInt16(truncatingIfNeeded: raw).byteSwapped) : raw)
+                    try? bus.write(p + 8, value: value.byteSwapped)
+                }
+            case 6: break // NOP
+            case 7: status &= ~0x0400; return // STOP
+            default: status |= 0x0800; status &= ~0x0400; return
+            }
+            // Write back residual count and transfer status.
+            try? bus.write(p + 12, value: (UInt32(residual) | (status & 0xFFFF) << 16).byteSwapped)
+            if condition(interruptSelect, i) { interruptRaised = true }
+            let next: UInt32
+            if condition(branchSelect, b) { next = dependency; status |= 0x0100 }
+            else { next = p &+ 16; status &= ~0x0100 }
+            if w != 0 && condition(waitSelect, w) { waitingNext = next; return }
+            commandPointer = next
+        }
+    }
+}

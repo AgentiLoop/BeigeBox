@@ -17,8 +17,12 @@ public final class Heathrow: MemoryMappedDevice {
     public internal(set) var interruptEnables: [UInt32] = [0, 0]
     public var interruptLevels: [UInt32] = [0, 0]
     public internal(set) var featureControl: [UInt32] = [0, 0, 0, 0] // 0x30–0x3C
-    var dbdma = [[UInt32]](repeating: [UInt32](repeating: 0, count: 64), count: 16)
+    public let dbdma = (0..<12).map { _ in DBDMAChannel() }
     public internal(set) var nvram = [UInt8](repeating: 0, count: 8192)
+    var soundRegisters = [UInt32](repeating: 0, count: 16)
+    public let scc = SCC85C30()
+    /// Sound codec revision reported in the status register (model choice).
+    static let codecRevision: UInt32 = 3
 
     public init() {}
 

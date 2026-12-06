@@ -2,7 +2,7 @@
 
 An original Swift emulator project targeting the **Beige Power Macintosh G3** and eventually **Mac OS 8, Mac OS 9, and Mac OS X 10.0**.
 
-**Status: boots to the Mac OS gray screen.** Both supplied ROMs run power-on self test, Open Firmware and the Mac OS ROM (nanokernel + 68k emulator) to the classic gray desktop with the flashing "no bootable disk" icon at 640×480×8 on the emulated ATI Rage II+, in about 20 s (≈30 MIPS on Apple M4). Run `swift run -c release BeigeBox --rom PATH --steps 2000000000 --display` for a live window, or `--screenshot out.png` for a headless capture. Booting an installed Mac OS still needs a boot-disk option and validation of the IDE/SCSI paths; no disk image has been tested yet.
+**Status: not stable yet.** This is early bring-up software; expect bugs, missing hardware and breaking changes. It boots the Mac OS 8.5 install disc. With no disk attached, both supplied ROMs run power-on self test, Open Firmware and the Mac OS ROM (nanokernel + 68k emulator) to the classic gray desktop with the flashing "no bootable disk" icon at 640×480×8 on the emulated ATI Rage II+, in about 20 s (≈30 MIPS on Apple M4). Run `swift run -c release BeigeBox --rom PATH --steps 2000000000 --display` for a live window, or `--screenshot out.png` for a headless capture. Attach a CD image with `--cdrom PATH` (IDE) or `--scsi-cdrom PATH` (SCSI), and a hard-disk image with `--disk PATH`. The sections below were written at earlier milestones and lag behind this status.
 
 ## Build and run
 
@@ -82,3 +82,7 @@ These are observed file hashes, not an authenticity certification. Supply your o
 5. Reach ROM/Open Firmware operation, then validate separately with user-supplied Mac OS 8, 9 and X 10.0 install media. Record exact release compatibility, boot evidence and failures rather than assuming one OS validates another.
 
 No emulator source was copied or consulted in this implementation. See `Docs/References.md` for primary hardware manuals and explicit modeling boundaries.
+
+## License
+
+MIT — see [LICENSE](LICENSE). ROMs and operating-system media are not covered by this license and are not included.

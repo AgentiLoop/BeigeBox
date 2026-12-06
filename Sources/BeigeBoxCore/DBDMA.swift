@@ -33,6 +33,8 @@ public final class DBDMAChannel {
     public var output: (([UInt8]) -> Void)?
     /// Device side: supplies bytes for INPUT commands (nil = device not ready, wait).
     public var input: ((Int) -> [UInt8]?)?
+    /// Diagnostic trace of INPUT descriptors.
+    public var trace: ((String) -> Void)?
 
     public init() {}
 
@@ -87,6 +89,7 @@ public final class DBDMAChannel {
                 // (e.g. sound input) complete immediately with silence.
                 let supplied: [UInt8]? = input == nil ? [UInt8](repeating: 0, count: count) : input?(count)
                 guard let bytes = supplied else { return }
+                trace?("INPUT cmd \(command) req \(count) got \(bytes.count) at \(String(address, radix: 16)) descriptor \(String(p, radix: 16))")
                 for (k, byte) in bytes.prefix(count).enumerated() { try? bus.write(address &+ UInt32(k), width: 1, value: UInt32(byte)) }
                 residual = max(0, count - bytes.count)
             case 4: // STORE_QUAD: store cmdDep (1, 2 or 4 bytes) at address

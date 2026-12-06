@@ -62,6 +62,9 @@ public final class PowerPC750 {
     /// Count of exceptions taken, by vector offset (diagnostics only).
     public internal(set) var exceptionCounts: [UInt32: Int] = [:]
     public internal(set) var illegalOpcodes: [UInt32: Int] = [:]
+    /// Called as an exception is about to be delivered, with the pre-exception state still in
+    /// place: vector offset, return PC, SRR1 status bits (diagnostics only).
+    public var exceptionHook: ((UInt32, UInt32, UInt32) -> Void)?
     /// When set, illegal/unimplemented instructions stop instead of raising a program exception.
     public var stopOnIllegal = false
 
@@ -78,9 +81,6 @@ public final class PowerPC750 {
     static let overflow: UInt32 = 0x4000_0000
     static let summaryOverflow: UInt32 = 0x8000_0000
 
-    public init(bus: MemoryBus) { self.bus = bus }
-
-    var fetchPage: UInt32 = 1 // never page-aligned: invalid
 
     /// Hard reset: registers return to their power-on values and execution restarts at the
     /// 0xFFF00100 vector. `retired` and the diagnostic counters keep counting.
@@ -104,6 +104,9 @@ public final class PowerPC750 {
         flushTLB()
     }
 
+    public init(bus: MemoryBus) { self.bus = bus }
+
+    var fetchPage: UInt32 = 1 // never page-aligned: invalid
     var fetchBase: UnsafeMutablePointer<UInt8>? = nil
 
     func flushTLB() {
@@ -157,6 +160,7 @@ public final class PowerPC750 {
 
     /// MPCFPE32B section 6.4: save state, enter supervisor real mode at the vector.
     func deliver(_ offset: UInt32, srr1Bits: UInt32, returnPC: UInt32) {
+        exceptionHook?(offset, returnPC, srr1Bits)
         exceptionCounts[offset, default: 0] += 1
         srr0 = returnPC
         srr1 = (msr & 0x87C0_FF73) | srr1Bits

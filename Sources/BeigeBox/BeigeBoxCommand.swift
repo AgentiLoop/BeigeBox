@@ -184,6 +184,32 @@ struct BeigeBoxCommand {
         if ProcessInfo.processInfo.environment["BEIGEBOX_DIAG"] != nil {
             machine.cuda.trace = { ring.add("[\(cpu.retired)] \($0)") }
         }
+        // BEIGEBOX_EXC_LOG=PATH: one line per guest exception other than interrupts, decrementer,
+        // FP-unavailable, system calls and trap instructions, plus each change of the current
+        // application (CurApName): what a guest program was doing when it died.
+        let exceptionLog = ProcessInfo.processInfo.environment["BEIGEBOX_EXC_LOG"].flatMap { path -> FileHandle? in
+            FileManager.default.createFile(atPath: path, contents: nil)
+            return FileHandle(forWritingAtPath: path)
+        }
+        var currentApp = ""
+        func appName() -> String {
+            let length = min(Int(cpu.peek(0x910) ?? 0), 31)
+            return String(decoding: (0..<length).map { UInt8(cpu.peek(0x911 + UInt32($0)) ?? 63) }, as: UTF8.self)
+        }
+        if let exceptionLog {
+            cpu.exceptionHook = { vector, pc, bits in
+                if [0x500, 0x800, 0x900, 0xC00].contains(vector) || (vector == 0x700 && bits == 0x20000) { return }
+                exceptionLog.write(Data("[\(cpu.retired)] \(String(vector, radix: 16)) pc \(hex(pc)) instr \(hex(cpu.peek(pc, width: 4) ?? 0)) dar \(hex(cpu.dar)) dsisr \(hex(cpu.dsisr)) bits \(hex(bits)) msr \(hex(cpu.msr)) 68k \(hex(cpu.gpr[24])) lr \(hex(cpu.lr)) app \(appName())\n".utf8))
+            }
+        }
+        // BEIGEBOX_IO_LOG=PATH: MESH sequence commands, CDBs, outcomes and DBDMA channel 0 inputs.
+        if let path = ProcessInfo.processInfo.environment["BEIGEBOX_IO_LOG"], FileManager.default.createFile(atPath: path, contents: nil),
+           let ioLog = FileHandle(forWritingAtPath: path) {
+            var pendingLines = ""
+            let write: (String) -> Void = { pendingLines += "[\(cpu.retired)] \($0)\n"; if $0.hasPrefix("MESH CDB") || $0.hasPrefix("MESH exception") { ioLog.write(Data(pendingLines.utf8)); pendingLines = "" } }
+            machine.heathrow.mesh.trace = { write("MESH \($0)") }
+            machine.heathrow.dbdma[0].trace = { write("DMA \($0)") }
+        }
         let sampleFrom = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SAMPLE_FROM"] ?? "") ?? .max
         let scriptAt = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT_AT"] ?? "") ?? .max // TEMP-SCRIPT
         let script = ((try? String(contentsOfFile: ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT"] ?? "", encoding: .utf8)) ?? "").split(separator: "\n").map { $0.split(separator: " ").map(String.init) }.filter { !$0.isEmpty }
@@ -263,6 +289,10 @@ struct BeigeBoxCommand {
                         screenshot(machine, c[1]); fflush(stdout); scriptPC += 1
                     default: scriptPC += 1
                     }
+                }
+                if let exceptionLog, cpu.retired % 2_000_000 == 0 {
+                    let name = appName()
+                    if name != currentApp { currentApp = name; exceptionLog.write(Data("[\(cpu.retired)] APP \(name)\n".utf8)) }
                 }
                 if cpu.retired >= sampleFrom && cpu.retired & 1023 == 0 {
                     if cpu.pc >> 24 == 0x68 { samples[cpu.gpr[24], default: 0] += 1 } else { ppcSamples[cpu.pc & ~0xFF, default: 0] += 1 }

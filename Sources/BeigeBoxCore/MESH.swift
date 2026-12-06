@@ -212,11 +212,14 @@ public final class MESH {
         }
     }
 
+    /// Diagnostic trace of sequence commands, CDBs and their outcomes.
+    public var trace: ((String) -> Void)?
+
     private func updateIRQ() { onInterrupt?(interrupt & intrMask != 0) }
-    private func done() { interrupt |= 0x01; reqLowReads = 2; updateIRQ() }
+    private func done() { trace?("done count \(count) phase \(phase.map { "\($0)" } ?? "-") data \(dataInIndex)/\(dataIn.count)"); interrupt |= 0x01; reqLowReads = 2; updateIRQ() }
     var reqLowReads = 0
-    private func raiseException(_ bits: UInt8) { exception |= bits; interrupt |= 0x02; updateIRQ() }
-    private func raiseError(_ bits: UInt8) { error |= bits; interrupt |= 0x04; updateIRQ() }
+    private func raiseException(_ bits: UInt8) { trace?("exception \(bits) count \(count) phase \(phase.map { "\($0)" } ?? "-") data \(dataInIndex)/\(dataIn.count)"); exception |= bits; interrupt |= 0x02; updateIRQ() }
+    private func raiseError(_ bits: UInt8) { trace?("error \(bits)"); error |= bits; interrupt |= 0x04; updateIRQ() }
 
     private func busFree() {
         busy = false; arbitrated = false; phase = nil; target = nil
@@ -232,6 +235,7 @@ public final class MESH {
         let op = value & 0x0F, useDMA = value & 0x80 != 0, attention = value & 0x20 != 0
         if logging && log.count > 3000 { log.removeFirst(1000) }
         if logging { log.append(String(format: "seq %02X count %d phase %@", value, count, phase.map { "\($0)" } ?? "-")) }
+        trace?("seq \(String(value, radix: 16)) count \(count) phase \(phase.map { "\($0)" } ?? "-") fifo \(fifo.count)")
         switch op {
         case 0x1: // ARBITRATE
             if busy && target != nil { raiseException(0x04); return }
@@ -350,6 +354,7 @@ public final class MESH {
         dataIn = result.dataIn; dataInIndex = 0
         dataOutRemaining = result.dataOutLength; dataOutBuffer = []
         log.append("CDB " + cdb.map { String(format: "%02X", $0) }.joined(separator: " ") + " -> \(result.dataIn.count) bytes, status \(result.status)")
+        trace?(log[log.count - 1])
         if !dataIn.isEmpty { phase = .dataIn }
         else if dataOutRemaining > 0 { phase = .dataOut }
         else { phase = .status }

@@ -120,6 +120,7 @@ public final class MESH {
     public var onInterrupt: ((Bool) -> Void)?
     public var dma: DBDMAChannel?
     public var log: [String] = []
+    public var cdbCount = 0
 
     var count = 0
     var fifo: [UInt8] = []
@@ -216,7 +217,7 @@ public final class MESH {
 
     private func command(_ value: UInt8) {
         let op = value & 0x0F, useDMA = value & 0x80 != 0, attention = value & 0x20 != 0
-        if logging && log.count > 3000 { return command2(value) }
+        if logging && log.count > 3000 { log.removeFirst(1000) }
         if logging { log.append(String(format: "seq %02X count %d phase %@", value, count, phase.map { "\($0)" } ?? "-")) }
         switch op {
         case 0x1: // ARBITRATE
@@ -330,6 +331,7 @@ public final class MESH {
 
     private func execute(_ cdb: [UInt8]) {
         guard let target else { return }
+        cdbCount += 1
         let result = target.execute(cdb)
         statusByte = result.status
         dataIn = result.dataIn; dataInIndex = 0

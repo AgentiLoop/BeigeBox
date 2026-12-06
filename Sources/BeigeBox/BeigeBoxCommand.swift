@@ -132,11 +132,22 @@ struct BeigeBoxCommand {
         print("Reset PC: \(hex(cpu.pc)) | budget: \(steps)")
         if let start = ProcessInfo.processInfo.environment["BEIGEBOX_MMIO_TRACE"].flatMap({ UInt64($0) }) {
             var printed = 0
+            let filter = UInt32(ProcessInfo.processInfo.environment["BEIGEBOX_MMIO_PREFIX"] ?? "", radix: 16)
             bus.accessHook = { address, width, write, value in
                 guard cpu.retired >= start, printed < 40_000_000 else { return }
+                if let f = filter, address & 0xFFFF_FF00 != f { return }
                 printed += 1
                 print("MMIO[\(cpu.retired)] pc=\(hex(cpu.pc)) \(write ? "W" : "R")\(width * 8) \(hex(address)) = \(hex(value))")
             }
+        }
+        let ring = DiagRing()
+        let diagEvery = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_DIAG_EVERY"] ?? "0") ?? 0
+        if ProcessInfo.processInfo.environment["BEIGEBOX_DIAG"] != nil {
+            machine.cuda.trace = { ring.add("[\(cpu.retired)] \($0)") }
+        }
+        let dumpDiag = {
+            print(machine.diagnostics())
+            if !ring.lines.isEmpty { print("CUDA trace tail:"); for line in ring.lines.suffix(60) { print("  " + line) } }
         }
         let breakpoints = Set((ProcessInfo.processInfo.environment["BEIGEBOX_BREAK"] ?? "")
             .split(separator: ",").compactMap { UInt32($0.replacingOccurrences(of: "0x", with: ""), radix: 16) })
@@ -149,7 +160,15 @@ struct BeigeBoxCommand {
             var hits = Int(ProcessInfo.processInfo.environment["BEIGEBOX_TRACE_HIT"] ?? "1") ?? 1
             if traceAtPC != nil { traceFrom = .max }
             let slow = trace > 0 || !breakpoints.isEmpty
+            let snapEvery = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SNAP_EVERY"] ?? "0") ?? 0
             try machine.run(steps) { cpu in
+                if snapEvery > 0 && cpu.retired % snapEvery == 0 && cpu.retired > 0 {
+                    screenshot(machine, "/tmp/snap-\(cpu.retired / 1_000_000_000)B.png")
+                    print("MESH CDBs so far: \(machine.heathrow.mesh.log.count)"); fflush(stdout)
+                }
+                if diagEvery > 0 && cpu.retired % diagEvery == 0 {
+                    print("PROGRESS \(cpu.retired / 1_000_000)M CDBs \(machine.heathrow.mesh.cdbCount) cudaPackets \(machine.cuda.packetCount) ticks \((try? bus.read(0x16A)) ?? 0) irq500 \(cpu.exceptionCounts[0x500, default: 0]) pc \(hex(cpu.pc))")
+                }
                 recent[cursor] = (cpu.pc, 0)
                 cursor = (cursor + 1) & 31
                 guard slow else { return }
@@ -169,12 +188,12 @@ struct BeigeBoxCommand {
                 print("  \(hex(pc)): \(hex(instruction))")
             }
             dump(cpu)
-            summary(machine, started)
+            summary(machine, started); dumpDiag()
             report(bus)
             exit(2)
         }
         dump(cpu)
-        summary(machine, started)
+        summary(machine, started); dumpDiag()
         report(bus)
         if let path = options["--screenshot"] { screenshot(machine, path) }
     }
@@ -234,4 +253,9 @@ struct BeigeBoxCommand {
 final class MachineBox: @unchecked Sendable {
     let machine: Machine
     init(_ machine: Machine) { self.machine = machine }
+}
+
+final class DiagRing {
+    var lines: [String] = []
+    func add(_ line: String) { lines.append(line); if lines.count > 400 { lines.removeFirst(200) } }
 }

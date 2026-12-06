@@ -18,6 +18,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     public let vram: UnsafeMutablePointer<UInt8>
     var registers = [UInt32](repeating: 0, count: 256)
     var pll = [UInt8](repeating: 0, count: 64)
+    var intControlWrites: [UInt8] = []
     /// Register block 1 (aperture 0x7FF800–0x7FFBFF: scaler/engine extensions), stored only.
     var block1 = [UInt8](repeating: 0, count: 1024)
     public var palette = [UInt8](repeating: 0, count: 768)
@@ -255,6 +256,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             return
         case 0xE0 / 4: return // CONFIG_CHIP_ID is read-only
         case 0x18 / 4 where shift == 0:
+            if intControlWrites.count < 64 { intControlWrites.append(byte) }
             // CRTC_INT_CNTL: interrupt status bits (1, 3, 5, …) are write-one-to-clear; keep enables.
             registers[index] = (registers[index] & ~0xFF) | UInt32(byte & 0x54)
             return

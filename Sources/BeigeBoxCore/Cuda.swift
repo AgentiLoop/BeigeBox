@@ -151,7 +151,15 @@ public final class Cuda {
         via.completeShift()
     }
 
-    private func reply(_ bytes: [UInt8]) { queue.append(bytes) }
+    private func reply(_ bytes: [UInt8]) {
+        trace?("reply " + bytes.prefix(10).map { String(format: "%02X", $0) }.joined(separator: " "))
+        queue.append(bytes)
+    }
+
+    public private(set) var packetCount = 0
+    public var debugState: String {
+        "state \(state) queue \(queue.count) events \(events.count) treq \(treqAsserted) autopoll \(autopoll) oneSecond \(oneSecondMode) incoming \(incoming.count) outgoing \(outgoingIndex)/\(outgoing.count)"
+    }
 
     private var now: UInt32 {
         let unix = Int64(Date().timeIntervalSince1970) + Int64(TimeZone.current.secondsFromGMT())
@@ -161,6 +169,8 @@ public final class Cuda {
     private func process(_ packet: [UInt8]) {
         guard let type = packet.first else { return }
         log.append(packet.map { String(format: "%02X", $0) }.joined(separator: " "))
+        packetCount += 1
+        trace?("process " + (log.last ?? ""))
         if log.count > 64 { log.removeFirst() }
         if type == 0 {
             guard packet.count >= 2 else { return }

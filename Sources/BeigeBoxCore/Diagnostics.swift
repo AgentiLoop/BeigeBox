@@ -1,0 +1,34 @@
+/// Bring-up diagnostics: device state used to find what a stalled guest is waiting for.
+extension Machine {
+    public func diagnostics() -> String {
+        var lines: [String] = []
+        let h = heathrow, m = h.mesh
+        lines.append("DIAG CUDA: \(cuda.debugState) packets \(cuda.packetCount)")
+        let phase = m.phase.map { "\($0)" } ?? "-"
+        let pending = m.pending.map { "\($0.phase)" } ?? "-"
+        lines.append("DIAG MESH: phase \(phase) pending \(pending) interrupt \(m.interrupt) mask \(m.intrMask) exception \(m.exception) error \(m.error) busy \(m.busy) count \(m.count) fifo \(m.fifo.count) CDBs \(m.cdbCount)")
+        var dma: [String] = []
+        for (k, c) in h.dbdma.enumerated() where c.status != 0 || c.commandPointer != 0 {
+            dma.append("ch\(k) status \(hex(c.status)) cmd \(hex(c.commandPointer))")
+        }
+        lines.append("DIAG DBDMA: " + dma.joined(separator: " | "))
+        var ide: [String] = []
+        for (k, c) in h.ide.enumerated() { ide.append("ch\(k) status \(c.status) irq \(c.interruptPending)") }
+        lines.append("DIAG IDE: " + ide.joined(separator: " | "))
+        var scc: [String] = []
+        for (k, c) in h.scc.channels.enumerated() {
+            scc.append((k == 0 ? "A " : "B ") + c.write.map { String($0, radix: 16) }.joined(separator: ","))
+        }
+        lines.append("DIAG SCC write registers: " + scc.joined(separator: " | "))
+        lines.append("DIAG Heathrow: output latch \(h.outputLatch) previousActive \(hex(h.previousActive[0]))/\(hex(h.previousActive[1]))")
+        lines.append("DIAG ATI: CRTC_INT_CNTL \(hex(video.registers[0x18 / 4])) low-byte writes \(video.intControlWrites)")
+        var detail: [String] = []
+        for (key, n) in h.unmodeledDetail.sorted(by: { $0.value > $1.value }).prefix(20) {
+            let offset = key & 0x7FFF_FFFF
+            detail.append("\(key & 0x8000_0000 != 0 ? "W" : "R")+\(hex(offset))x\(n) word \(hex(h.scratch[offset & ~3, default: 0]))")
+        }
+        lines.append("DIAG unmodeled detail: " + detail.joined(separator: " | "))
+        lines.append("DIAG Ticks(0x16A) \((try? bus.read(0x16A)) ?? 0)")
+        return lines.joined(separator: "\n")
+    }
+}

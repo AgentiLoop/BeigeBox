@@ -111,6 +111,7 @@ extension Heathrow: PCIMemoryTarget {
             // MESH SCSI, BMAC Ethernet and SWIM3 floppy are not yet modeled: their
             // registers read back the last value written (counted in unmodeledAccesses).
             unmodeledAccesses[offset & ~0xFFF, default: 0] += 1
+            unmodeledDetail[offset, default: 0] += 1
             return scratch[offset & ~3, default: 0] >> UInt32((4 - width - Int(offset & 3)) * 8) & (width == 4 ? ~0 : (1 << UInt32(width * 8)) - 1)
         default:
             throw EmulationError.configuration("Heathrow MMIO read\(width * 8) at +\(hex(offset)) not implemented")
@@ -182,6 +183,7 @@ extension Heathrow: PCIMemoryTarget {
             mesh.write(Int(offset - 0x10000) >> 4, UInt8(truncatingIfNeeded: value))
         case 0x10000..<0x13000, 0x15000..<0x16000:
             unmodeledAccesses[offset & ~0xFFF, default: 0] += 1
+            unmodeledDetail[offset | 0x8000_0000, default: 0] += 1
             let shift = UInt32((4 - width - Int(offset & 3)) * 8)
             let mask: UInt32 = (width == 4 ? ~0 : (1 << UInt32(width * 8)) - 1) << shift
             scratch[offset & ~3] = (scratch[offset & ~3, default: 0] & ~mask) | ((value << shift) & mask)

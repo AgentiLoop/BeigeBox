@@ -40,6 +40,8 @@ public final class Machine {
         cuda.instructionsPerSecond = 16_705_000 * Int(cpu.timeBaseDivider)
         video.clock = { [unowned self] in self.cpu.retired }
         cuda.onReset = { [unowned self] in self.resetRequested = true }
+        // Sound output/input DMA (channels 8/9) stream at 44.1 kHz, 16-bit stereo.
+        for k in [8, 9] { heathrow.dbdma[k].bytesPerInstruction = 176_400 / Double(cuda.instructionsPerSecond) }
         let mesh = heathrow.mesh
         mesh.dma = heathrow.dbdma[0]
         mesh.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(12, asserted) }
@@ -93,6 +95,7 @@ public final class Machine {
             while viaPhase >= instructionsPerVIATick { viaPhase -= instructionsPerVIATick; heathrow.via.tick() }
             cuda.tick(slice)
             for (index, channel) in heathrow.dbdma.enumerated() where channel.status & 0x0400 != 0 {
+                channel.accrue(slice)
                 channel.run(bus: bus, budget: 1)
                 if channel.interruptRaised { channel.interruptRaised = false; heathrow.setInterrupt(index, true, edge: true); heathrow.setInterrupt(index, false) }
             }

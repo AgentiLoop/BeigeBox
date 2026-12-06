@@ -32,6 +32,7 @@ public final class Heathrow: MemoryMappedDevice {
     var scratch: [UInt32: UInt32] = [:]
     /// Accesses to not-yet-modeled sub-devices, keyed by 4 KiB block offset.
     public internal(set) var unmodeledAccesses: [UInt32: Int] = [:]
+    var unmodeledDetail: [UInt32: Int] = [:]
     /// Sound codec revision reported in the status register (model choice).
     static let codecRevision: UInt32 = 3
 

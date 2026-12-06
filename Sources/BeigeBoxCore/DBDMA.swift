@@ -13,6 +13,15 @@ public final class DBDMAChannel {
     public var commandPointer: UInt32 = 0
     public var interruptSelect: UInt32 = 0, branchSelect: UInt32 = 0, waitSelect: UInt32 = 0
     public var interruptRaised = false
+    /// Real-time pacing for streaming devices (audio): bytes the device can
+    /// accept/produce per emulated instruction; nil = unpaced. `credit`
+    /// accumulates while the channel runs.
+    public var bytesPerInstruction: Double? = nil
+    var credit: Double = 0
+    public func accrue(_ instructions: Int) {
+        guard let rate = bytesPerInstruction, status & 0x0400 != 0 else { return }
+        credit = min(credit + rate * Double(instructions), 65536)
+    }
     private var waitingNext: UInt32? = nil
     /// Device side: called for OUTPUT commands with the bytes read from memory.
     public var output: (([UInt8]) -> Void)?
@@ -56,6 +65,10 @@ public final class DBDMAChannel {
             let i = (w0 >> 20) & 3, b = (w0 >> 18) & 3, w = (w0 >> 16) & 3
             let count = Int(w0 & 0xFFFF)
             var residual = 0
+            if bytesPerInstruction != nil && command <= 3 {
+                guard credit >= Double(count) else { return } // device still busy with earlier data
+                credit -= Double(count)
+            }
             switch command {
             case 0, 1: // OUTPUT_MORE / OUTPUT_LAST
                 guard key == 0 else { status |= 0x0800; status &= ~0x0400; return }
@@ -64,7 +77,10 @@ public final class DBDMAChannel {
                 output?(bytes)
             case 2, 3: // INPUT_MORE / INPUT_LAST
                 guard key == 0 else { status |= 0x0800; status &= ~0x0400; return }
-                guard let bytes = input?(count) else { return } // device not ready: retry later
+                // Device not ready: retry later. Channels with no attached device
+                // (e.g. sound input) complete immediately with silence.
+                let supplied: [UInt8]? = input == nil ? [UInt8](repeating: 0, count: count) : input?(count)
+                guard let bytes = supplied else { return }
                 for (k, byte) in bytes.prefix(count).enumerated() { try? bus.write(address &+ UInt32(k), width: 1, value: UInt32(byte)) }
                 residual = max(0, count - bytes.count)
             case 4: // STORE_QUAD: store cmdDep (1, 2 or 4 bytes) at address

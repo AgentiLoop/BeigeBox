@@ -1,8 +1,10 @@
 import Foundation
 import CryptoKit
+import Metal
 import BeigeBoxCore
 
 @main
+@MainActor
 struct BeigeBoxCommand {
     static func main() {
         do { try run() }
@@ -21,9 +23,28 @@ struct BeigeBoxCommand {
               --steps N    bounded execution budget, default 1000000 (1...100000000)
               --ram-mib N  zero-filled RAM, default 64 (1...768)
               --trace N    print first N attempted instructions, default 0 (0...10000)
-            No Mac OS boot, disk, display, or audio support yet. ROMs are read-only.
+            Host video diagnostics (standalone; cannot be combined with ROM options):
+              --video-test        open labeled Metal test pattern; close window or Command-Q to exit
+              --video-self-test   verify GPU-rendered pixels without opening a window
+              --video-smoke-test  verify pixels, then show three frames and close automatically
+            No Mac OS boot, disk, guest display, or audio support yet. ROMs are read-only.
             Exit: 0 = budget exhausted (not boot success), 1 = input error, 2 = emulation stopped.
+            Video diagnostics: 0 = completed, 1 = unavailable GPU or diagnostic failure.
             """)
+            return
+        }
+        let videoModes = ["--video-test", "--video-self-test", "--video-smoke-test"]
+        if args.contains(where: { videoModes.contains($0) }) {
+            guard args.count == 1, videoModes.contains(args[0]) else {
+                throw EmulationError.configuration("Video diagnostics require exactly one standalone mode")
+            }
+            guard let device = MTLCreateSystemDefaultDevice() else {
+                throw EmulationError.configuration("No Metal device available")
+            }
+            print("BeigeBox | HOST Metal diagnostic | \(device.name) | NOT guest video or OS boot")
+            let display = try MetalDisplay(device: device)
+            if args[0] != "--video-test" { try display.selfTest() }
+            if args[0] != "--video-self-test" { try display.runWindow(smokeTest: args[0] == "--video-smoke-test") }
             return
         }
         var options: [String: String] = [:]

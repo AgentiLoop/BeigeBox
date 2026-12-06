@@ -33,6 +33,10 @@ public final class Machine {
         instructionsPerVIATick = max(1, Int(cpu.timeBaseDivider) * 64 / 3)
         cuda.instructionsPerSecond = 16_705_000 * Int(cpu.timeBaseDivider)
         cuda.onReset = { [unowned self] in self.resetRequested = true }
+        for (k, channel) in heathrow.ide.enumerated() {
+            channel.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(13 + k, asserted) }
+            channel.reset()
+        }
         // Describe RAM as up to three SDRAM DIMMs (SPD at I²C 0xA0, 0xA2, 0xA4).
         var remaining = ramSize >> 20
         for slot in 0..<3 where remaining >= 16 {

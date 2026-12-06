@@ -97,6 +97,7 @@ public final class Grackle: MemoryMappedDevice {
     public func read(offset: UInt32, width: Int) throws -> UInt32 {
         try validate(offset, width: width, write: false)
         if offset < 0x0020_0000 { return configurationAddress.byteSwapped }
+        if isAbsentTarget { return width == 4 ? 0xFFFF_FFFF : (1 << UInt32(width * 8)) - 1 } // master abort
         if let target = try configurationTarget() {
             return try target.read(offset: (configurationAddress & 0xFC) + (offset & 3), width: width)
         }
@@ -120,9 +121,7 @@ public final class Grackle: MemoryMappedDevice {
             }
             return value
         }
-        guard register + width <= header.count else {
-            throw EmulationError.configuration("Grackle config read at \(hex(UInt32(register))) not implemented")
-        }
+        guard register + width <= header.count else { return 0 } // reserved registers read zero
         var value: UInt32 = 0
         for index in register..<(register + width) { value = value << 8 | UInt32(header[index]) }
         return value
@@ -134,6 +133,7 @@ public final class Grackle: MemoryMappedDevice {
             configurationAddress = value.byteSwapped & 0x80FF_FFFC
             return
         }
+        if isAbsentTarget { return } // master abort: write discarded
         if let target = try configurationTarget() {
             try target.write(offset: (configurationAddress & 0xFC) + (offset & 3), width: width, value: value)
             return
@@ -207,9 +207,8 @@ public final class Grackle: MemoryMappedDevice {
             }
             return
         }
-        // Implemented read-only identification fields ignore writes.
-        if register + width <= 4 || (register >= 8 && register + width <= 16) { return }
-        throw EmulationError.configuration("Grackle config write at \(hex(UInt32(register))) not implemented")
+        // Read-only identification and reserved registers ignore writes.
+        return
     }
 
     private func validate(_ offset: UInt32, width: Int, write: Bool) throws {
@@ -218,6 +217,13 @@ public final class Grackle: MemoryMappedDevice {
               (offset >= 0x0020_0000 || width == 4) else {
             throw EmulationError.bus(address: Self.base &+ offset, width: width, write: write)
         }
+    }
+
+    /// A type-0 cycle to a device with nothing attached (or another bus):
+    /// the bridge master-aborts (MPC106UM 7.4.5.2); reads return all ones.
+    private var isAbsentTarget: Bool {
+        let target = configurationAddress & 0x00FF_FF00
+        return configurationAddress & 0x8000_0000 != 0 && target != 0 && pciConfigurations[target] == nil
     }
 
     private func configurationTarget() throws -> (any MemoryMappedDevice)? {

@@ -32,6 +32,8 @@ public final class MemoryBus {
     public private(set) var ram: [UInt8]
     public let rom: [UInt8]
     public private(set) var writeGeneration: UInt64 = 0
+    /// Count of (ignored) processor writes into ROM space.
+    public private(set) var romWrites: UInt64 = 0
     /// Opt-in bring-up survey: when non-nil, unmapped accesses are counted here
     /// instead of stopping. Reads return all ones (an open-bus survey assumption,
     /// not modeled hardware); writes are discarded. Default nil = strict.
@@ -84,6 +86,14 @@ public final class MemoryBus {
         if let mapping = devices.first(where: {
             address >= $0.base && end <= UInt64($0.base) + UInt64($0.size)
         }) {
+            if width > 1 && address & UInt32(width - 1) != 0 {
+                // Misaligned device access: the processor bus splits it; model as bytes.
+                var value: UInt32 = 0
+                for k in 0..<width {
+                    value = value << 8 | (try mapping.device.read(offset: address - mapping.base + UInt32(k), width: 1))
+                }
+                return value
+            }
             return try mapping.device.read(offset: address - mapping.base, width: width)
         }
         if surveyLog != nil {
@@ -102,11 +112,18 @@ public final class MemoryBus {
             writeGeneration &+= 1
             return
         }
-        if address >= Self.romBase { throw EmulationError.readOnly(address) }
+        if address >= Self.romBase { romWrites &+= 1; return } // ROM ignores writes
         if let mapping = devices.first(where: {
             address >= $0.base && end <= UInt64($0.base) + UInt64($0.size)
         }) {
-            try mapping.device.write(offset: address - mapping.base, width: width, value: value)
+            if width > 1 && address & UInt32(width - 1) != 0 {
+                for k in 0..<width {
+                    try mapping.device.write(offset: address - mapping.base + UInt32(k), width: 1,
+                                             value: (value >> UInt32((width - 1 - k) * 8)) & 0xFF)
+                }
+            } else {
+                try mapping.device.write(offset: address - mapping.base, width: width, value: value)
+            }
             writeGeneration &+= 1
             return
         }

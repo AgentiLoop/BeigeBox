@@ -10,6 +10,9 @@ public final class Heathrow: MemoryMappedDevice {
     // Zero is the selected disabled startup state. Enables are permissions,
     // not DMA start commands; no transfers or MMIO are fabricated here.
     public private(set) var command: UInt16 = 0
+    /// Interrupt line register (0x3C), written by firmware.
+    public private(set) var interruptLine: UInt8 = 0
+    var latencyTimer: UInt8 = 0, cacheLineSize: UInt8 = 0
 
     // MMIO state (see HeathrowIO.swift).
     public let via = VIA6522()
@@ -17,10 +20,15 @@ public final class Heathrow: MemoryMappedDevice {
     public internal(set) var interruptEnables: [UInt32] = [0, 0]
     public var interruptLevels: [UInt32] = [0, 0]
     public internal(set) var featureControl: [UInt32] = [0, 0, 0, 0] // 0x30–0x3C
-    public let dbdma = (0..<12).map { _ in DBDMAChannel() }
+    public let dbdma = (0..<13).map { _ in DBDMAChannel() }
+    /// IDE channels at +0x20000 and +0x21000 (Heathrow interrupts 13 and 14).
+    public let ide = [ATAChannel(), ATAChannel()]
     public internal(set) var nvram = [UInt8](repeating: 0, count: 8192)
     var soundRegisters = [UInt32](repeating: 0, count: 16)
     public let scc = SCC85C30()
+    var scratch: [UInt32: UInt32] = [:]
+    /// Accesses to not-yet-modeled sub-devices, keyed by 4 KiB block offset.
+    public internal(set) var unmodeledAccesses: [UInt32: Int] = [:]
     /// Sound codec revision reported in the status register (model choice).
     static let codecRevision: UInt32 = 3
 
@@ -31,11 +39,14 @@ public final class Heathrow: MemoryMappedDevice {
         let contents: UInt32
         switch offset & ~3 {
         case 0x00: contents = 0x0010_106B
-        case 0x04 where offset + UInt32(width) <= 6: contents = UInt32(command)
+        case 0x04: contents = UInt32(command) // status reads 0: no capabilities or errors
         case 0x08: contents = 0xFF00_0001
+        case 0x0C: contents = UInt32(latencyTimer) << 8 | UInt32(cacheLineSize)
         case 0x10: contents = baseAddress
+        case 0x14...0x38: contents = 0 // unimplemented BARs, CardBus CIS, subsystem IDs, expansion ROM
+        case 0x3C: contents = UInt32(interruptLine)
         default:
-            throw EmulationError.configuration("Heathrow config read at \(hex(offset)) not implemented")
+            contents = 0 // device-specific space: unused
         }
         var value: UInt32 = 0
         for lane in 0..<width {
@@ -47,7 +58,14 @@ public final class Heathrow: MemoryMappedDevice {
     public func write(offset: UInt32, width: Int, value: UInt32) throws {
         try validate(offset, width: width)
         switch offset & ~3 {
-        case 0x00, 0x08: return // Read-only identification.
+        case 0x00, 0x08, 0x14...0x38: return // Read-only identification / hardwired-zero BARs.
+        case 0x0C:
+            for lane in 0..<width {
+                let byte = UInt8(truncatingIfNeeded: value >> ((width - 1 - lane) * 8))
+                switch Int(offset & 3) + lane { case 0: cacheLineSize = byte; case 1: latencyTimer = byte; default: break }
+            }
+        case 0x3C:
+            if offset & 3 == 0 { interruptLine = UInt8(truncatingIfNeeded: value >> ((width - 1) * 8)) }
         case 0x04:
             var candidate = UInt32(command)
             for lane in 0..<width {
@@ -55,19 +73,9 @@ public final class Heathrow: MemoryMappedDevice {
                 let byte = (value >> ((width - 1 - lane) * 8)) & 0xFF
                 candidate = (candidate & ~(UInt32(0xFF) << shift)) | (byte << shift)
             }
-            // PCI status is read-only / write-one-to-clear: zero lanes are
-            // inert, including the upper half of the ROM's word write.
-            // Nonzero status writes and all status reads remain diagnostic
-            // until Heathrow status capabilities/error delivery are modeled.
-            guard candidate & 0xFFFF_0000 == 0 else {
-                throw EmulationError.configuration("Heathrow nonzero status write not implemented")
-            }
-            // Deliberately narrow policy, not a claim these other bits trap
-            // on hardware. Validate the entire access before changing state.
-            guard candidate & ~UInt32(0x0016) == 0 else {
-                throw EmulationError.configuration("Unsupported Heathrow command \(hex(candidate))")
-            }
-            command = UInt16(candidate)
+            // Status (upper half) is write-one-to-clear with no error bits set.
+            // Command keeps memory space, bus master, MWI, parity and SERR enables.
+            command = UInt16(candidate & 0x0156)
         case 0x10:
             var candidate = baseAddress
             for lane in 0..<width {
@@ -80,7 +88,7 @@ public final class Heathrow: MemoryMappedDevice {
             // This stores configuration only; it does not create an MMIO mapping.
             baseAddress = candidate & 0xFFF8_0000
         default:
-            throw EmulationError.configuration("Heathrow config write at \(hex(offset)) not implemented")
+            return // device-specific space: writes ignored
         }
     }
 

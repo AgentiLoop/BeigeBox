@@ -1,0 +1,366 @@
+import Foundation
+
+/// Backing store for a disk or CD image (read/write file, or read-only).
+public final class BlockImage {
+    public let url: URL
+    public let readOnly: Bool
+    public let size: UInt64
+    private let handle: FileHandle
+
+    public init(url: URL, readOnly: Bool) throws {
+        self.url = url
+        self.readOnly = readOnly
+        handle = readOnly ? try FileHandle(forReadingFrom: url) : try FileHandle(forUpdating: url)
+        size = try handle.seekToEnd()
+    }
+
+    public func read(_ offset: UInt64, _ count: Int) -> [UInt8] {
+        guard offset < size else { return [UInt8](repeating: 0, count: count) }
+        try? handle.seek(toOffset: offset)
+        var bytes = [UInt8]((try? handle.read(upToCount: count)) ?? Data())
+        if bytes.count < count { bytes += [UInt8](repeating: 0, count: count - bytes.count) }
+        return bytes
+    }
+
+    public func write(_ offset: UInt64, _ bytes: [UInt8]) {
+        guard !readOnly, offset + UInt64(bytes.count) <= size else { return }
+        try? handle.seek(toOffset: offset)
+        try? handle.write(contentsOf: Data(bytes))
+    }
+}
+
+/// One ATA (hard disk) or ATAPI (CD-ROM) device.
+/// References: ANSI ATA/ATAPI-4 (T13/1153D) for task-file protocol, IDENTIFY
+/// data and commands; SFF-8020i / MMC-2 for ATAPI packet commands.
+public final class ATADevice {
+    public enum Kind { case disk, cdrom }
+    public let kind: Kind
+    public let image: BlockImage
+    var sectorSize: Int { kind == .cdrom ? 2048 : 512 }
+    var sectorCount: UInt64 { image.size / UInt64(sectorSize) }
+    // ATAPI sense data.
+    var senseKey: UInt8 = 0, asc: UInt8 = 0
+    var mediaChanged = true
+    var multipleCount = 16
+
+    public init(kind: Kind, image: BlockImage) { self.kind = kind; self.image = image }
+
+    /// CHS geometry reported in IDENTIFY words 1, 3, 6 (16 heads × 63 sectors).
+    var cylinders: Int { Int(min(16383, sectorCount / (16 * 63))) }
+
+    func identify() -> [UInt8] {
+        var words = [UInt16](repeating: 0, count: 256)
+        func string(_ text: String, _ start: Int, _ length: Int) {
+            let padded = Array((text + String(repeating: " ", count: length * 2)).utf8.prefix(length * 2))
+            for k in 0..<length { words[start + k] = UInt16(padded[2 * k]) << 8 | UInt16(padded[2 * k + 1]) }
+        }
+        if kind == .cdrom {
+            words[0] = 0x85C0 // ATAPI, CD-ROM, removable, 12-byte packets, DRQ within 50 µs
+            string("BB0001", 10, 10); string("1.0", 23, 4); string("BeigeBox ATAPI CD-ROM", 27, 20)
+            words[49] = 0x0200 // LBA
+            words[53] = 0x0002; words[64] = 0x0003; words[80] = 0x0010
+        } else {
+            let lba = UInt32(min(sectorCount, 0x0FFF_FFFF))
+            words[0] = 0x0040 // fixed disk
+            words[1] = UInt16(cylinders); words[3] = 16; words[6] = 63
+            string("BB0001", 10, 10); string("1.0", 23, 4); string("BeigeBox ATA Disk", 27, 20)
+            words[47] = 0x8010 // READ/WRITE MULTIPLE up to 16 sectors
+            words[49] = 0x0200 // LBA supported
+            words[53] = 0x0001
+            words[54] = UInt16(cylinders); words[55] = 16; words[56] = 63
+            let chs = UInt32(cylinders) * 16 * 63
+            words[57] = UInt16(chs & 0xFFFF); words[58] = UInt16(chs >> 16)
+            words[59] = 0x0100 | UInt16(multipleCount)
+            words[60] = UInt16(lba & 0xFFFF); words[61] = UInt16(lba >> 16)
+            words[64] = 0x0003; words[80] = 0x0010; words[82] = 0x4000; words[83] = 0x4000; words[84] = 0x4000
+        }
+        return words.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] }
+    }
+}
+
+/// ATA channel task file as wired into Heathrow (byte registers spaced 16
+/// bytes apart; register 22 at +0x160 is alternate status / device control).
+public final class ATAChannel {
+    public var devices: [ATADevice?] = [nil, nil]
+    public var onInterrupt: ((Bool) -> Void)?
+    var features: UInt8 = 0, count: UInt8 = 0, sector: UInt8 = 0, cylinderLow: UInt8 = 0, cylinderHigh: UInt8 = 0
+    var deviceHead: UInt8 = 0xA0
+    var status: [UInt8] = [0x50, 0x50]
+    var error: UInt8 = 0x01
+    var control: UInt8 = 0
+    var buffer: [UInt8] = []
+    var bufferIndex = 0
+    var interruptPending = false
+    /// Remaining work after the current buffer drains (multi-sector transfers).
+    var pendingRead: (lba: UInt64, sectors: Int)? = nil
+    var pendingWrite: (lba: UInt64, sectors: Int)? = nil
+    var packetPhase = false
+    var atapiRemaining: [UInt8] = []
+    var atapiChunk = 0
+    public var timing: UInt32 = 0
+
+    public init() {}
+
+    var selected: Int { Int(deviceHead >> 4) & 1 }
+    var device: ATADevice? { devices[selected] }
+
+    func setSignature(_ d: ATADevice?) {
+        count = 1; sector = 1
+        if d?.kind == .cdrom { cylinderLow = 0x14; cylinderHigh = 0xEB } else { cylinderLow = 0; cylinderHigh = 0 }
+    }
+
+    func raise() {
+        if control & 0x02 == 0 { interruptPending = true; onInterrupt?(true) }
+    }
+
+    func reset() {
+        for k in 0..<2 { status[k] = devices[k] == nil ? 0 : (devices[k]!.kind == .cdrom ? 0x00 : 0x50) }
+        error = 0x01
+        deviceHead = 0xA0
+        setSignature(devices[0])
+        buffer = []; bufferIndex = 0; pendingRead = nil; pendingWrite = nil; packetPhase = false
+    }
+
+    public func read(register: Int, width: Int) -> UInt32 {
+        if register == 0 {
+            var value: UInt32 = 0
+            for _ in 0..<(width == 4 ? 2 : 1) { value = value << 16 | UInt32(readDataWord().byteSwapped) }
+            return value
+        }
+        guard device != nil else { return 0 }
+        switch register {
+        case 1: return UInt32(error)
+        case 2: return UInt32(count)
+        case 3: return UInt32(sector)
+        case 4: return UInt32(cylinderLow)
+        case 5: return UInt32(cylinderHigh)
+        case 6: return UInt32(deviceHead)
+        case 7:
+            if interruptPending { interruptPending = false; onInterrupt?(false) }
+            return UInt32(status[selected])
+        case 22: return UInt32(status[selected])
+        default: return 0
+        }
+    }
+
+    public func write(register: Int, width: Int, value: UInt32) {
+        let byte = UInt8(truncatingIfNeeded: value)
+        switch register {
+        case 0:
+            for k in (0..<(width == 4 ? 2 : 1)).reversed() {
+                writeDataWord(UInt16(truncatingIfNeeded: value >> UInt32(16 * k)).byteSwapped)
+            }
+        case 1: features = byte
+        case 2: count = byte
+        case 3: sector = byte
+        case 4: cylinderLow = byte
+        case 5: cylinderHigh = byte
+        case 6: deviceHead = byte | 0xA0
+        case 7: command(byte)
+        case 22:
+            if byte & 0x04 != 0 && control & 0x04 == 0 { reset() }
+            control = byte
+            if control & 0x02 != 0 && interruptPending { onInterrupt?(false) }
+        default: break
+        }
+    }
+
+    private var lba: UInt64 {
+        if deviceHead & 0x40 != 0 {
+            return UInt64(deviceHead & 0x0F) << 24 | UInt64(cylinderHigh) << 16 | UInt64(cylinderLow) << 8 | UInt64(sector)
+        }
+        let cylinder = UInt64(cylinderHigh) << 8 | UInt64(cylinderLow)
+        return (cylinder * 16 + UInt64(deviceHead & 0x0F)) * 63 + UInt64(max(sector, 1)) - 1
+    }
+
+    private func setLBA(_ value: UInt64) {
+        if deviceHead & 0x40 != 0 {
+            sector = UInt8(value & 0xFF); cylinderLow = UInt8((value >> 8) & 0xFF)
+            cylinderHigh = UInt8((value >> 16) & 0xFF); deviceHead = (deviceHead & 0xF0) | UInt8((value >> 24) & 0x0F)
+        }
+    }
+
+    private func fail(_ code: UInt8 = 0x04) {
+        error = code
+        status[selected] = 0x51
+        raise()
+    }
+
+    private func command(_ op: UInt8) {
+        guard let d = device else { return }
+        error = 0
+        if d.kind == .cdrom && ![0xA0, 0xA1, 0x08, 0x90, 0xEF, 0xE5, 0x00].contains(op) {
+            if op == 0xEC { setSignature(d); fail(0x04); return } // ATAPI aborts IDENTIFY DEVICE
+            fail(); return
+        }
+        switch op {
+        case 0xEC, 0xA1: provide(d.identify())
+        case 0x20, 0x21, 0xC4, 0xC8:
+            let sectors = count == 0 ? 256 : Int(count)
+            pendingRead = (lba, sectors)
+            nextReadBlock(d, multiple: op == 0xC4 ? d.multipleCount : 1)
+        case 0x30, 0x31, 0xC5, 0xCA:
+            pendingWrite = (lba, count == 0 ? 256 : Int(count))
+            buffer = []; bufferIndex = 0
+            status[selected] = 0x58 // DRQ for first block (no interrupt before first data on PIO out)
+        case 0x40, 0x41, 0x10, 0x70, 0x91, 0xE0, 0xE1, 0xE2, 0xE3, 0xE6, 0xE7, 0xEA, 0xEF, 0x00:
+            status[selected] = 0x50; raise()
+        case 0xE5: count = 0xFF; status[selected] = 0x50; raise()
+        case 0xC6: d.multipleCount = max(1, Int(count)); status[selected] = 0x50; raise()
+        case 0x08, 0x90:
+            setSignature(d); error = 0x01
+            status[selected] = d.kind == .cdrom ? 0x00 : 0x50; raise()
+        case 0xA0:
+            packetPhase = true
+            buffer = []; bufferIndex = 0
+            count = 0x01 // C/D=1, I/O=0: host sends command packet
+            status[selected] = 0x58
+        default: fail()
+        }
+    }
+
+    private func provide(_ data: [UInt8]) {
+        buffer = data; bufferIndex = 0
+        status[selected] = 0x58
+        raise()
+    }
+
+    private func nextReadBlock(_ d: ATADevice, multiple: Int) {
+        guard let pending = pendingRead, pending.sectors > 0 else { pendingRead = nil; return }
+        let n = min(multiple, pending.sectors)
+        guard pending.lba + UInt64(n) <= d.sectorCount else { pendingRead = nil; fail(0x10); return }
+        let data = d.image.read(pending.lba * 512, n * 512)
+        pendingRead = (pending.lba + UInt64(n), pending.sectors - n)
+        setLBA(pending.lba + UInt64(n) - 1)
+        count = UInt8(truncatingIfNeeded: pending.sectors - n)
+        readMultiple = multiple
+        provide(data)
+    }
+    private var readMultiple = 1
+
+    func readDataWord() -> UInt16 {
+        guard bufferIndex + 1 < buffer.count else { return 0 }
+        let word = UInt16(buffer[bufferIndex]) | UInt16(buffer[bufferIndex + 1]) << 8
+        bufferIndex += 2
+        if bufferIndex >= buffer.count { bufferDrained() }
+        return word
+    }
+
+    func writeDataWord(_ word: UInt16) {
+        guard status[selected] & 0x08 != 0 else { return }
+        buffer.append(UInt8(word & 0xFF)); buffer.append(UInt8(word >> 8))
+        if packetPhase && buffer.count >= 12 { packetPhase = false; packet(Array(buffer.prefix(12))); return }
+        if let pending = pendingWrite, buffer.count >= 512, let d = device {
+            d.image.write(pending.lba * 512, Array(buffer.prefix(512)))
+            buffer = []
+            pendingWrite = pending.sectors > 1 ? (pending.lba + 1, pending.sectors - 1) : nil
+            setLBA(pending.lba)
+            status[selected] = pendingWrite == nil ? 0x50 : 0x58
+            raise()
+        }
+    }
+
+    private func bufferDrained() {
+        buffer = []; bufferIndex = 0
+        if let d = device, pendingRead != nil {
+            nextReadBlock(d, multiple: readMultiple)
+        } else if !atapiRemaining.isEmpty {
+            sendATAPIChunk()
+        } else if device?.kind == .cdrom && count & 0x02 != 0 {
+            atapiComplete()
+        } else {
+            status[selected] = 0x50
+        }
+    }
+
+    // MARK: ATAPI
+
+    private func atapiComplete(check: Bool = false) {
+        count = 0x03 // C/D=1, I/O=1: status phase
+        status[selected] = check ? 0x51 : 0x50
+        error = check ? (device?.senseKey ?? 0) << 4 : 0
+        raise()
+    }
+
+    private func atapiData(_ data: [UInt8], allocation: Int) {
+        let payload = Array(data.prefix(allocation))
+        if payload.isEmpty { atapiComplete(); return }
+        let limit = Int(cylinderHigh) << 8 | Int(cylinderLow)
+        atapiChunk = limit == 0 || limit == 0xFFFF ? 0xFFFE : limit & ~1
+        atapiRemaining = payload
+        sendATAPIChunk()
+    }
+
+    private func sendATAPIChunk() {
+        let chunk = Array(atapiRemaining.prefix(max(2, atapiChunk)))
+        atapiRemaining.removeFirst(chunk.count)
+        cylinderLow = UInt8(chunk.count & 0xFF); cylinderHigh = UInt8(chunk.count >> 8)
+        count = 0x02 // I/O=1, C/D=0: data to host
+        provide(chunk)
+    }
+
+    private func check(_ key: UInt8, _ code: UInt8) {
+        device?.senseKey = key; device?.asc = code
+        atapiComplete(check: true)
+    }
+
+    private func packet(_ p: [UInt8]) {
+        guard let d = device else { return }
+        buffer = []; bufferIndex = 0
+        let be32 = { (k: Int) -> Int in Int(p[k]) << 24 | Int(p[k + 1]) << 16 | Int(p[k + 2]) << 8 | Int(p[k + 3]) }
+        let be16 = { (k: Int) -> Int in Int(p[k]) << 8 | Int(p[k + 1]) }
+        if p[0] != 0x03 && p[0] != 0x12 && d.mediaChanged {
+            d.mediaChanged = false
+            check(0x06, 0x28); return // UNIT ATTENTION: medium may have changed
+        }
+        switch p[0] {
+        case 0x00, 0x1B, 0x1E, 0x2B, 0x35, 0x55, 0x15, 0xBB: d.senseKey = 0; atapiComplete()
+        case 0x03:
+            var sense = [UInt8](repeating: 0, count: 18)
+            sense[0] = 0x70; sense[2] = d.senseKey; sense[7] = 10; sense[12] = d.asc
+            d.senseKey = 0; d.asc = 0
+            atapiData(sense, allocation: Int(p[4]))
+        case 0x12:
+            var inquiry = [UInt8](repeating: 0x20, count: 36)
+            inquiry[0] = 0x05; inquiry[1] = 0x80; inquiry[2] = 0x00; inquiry[3] = 0x21; inquiry[4] = 31
+            inquiry[5] = 0; inquiry[6] = 0; inquiry[7] = 0
+            for (k, c) in "BEIGEBOXCD-ROM          1.0 ".utf8.enumerated() where 8 + k < 36 { inquiry[8 + k] = c }
+            atapiData(inquiry, allocation: Int(p[4]))
+        case 0x25:
+            let last = UInt32(max(1, d.sectorCount) - 1)
+            atapiData([UInt8(last >> 24), UInt8((last >> 16) & 0xFF), UInt8((last >> 8) & 0xFF), UInt8(last & 0xFF), 0, 0, 0x08, 0], allocation: 8)
+        case 0x28, 0xA8:
+            let start = UInt64(be32(2))
+            let blocks = p[0] == 0x28 ? be16(7) : be32(6)
+            if blocks == 0 { atapiComplete(); return }
+            guard start + UInt64(blocks) <= d.sectorCount else { check(0x05, 0x21); return }
+            atapiData(d.image.read(start * 2048, blocks * 2048), allocation: blocks * 2048)
+        case 0x43: // READ TOC (format 0, LBA or MSF)
+            let msf = p[1] & 0x02 != 0
+            func address(_ lba: UInt64) -> [UInt8] {
+                if msf { let f = lba + 150; return [0, UInt8(f / 4500), UInt8((f / 75) % 60), UInt8(f % 75)] }
+                return [UInt8(lba >> 24), UInt8((lba >> 16) & 0xFF), UInt8((lba >> 8) & 0xFF), UInt8(lba & 0xFF)]
+            }
+            var toc: [UInt8] = [0, 18, 1, 1]
+            toc += [0, 0x14, 1, 0] + address(0)
+            toc += [0, 0x14, 0xAA, 0] + address(d.sectorCount)
+            atapiData(toc, allocation: be16(7))
+        case 0x5A, 0x1A: // MODE SENSE: header only plus CD capabilities page when asked
+            let page = p[2] & 0x3F
+            var body: [UInt8] = []
+            if page == 0x2A || page == 0x3F {
+                body = [0x2A, 0x12, 0x03, 0, 0x71, 0x60, 0x29, 0, 0x02, 0xC2, 0, 2, 0x02, 0, 0x02, 0xC2, 0, 0, 0, 0]
+            }
+            let data: [UInt8] = p[0] == 0x5A ? [UInt8((body.count + 6) >> 8), UInt8((body.count + 6) & 0xFF), 0x01, 0, 0, 0, 0, 0] + body
+                                              : [UInt8(body.count + 3), 0x01, 0, 0] + body
+            atapiData(data, allocation: p[0] == 0x5A ? be16(7) : Int(p[4]))
+        case 0x51: // READ DISC INFORMATION
+            var info = [UInt8](repeating: 0, count: 34)
+            info[1] = 32; info[2] = 0x0E; info[3] = 1; info[4] = 1; info[5] = 1; info[6] = 1
+            atapiData(info, allocation: be16(7))
+        case 0x46: atapiData([0, 0, 0, 8, 0, 0, 0, 0x08], allocation: be16(7))
+        case 0xBD: atapiData([0, 6, 0, 0, 1, 0, 0, 0], allocation: be16(8)) // MECHANISM STATUS
+        default: check(0x05, 0x20) // ILLEGAL REQUEST: invalid command
+        }
+    }
+}

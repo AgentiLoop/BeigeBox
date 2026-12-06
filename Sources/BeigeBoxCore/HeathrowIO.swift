@@ -35,6 +35,14 @@ extension Heathrow: PCIMemoryTarget {
 
     public func memoryRead(_ address: UInt32, width: Int) throws -> UInt32 {
         let offset = address &- baseAddress
+        if offset >= 0x10 && offset < 0x40 && width != 4 && offset & UInt32(width - 1) == 0 {
+            // Sub-word access to a little-endian register: byte k of the
+            // register is at address +k.
+            let raw = try memoryRead(address & ~3, width: 4).byteSwapped
+            var value: UInt32 = 0
+            for lane in 0..<width { value = value << 8 | (raw >> (UInt32((Int(offset & 3) + lane) * 8)) & 0xFF) }
+            return value
+        }
         switch offset {
         case 0x10..<0x30 where width == 4 && offset & 3 == 0:
             let bank = offset < 0x20 ? 1 : 0
@@ -46,7 +54,12 @@ extension Heathrow: PCIMemoryTarget {
             }
         case 0x30..<0x40 where width == 4 && offset & 3 == 0:
             return featureControl[Int(offset - 0x30) / 4].byteSwapped
-        case 0x8000..<0x8C00 where width == 4 && offset & 3 == 0:
+        case 0x20000..<0x22000:
+            let channel = ide[Int(offset - 0x20000) >> 12], local = offset & 0xFFF
+            if local == 0x200 && width == 4 { return channel.timing.byteSwapped }
+            guard local < 0x200, local & 0xF == 0 || (local == 0 && width >= 2) else { return 0 }
+            return channel.read(register: Int(local >> 4), width: width)
+        case 0x8000..<0x8D00 where width == 4 && offset & 3 == 0:
             let channel = dbdma[Int(offset - 0x8000) >> 8]
             let value: UInt32
             switch offset & 0xFF {
@@ -70,6 +83,11 @@ extension Heathrow: PCIMemoryTarget {
             return UInt32(scc.read(offset - 0x13000))
         case 0x60000..<0x80000 where width == 1 && offset & 0xF == 0:
             return UInt32(nvram[Int(offset - 0x60000) >> 4])
+        case 0x10000..<0x13000, 0x15000..<0x16000:
+            // MESH SCSI, BMAC Ethernet and SWIM3 floppy are not yet modeled: their
+            // registers read back the last value written (counted in unmodeledAccesses).
+            unmodeledAccesses[offset & ~0xFFF, default: 0] += 1
+            return scratch[offset & ~3, default: 0] >> UInt32((4 - width - Int(offset & 3)) * 8) & (width == 4 ? ~0 : (1 << UInt32(width * 8)) - 1)
         default:
             throw EmulationError.configuration("Heathrow MMIO read\(width * 8) at +\(hex(offset)) not implemented")
         }
@@ -77,6 +95,27 @@ extension Heathrow: PCIMemoryTarget {
 
     public func memoryWrite(_ address: UInt32, width: Int, value: UInt32) throws {
         let offset = address &- baseAddress
+        if offset >= 0x10 && offset < 0x40 && width != 4 && offset & UInt32(width - 1) == 0 {
+            var laneMask: UInt32 = 0, raw: UInt32 = 0
+            for lane in 0..<width {
+                let shift = UInt32((Int(offset & 3) + lane) * 8)
+                laneMask |= 0xFF << shift
+                raw |= ((value >> UInt32((width - 1 - lane) * 8)) & 0xFF) << shift
+            }
+            let word = offset & ~3
+            if word >= 0x30 {
+                let index = Int(word - 0x30) / 4
+                featureControl[index] = (featureControl[index] & ~laneMask) | raw
+            } else {
+                let bank = word < 0x20 ? 1 : 0
+                switch word & 0xC {
+                case 0x4: interruptEnables[bank] = (interruptEnables[bank] & ~laneMask) | raw
+                case 0x8: interruptEvents[bank] &= ~raw
+                default: break
+                }
+            }
+            return
+        }
         switch offset {
         case 0x10..<0x30 where width == 4 && offset & 3 == 0:
             let bank = offset < 0x20 ? 1 : 0, raw = value.byteSwapped
@@ -87,7 +126,12 @@ extension Heathrow: PCIMemoryTarget {
             }
         case 0x30..<0x40 where width == 4 && offset & 3 == 0:
             featureControl[Int(offset - 0x30) / 4] = value.byteSwapped
-        case 0x8000..<0x8C00 where width == 4 && offset & 3 == 0:
+        case 0x20000..<0x22000:
+            let channel = ide[Int(offset - 0x20000) >> 12], local = offset & 0xFFF
+            if local == 0x200 && width == 4 { channel.timing = value.byteSwapped; return }
+            guard local < 0x200, local & 0xF == 0 else { return }
+            channel.write(register: Int(local >> 4), width: width, value: value)
+        case 0x8000..<0x8D00 where width == 4 && offset & 3 == 0:
             let channel = dbdma[Int(offset - 0x8000) >> 8]
             let raw = value.byteSwapped
             switch offset & 0xFF {
@@ -106,6 +150,11 @@ extension Heathrow: PCIMemoryTarget {
             scc.write(offset - 0x13000, UInt8(truncatingIfNeeded: value))
         case 0x60000..<0x80000 where width == 1 && offset & 0xF == 0:
             nvram[Int(offset - 0x60000) >> 4] = UInt8(truncatingIfNeeded: value)
+        case 0x10000..<0x13000, 0x15000..<0x16000:
+            unmodeledAccesses[offset & ~0xFFF, default: 0] += 1
+            let shift = UInt32((4 - width - Int(offset & 3)) * 8)
+            let mask: UInt32 = (width == 4 ? ~0 : (1 << UInt32(width * 8)) - 1) << shift
+            scratch[offset & ~3] = (scratch[offset & ~3, default: 0] & ~mask) | ((value << shift) & mask)
         default:
             throw EmulationError.configuration("Heathrow MMIO write\(width * 8) at +\(hex(offset)) = \(hex(value)) not implemented")
         }

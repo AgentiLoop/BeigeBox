@@ -19,10 +19,12 @@ struct BeigeBoxCommand {
         if args.isEmpty || args == ["--help"] {
             print("""
             BeigeBox — original Swift Beige Power Macintosh G3 emulator (bring-up stage)
-            Usage: BeigeBox --rom PATH [--steps N] [--ram-mib N] [--trace N]
+            Usage: BeigeBox --rom PATH [--steps N] [--ram-mib N] [--trace N] [--survey]
               --steps N    bounded execution budget, default 1000000 (1...100000000)
               --ram-mib N  zero-filled RAM, default 64 (1...768)
               --trace N    print first N attempted instructions, default 0 (0...10000)
+              --survey     log unmapped accesses instead of stopping (reads = all ones,
+                           writes dropped); a bring-up map of missing devices, NOT emulation
             Host video diagnostics (standalone; cannot be combined with ROM options):
               --video-test        open labeled Metal test pattern; close window or Command-Q to exit
               --video-self-test   verify GPU-rendered pixels without opening a window
@@ -48,14 +50,16 @@ struct BeigeBoxCommand {
             return
         }
         var options: [String: String] = [:]
+        let survey = args.contains("--survey")
+        let pairs = args.filter { $0 != "--survey" }
         var index = 0
-        while index < args.count {
-            let key = args[index]
+        while index < pairs.count {
+            let key = pairs[index]
             guard ["--rom", "--steps", "--ram-mib", "--trace"].contains(key),
-                  index + 1 < args.count, options[key] == nil else {
+                  index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
-            options[key] = args[index + 1]
+            options[key] = pairs[index + 1]
             index += 2
         }
         guard let path = options["--rom"] else { throw EmulationError.configuration("--rom PATH is required") }
@@ -81,7 +85,9 @@ struct BeigeBoxCommand {
         try bridge.attachPCIConfiguration(device: 16, configuration: Heathrow())
         try bus.map(base: Grackle.base, size: Grackle.size, device: bridge)
         let cpu = PowerPC750(bus: bus)
+        if survey { bus.surveyLog = [:] }
         print("BeigeBox | PowerPC 750 bring-up | \(ramMiB) MiB RAM")
+        if survey { print("SURVEY MODE: unmapped accesses are tolerated; results are NOT faithful emulation") }
         print("ROM: \(url.lastPathComponent) | header \(hex(try bus.read(MemoryBus.romBase)))")
         print("SHA-256: \(digest)")
         print("Reset PC: \(hex(cpu.pc)) | budget: \(steps)")
@@ -101,9 +107,17 @@ struct BeigeBoxCommand {
             print("Recent attempted instructions:")
             for (pc, instruction) in recent { print("  \(hex(pc)): \(hex(instruction))") }
             dump(cpu)
+            report(bus)
             exit(2)
         }
         dump(cpu)
+        report(bus)
+    }
+
+    static func report(_ bus: MemoryBus) {
+        guard let log = bus.surveyLog else { return }
+        print("Survey: \(log.count) distinct unmapped accesses tolerated")
+        for (access, count) in log.sorted(by: { $0.key < $1.key }) { print("  \(access) ×\(count)") }
     }
 
     static func dump(_ cpu: PowerPC750) {

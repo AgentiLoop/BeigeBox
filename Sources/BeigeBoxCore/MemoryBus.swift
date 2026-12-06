@@ -32,6 +32,10 @@ public final class MemoryBus {
     public private(set) var ram: [UInt8]
     public let rom: [UInt8]
     public private(set) var writeGeneration: UInt64 = 0
+    /// Opt-in bring-up survey: when non-nil, unmapped accesses are counted here
+    /// instead of stopping. Reads return all ones (an open-bus survey assumption,
+    /// not modeled hardware); writes are discarded. Default nil = strict.
+    public var surveyLog: [String: Int]? = nil
 
     private struct Mapping {
         let base: UInt32
@@ -82,6 +86,10 @@ public final class MemoryBus {
         }) {
             return try mapping.device.read(offset: address - mapping.base, width: width)
         }
+        if surveyLog != nil {
+            surveyLog![EmulationError.bus(address: address, width: width, write: false).description, default: 0] += 1
+            return width == 4 ? 0xFFFF_FFFF : (1 << (width * 8)) - 1
+        }
         throw EmulationError.bus(address: address, width: width, write: false)
     }
 
@@ -100,6 +108,10 @@ public final class MemoryBus {
         }) {
             try mapping.device.write(offset: address - mapping.base, width: width, value: value)
             writeGeneration &+= 1
+            return
+        }
+        if surveyLog != nil {
+            surveyLog![EmulationError.bus(address: address, width: width, write: true).description, default: 0] += 1
             return
         }
         throw EmulationError.bus(address: address, width: width, write: true)

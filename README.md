@@ -2,7 +2,7 @@
 
 An original Swift emulator project targeting the **Beige Power Macintosh G3** and eventually **Mac OS 8, Mac OS 9, and Mac OS X 10.0**.
 
-**Status: initial CPU/ROM bring-up, not an OS-capable emulator.** No operating system boots yet. There is no graphical frontend, framebuffer, storage controller, audio, or keyboard/mouse path. The executable is a bounded diagnostic runner, not a finished virtual Macintosh.
+**Status: initial CPU/ROM bring-up, not an OS-capable emulator.** No operating system boots yet. A standalone Metal host diagnostic window is available, but there is no guest framebuffer, storage controller, audio, or keyboard/mouse path. The executable is a diagnostic runner, not a finished virtual Macintosh.
 
 ## Build and run
 
@@ -28,12 +28,28 @@ Options: `--rom PATH` (required), `--steps N` (default 1,000,000), `--ram-mib N`
 
 ## Implemented foundation
 
+### Early Metal host display
+
+```sh
+swift run -c release BeigeBox --video-test
+swift run -c release BeigeBox --video-self-test
+swift run -c release BeigeBox --video-smoke-test
+```
+
+These are standalone modes; do not combine them with ROM options. `--video-test` opens a resizable window labeled **HOST VIDEO TEST — not guest output**. Close the window or press Command-Q to exit. `--video-self-test` checks every BGRA byte of four GPU-rendered images without opening a window. `--video-smoke-test` additionally presents three frames and exits, with a ten-second window watchdog. All modes require a Metal-capable GPU; failures return exit 1 rather than pretending a display exists.
+
+The original presenter uses a 320×240 host pattern, nearest-pixel sampling and aspect-preserving black borders (`Sources/BeigeBox/MetalDisplay.swift:27`, `:78`, `:87`). Readback tests cover native size, 2× scale, horizontal/vertical borders and successive texture uploads (`:197`). The path is synchronous and deliberately not a performance implementation. It does not execute a ROM, emulate a video adapter, or generate a Macintosh boot screen.
+
+Verified on Apple M4: debug/release readback tests passed with Metal API validation enabled; the debug window smoke test completed three frames. The release window's warning label, resize and Command-Q close were exercised through accessibility. Non-Apple-Silicon GPUs have not been tested. API references: Apple's `MTKView` and `MTLCommandBuffer.waitUntilCompleted()` documentation.
+
+### CPU and chipset
+
 - Original instruction-at-a-time 32-bit PowerPC interpreter: integer arithmetic, carry/overflow, comparisons, condition registers, branches, rotates/masks, shifts, scalar and multiple loads/stores, byte-reversed accesses, reservations, selected SPRs, and segment/BAT register storage (`Sources/BeigeBoxCore/PowerPC750.swift:6`).
 - Separate instruction/data BAT translation, validity and protection checks. Translation misses stop; there is no silent identity-map fallback (`Sources/BeigeBoxCore/PowerPC750.swift:340`).
 - Checked big-endian RAM, read-only 4 MiB ROM at `0xFFC00000`, and non-overlapping MMIO mappings (`Sources/BeigeBoxCore/MemoryBus.swift:29`). Reset execution begins at `0xFFF00100` (`Sources/BeigeBoxCore/PowerPC750.swift:8`).
 - MPC106/Grackle map-B PCI configuration transport, host identification and PICR1/PICR2 subset: byte-lane access, read-only straps, sticky flash lockout and disabled-L2 flush requests. Unsupported modes stop before changing register state (`Sources/BeigeBoxCore/Grackle.swift:8`, `Sources/BeigeBoxCore/Grackle.swift:42`). Timing fields are retained, not cycle-simulated.
 - Standalone VIA port direction, timer, IFR/IER and IRQ model. **Not connected to the machine**; timers use abstract decrement ticks, not accurate PHI2 timing (`Sources/BeigeBoxCore/VIA6522.swift:1`).
-- ROM size checking, SHA-256 reporting, bounded execution, recent-instruction history, register dumps (`Sources/BeigeBox/BeigeBoxCommand.swift:48`).
+- ROM size checking, SHA-256 reporting, bounded execution, recent-instruction history, register dumps (`Sources/BeigeBox/BeigeBoxCommand.swift:69`).
 
 The interpreter is cacheless: ordering instructions are synchronous and cache maintenance does not simulate cache lines. L1 flash/L2 invalidation complete immediately. Time base increments once per retired instruction, **not at real hardware frequency**. The decrementer does not run and guest exceptions/interrupts are not delivered. Processor version `0x00080000` and Grackle revision `0x40` are selected initial model identities, not measurements of a particular physical machine. RAM is zero-filled independently of Grackle memory-controller programming. Those shortcuts are bring-up limitations, not claims of hardware fidelity.
 
@@ -60,7 +76,7 @@ These are observed file hashes, not an authenticity certification. Supply your o
 1. Continue Grackle configuration at register `0x70` and implement memory-controller reset/programming behavior from the manual; extend ROM traces one documented device interaction at a time.
 2. Finish PowerPC privileged/exception behavior, page-table MMU, protection, interrupt delivery, decrementer/time-base scheduling, remaining integer/string instructions and FPU/FPSCR. Add independent instruction conformance vectors.
 3. Implement Heathrow PCI configuration and BARs, interrupt controller and DBDMA; establish documented reset mappings. Wire VIA to CUDA/ADB/RTC with real clock domains and protocol state machines.
-4. Bring up a Metal display frontend early, clearly separating host test patterns from guest-generated video; implement the selected onboard video adapter, input devices and boot storage controllers with read-only disk-image support first. Add serial/debug output and firmware diagnostics.
+4. Connect the Metal presenter to an implemented onboard video adapter rather than the host diagnostic pattern. Implement input devices and boot storage controllers with read-only disk-image support first. Add serial/debug output and firmware diagnostics.
 5. Reach ROM/Open Firmware operation, then validate separately with user-supplied Mac OS 8, 9 and X 10.0 install media. Record exact release compatibility, boot evidence and failures rather than assuming one OS validates another.
 
 No emulator source was copied or consulted in this implementation. See `Docs/References.md` for primary hardware manuals and explicit modeling boundaries.

@@ -55,26 +55,33 @@ public final class Cuda {
         events.append((total, action))
     }
 
-    /// Instructions for which the bus has been quiet: idle, TIP negated, and the host has
-    /// collected the last shift interrupt (VIA IFR bit 2 clear).
-    private var quiet = 0
+    /// In force after a CUDA → host transfer ends, until the next packet may be offered:
+    /// instructions spent waiting for the host to collect the final shift interrupt
+    /// (VIA IFR bit 2), and instructions of quiet bus since it did.
+    private var settle: (pending: Int, quiet: Int)? = nil
 
     public func tick(_ instructions: Int) {
+        if state == .receiving { settle = nil } // the reply to a host command is offered promptly
         if !events.isEmpty {
-            quiet = 0
+            let wasSending = state == .sending || state == .sendingTail
             for k in events.indices { events[k].delay -= instructions }
             while let first = events.first, first.delay <= 0 { events.removeFirst(); first.action() }
-        } else if state == .idle && via.portBValue & Self.tip != 0 && via.interruptFlags & 0x04 == 0 {
-            // A new packet's attention byte raises the same VIA flag as the last byte of the
-            // previous transfer, and the host acknowledges both with one read: offered too
-            // early, the packet is never collected and all later input queues behind it.
-            // So CUDA offers a packet only once the host has collected the previous shift
-            // interrupt and the bus has then stayed quiet for about 3 ms. The gap length is
-            // a model choice, not a measured CUDA timing.
-            quiet += instructions
-            if quiet >= instructionsPerSecond / 300 && !queue.isEmpty { quiet = 0; beginSend(queue.removeFirst()) }
-        } else {
-            quiet = 0
+            if wasSending && state == .idle { settle = (0, 0) }
+        } else if state == .idle && via.portBValue & Self.tip != 0 {
+            if let s = settle {
+                // A new packet's attention byte raises the same VIA flag as the final byte of
+                // the transfer before it, and the host acknowledges both with one read: offered
+                // too early, the packet is never collected and all later input queues behind it.
+                // So the next packet waits until the host has collected that interrupt and the
+                // bus has then been quiet for about 3 ms. If the host never collects it (one
+                // second), the packet is offered anyway, as before. Both times are model
+                // choices, not measured CUDA timings.
+                let collected = via.interruptFlags & 0x04 == 0
+                let pending = s.pending + (collected ? 0 : instructions), quiet = collected ? s.quiet + instructions : 0
+                settle = quiet >= instructionsPerSecond / 300 || pending >= instructionsPerSecond ? nil : (pending, quiet)
+            } else if !queue.isEmpty {
+                beginSend(queue.removeFirst())
+            }
         }
         if oneSecondMode != 0 {
             secondTimer += instructions

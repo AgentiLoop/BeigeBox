@@ -121,11 +121,37 @@ struct BeigeBoxCommand {
             Thread.detachNewThread {
                 let m = box.machine
                 var done = 0
+                // Health log: one line per 100M instructions. A guest whose 60 Hz Ticks stopped, or
+                // whose sampled PC never left one 256-byte page, is flagged "LOOP?" with diagnostics.
+                var lastTicks: UInt32 = 0, pages: [UInt32: Int] = [:], flagged = false
+                func log(_ text: String) { print("[\(Date())] \(text)"); fflush(stdout) }
+                log("START live display, budget \(budget) instructions")
                 while done < budget && !shared.stop {
-                    do { try m.run(2_000_000) } catch { shared.status = "STOP: \(error)"; print("STOP: \(error)"); break }
+                    do { try m.run(2_000_000) } catch {
+                        shared.status = "STOP: \(error)"
+                        log("STOP: \(error)\n\(m.diagnostics())\nDIAG \(m.cpu.m68kState)")
+                        break
+                    }
                     done += 2_000_000
                     shared.publish(m.video.snapshot())
                     shared.status = "\(m.cpu.retired / 1_000_000)M instructions"
+                    let c = m.cpu
+                    pages[(c.pc >> 24 == 0x68 ? c.gpr[24] : c.pc) & ~0xFF, default: 0] += 1
+                    if done % 100_000_000 == 0 {
+                        let ticks = (try? m.bus.read(0x16A)) ?? 0
+                        let top = pages.sorted { $0.value > $1.value }.prefix(3).map { "\(hex($0.key)):\($0.value)" }.joined(separator: " ")
+                        let ide = m.heathrow.ide[0].commandCounts.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " ")
+                        let reason = ticks != 0 && ticks == lastTicks ? "guest Ticks stopped" : pages.count == 1 ? "PC never left one page" : ""
+                        log("HEALTH \(done / 1_000_000)M pc \(hex(c.pc)) 68k \(hex(c.gpr[24])) ticks \(ticks) (+\(ticks &- lastTicks)) ide0 [\(ide)] cdbs \(m.heathrow.mesh.cdbCount) cuda \(m.cuda.packetCount) pages \(pages.count) top \(top)" + (reason.isEmpty ? "" : " LOOP? \(reason)"))
+                        if !reason.isEmpty && !flagged { log("LOOP? diagnostics:\n\(m.diagnostics())\nDIAG \(c.m68kState)") }
+                        flagged = !reason.isEmpty
+                        lastTicks = ticks
+                        pages = [:]
+                    }
+                }
+                if done >= budget {
+                    shared.status = "STOP: instruction budget exhausted"
+                    log("STOP: instruction budget \(budget) exhausted; emulation halted (not a crash)")
                 }
             }
             let display = try GuestDisplay(device: device, shared: shared)

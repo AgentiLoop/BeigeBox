@@ -2,7 +2,7 @@
 
 An original Swift emulator project targeting the **Beige Power Macintosh G3** and eventually **Mac OS 8, Mac OS 9, and Mac OS X 10.0**.
 
-**Status: initial CPU/ROM bring-up, not an OS-capable emulator.** No operating system boots yet. A standalone Metal host diagnostic window is available, but there is no guest framebuffer, storage controller, audio, or keyboard/mouse path. The executable is a diagnostic runner, not a finished virtual Macintosh.
+**Status: boots to the Mac OS gray screen.** Both supplied ROMs run power-on self test, Open Firmware and the Mac OS ROM (nanokernel + 68k emulator) to the classic gray desktop with the flashing "no bootable disk" icon at 640×480×8 on the emulated ATI Rage II+, in about 20 s (≈30 MIPS on Apple M4). Run `swift run -c release BeigeBox --rom PATH --steps 2000000000 --display` for a live window, or `--screenshot out.png` for a headless capture. Booting an installed Mac OS still needs a boot-disk option and validation of the IDE/SCSI paths; no disk image has been tested yet.
 
 ## Build and run
 

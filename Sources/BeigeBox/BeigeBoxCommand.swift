@@ -25,6 +25,7 @@ struct BeigeBoxCommand {
               --steps N    bounded execution budget, default 1000000 (1...100000000)
               --ram-mib N  zero-filled RAM, default 64 (1...768)
               --trace N    print first N attempted instructions, default 0 (0...10000)
+              --display    open a live Metal window showing the emulated ATI display
               --survey     log unmapped accesses instead of stopping (reads = all ones,
                            writes dropped); a bring-up map of missing devices, NOT emulation
             Host video diagnostics (standalone; cannot be combined with ROM options):
@@ -53,7 +54,8 @@ struct BeigeBoxCommand {
         }
         var options: [String: String] = [:]
         let survey = args.contains("--survey")
-        let pairs = args.filter { $0 != "--survey" }
+        let live = args.contains("--display")
+        let pairs = args.filter { $0 != "--survey" && $0 != "--display" }
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
@@ -84,6 +86,25 @@ struct BeigeBoxCommand {
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024)
         let bus = machine.bus, cpu = machine.cpu
+        if live {
+            guard let device = MTLCreateSystemDefaultDevice() else { throw EmulationError.configuration("No Metal device available") }
+            let shared = GuestFrame()
+            let box = MachineBox(machine)
+            let budget = steps
+            Thread.detachNewThread {
+                let m = box.machine
+                var done = 0
+                while done < budget && !shared.stop {
+                    do { try m.run(2_000_000) } catch { shared.status = "STOP: \(error)"; print("STOP: \(error)"); break }
+                    done += 2_000_000
+                    shared.publish(m.video.snapshot())
+                    shared.status = "\(m.cpu.retired / 1_000_000)M instructions"
+                }
+            }
+            let display = try GuestDisplay(device: device, shared: shared)
+            display.run()
+            return
+        }
         if survey { bus.surveyLog = [:] }
         if ProcessInfo.processInfo.environment["BEIGEBOX_CUDA_TRACE"] != nil {
             machine.cuda.trace = { print("CUDA[\(machine.cpu.retired)]: \($0)") }
@@ -191,4 +212,9 @@ struct BeigeBoxCommand {
             print((row..<(row + 4)).map { "r\($0)=\(hex(cpu.gpr[$0]))" }.joined(separator: " "))
         }
     }
+}
+
+final class MachineBox: @unchecked Sendable {
+    let machine: Machine
+    init(_ machine: Machine) { self.machine = machine }
 }

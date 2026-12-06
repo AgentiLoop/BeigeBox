@@ -1,9 +1,9 @@
 import Foundation
 
 /// PowerPC floating-point unit (MPCFPE32B chapters 3 and 4; MPC750UM 2.3.4).
-/// FPRs hold IEEE double bit patterns. Arithmetic uses host IEEE-754 with
-/// round-to-nearest; FPSCR records FPRF, FPCC, FX and the common exception
-/// flags (ZX, VX* for invalid operations, OX/UX/XX/FI/FR approximately).
+/// FPRs hold IEEE double bit patterns. Arithmetic runs on the host IEEE-754 FPU under
+/// the rounding mode in FPSCR[RN]; single-precision results are rounded once. FPSCR
+/// records FPRF, FPCC, FX, FI and the sticky exception flags (FR is not modeled).
 /// Enabled FP exceptions (FE0/FE1) are not delivered.
 extension PowerPC750 {
     @inline(__always) func f(_ r: Int) -> Double { Double(bitPattern: fpr[r]) }
@@ -60,16 +60,20 @@ extension PowerPC750 {
         return sign | UInt64(Int64(exponent) - 127 + 1023) << 52 | fraction << 29
     }
 
-    /// stfs conversion; NaN payloads are truncated, others rounded to single.
+    /// stfs conversion (MPCFPE32B appendix, "Floating-Point Store"): the bits are moved
+    /// without rounding; operands below the single-precision normal range are denormalized
+    /// by truncation.
     static func doubleToSingle(_ bits: UInt64) -> UInt32 {
-        let value = Double(bitPattern: bits)
-        if value.isNaN {
-            return UInt32(bits >> 32) & 0x8000_0000 | 0x7F80_0000 | UInt32((bits >> 29) & 0x7F_FFFF) | 0x40_0000 & UInt32((bits >> 29) & 0x40_0000)
+        let exponent = Int((bits >> 52) & 0x7FF)
+        if exponent > 896 || bits << 1 == 0 {
+            return UInt32(bits >> 62) << 30 | UInt32(truncatingIfNeeded: bits >> 29) & 0x3FFF_FFFF
         }
-        return Float(value).bitPattern
+        let sign = UInt32(bits >> 63) << 31
+        guard exponent >= 874 else { return sign } // result undefined by the architecture
+        let fraction = (UInt64(1) << 52 | bits & 0x000F_FFFF_FFFF_FFFF) >> UInt64(897 - exponent)
+        return sign | UInt32(truncatingIfNeeded: fraction >> 29)
     }
 
-    private func roundSingle(_ value: Double) -> Double { Double(Float(value)) }
 
     /// FPRF classification (MPCFPE32B Table 2-4) and FPCC.
     private func setFPRF(_ value: Double) {
@@ -85,45 +89,107 @@ extension PowerPC750 {
     private func raise(_ bits: UInt32) {
         let newBits = bits & ~fpscr
         fpscr |= bits
-        if newBits & 0x1FF8_0700 != 0 || newBits & 0x7000_0000 != 0 { fpscr |= 0x8000_0000 }
+        if newBits & 0x1FF8_0700 != 0 { fpscr |= 0x8000_0000 }
         // VX summary.
         if fpscr & 0x01F8_0700 != 0 { fpscr |= 0x2000_0000 }
     }
 
-    private func checkInvalid(_ result: Double, _ inputs: [Double], kind: UInt32) {
-        if inputs.contains(where: { $0.isSignalingNaN }) { raise(0x0100_0000) } // VXSNAN
-        if result.isNaN && !inputs.contains(where: { $0.isNaN }) { raise(kind) }
+    private static let hostRounding = [FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD]
+
+    private enum Operation { case divide, subtract, add, multiply, multiplyAdd, multiplySubtract, reciprocal, reciprocalSquareRoot, round }
+
+    /// The host arithmetic itself. Not optimized, and no closures: under optimization the
+    /// compiler evaluates both arms of a choice and moves arithmetic across the host
+    /// floating-point environment calls, which changes results and raises spurious flags.
+    @inline(never) @_optimize(none)
+    private func hostOperation(_ operation: Operation, _ a: Double, _ b: Double, _ c: Double) -> Double {
+        switch operation {
+        case .divide: return a / b
+        case .subtract: return a - b
+        case .add: return a + b
+        case .multiply: return a * c
+        case .multiplyAdd: return b.addingProduct(a, c)
+        case .multiplySubtract: return (-b).addingProduct(a, c)
+        case .reciprocal: return 1.0 / b
+        case .reciprocalSquareRoot: return 1.0 / b.squareRoot()
+        case .round: return b
+        }
     }
 
-    private func finish(_ i: UInt32, _ d: Int, _ value: Double, single: Bool) {
-        var result = single ? roundSingle(value) : value
-        if result.isNaN { result = Double(bitPattern: result.bitPattern | 0x0008_0000_0000_0000) }
-        if result.isInfinite && !(value.isInfinite) { raise(0x1000_0000) } // OX
-        setF(d, result)
+    /// Evaluates one operation on the host FPU under rounding mode `rn` (FPSCR[RN] encoding)
+    /// and returns the host exception flags it raised. For single precision the double
+    /// result is formed truncated with a sticky bit (round to odd) and then rounded to
+    /// single, so the result is rounded exactly once.
+    @inline(never) @_optimize(none)
+    private func hostEvaluate(rn: UInt32, single: Bool, _ operation: Operation, _ a: Double, _ b: Double, _ c: Double) -> (Double, Int32) {
+        feclearexcept(FE_ALL_EXCEPT)
+        var result: Double
+        if single {
+            fesetround(FE_TOWARDZERO)
+            result = hostOperation(operation, a, b, c)
+            let inexact = fetestexcept(FE_INEXACT) != 0
+            if inexact && result.isFinite { result = Double(bitPattern: result.bitPattern | 1) }
+            fesetround(Self.hostRounding[Int(rn)])
+            if !inexact { result = hostOperation(operation, a, b, c) } // exact: only the sign of a zero sum depends on the mode
+            result = Double(Float(result))
+        } else {
+            fesetround(Self.hostRounding[Int(rn)])
+            result = hostOperation(operation, a, b, c)
+        }
+        let flags = fetestexcept(FE_ALL_EXCEPT)
+        fesetround(FE_TONEAREST)
+        return (result, flags)
+    }
+
+    /// One arithmetic operation on (frA, frB, frC). A NaN among `operands` is returned
+    /// quieted, taken in that order (MPCFPE32B 3.3.6.2); otherwise the host result under
+    /// FPSCR[RN], negated after rounding for fnmadd/fnmsub. `invalid` is the VX bit of an
+    /// invalid operation.
+    private func arithmetic(_ i: UInt32, _ operation: Operation, _ fa: Double, _ fb: Double, _ fc: Double, operands: [Double],
+                            single: Bool, negate: Bool = false, invalid: UInt32 = 0) {
+        var result: Double
+        fpscr &= ~0x0006_0000 // FR, FI
+        if operands.contains(where: { $0.isSignalingNaN }) { raise(0x0100_0000) } // VXSNAN
+        if let nan = operands.first(where: { $0.isNaN }) {
+            result = Double(bitPattern: (nan.bitPattern | 0x0008_0000_0000_0000) & (single ? ~0x1FFF_FFFF : ~0))
+        } else {
+            let (value, flags) = hostEvaluate(rn: fpscr & 3, single: single, operation, fa, fb, fc)
+            if flags & FE_INVALID != 0 {
+                raise(invalid)
+                result = Double(bitPattern: 0x7FF8_0000_0000_0000)
+            } else {
+                result = negate ? -value : value
+                if flags & FE_INEXACT != 0 { fpscr |= 0x0002_0000 } // FI
+                raise((flags & FE_DIVBYZERO != 0 ? 0x0400_0000 : 0) | (flags & FE_OVERFLOW != 0 ? 0x1000_0000 : 0) |
+                      (flags & FE_UNDERFLOW != 0 ? 0x0800_0000 : 0) | (flags & FE_INEXACT != 0 ? 0x0200_0000 : 0))
+            }
+        }
+        setF(Int((i >> 21) & 31), result)
         setFPRF(result)
         if i & 1 != 0 { setField(1, fpscr >> 28) }
     }
 
-    func floatingSingle(_ i: UInt32) throws {
-        try requireFP()
-        let d = Int((i >> 21) & 31), a = Int((i >> 16) & 31), b = Int((i >> 11) & 31), c = Int((i >> 6) & 31)
-        let fa = f(a), fb = f(b), fc = f(c)
+    /// The A-form operations shared by opcodes 59 (single) and 63 (double).
+    private func arithmeticForm(_ i: UInt32, single: Bool) throws {
+        let fa = f(Int((i >> 16) & 31)), fb = f(Int((i >> 11) & 31)), fc = f(Int((i >> 6) & 31))
         switch (i >> 1) & 31 {
-        case 18:
-            if fb == 0 && !fa.isNaN && fa != 0 { raise(0x0400_0000) }
-            let r = fa / fb; checkInvalid(r, [fa, fb], kind: fa == 0 ? 0x0020_0000 : 0x0040_0000); finish(i, d, r, single: true)
-        case 20: let r = fa - fb; checkInvalid(r, [fa, fb], kind: 0x0080_0000); finish(i, d, r, single: true)
-        case 21: let r = fa + fb; checkInvalid(r, [fa, fb], kind: 0x0080_0000); finish(i, d, r, single: true)
-        case 24:
-            if fb == 0 { raise(0x0400_0000) }
-            finish(i, d, 1.0 / fb, single: true) // fres: exact reciprocal satisfies the estimate bound
-        case 25: let r = fa * fc; checkInvalid(r, [fa, fc], kind: 0x0010_0000); finish(i, d, r, single: true)
+        case 18: arithmetic(i, .divide, fa, fb, fc, operands: [fa, fb], single: single, invalid: fa == 0 ? 0x0020_0000 : 0x0040_0000)
+        case 20: arithmetic(i, .subtract, fa, fb, fc, operands: [fa, fb], single: single, invalid: 0x0080_0000)
+        case 21: arithmetic(i, .add, fa, fb, fc, operands: [fa, fb], single: single, invalid: 0x0080_0000)
+        case 24 where single: arithmetic(i, .reciprocal, fa, fb, fc, operands: [fb], single: true) // fres: the exact reciprocal satisfies the estimate bound
+        case 26 where !single: arithmetic(i, .reciprocalSquareRoot, fa, fb, fc, operands: [fb], single: false, invalid: 0x0000_0200) // frsqrte
+        case 25: arithmetic(i, .multiply, fa, fb, fc, operands: [fa, fc], single: single, invalid: 0x0010_0000)
         case 28, 29, 30, 31:
-            let product = (i >> 1) & 1 == 0 ? (-fb).addingProduct(fa, fc) : fb.addingProduct(fa, fc)
-            checkInvalid(product, [fa, fb, fc], kind: 0x0080_0000)
-            finish(i, d, (i >> 1) & 31 >= 30 && !product.isNaN ? -product : product, single: true)
+            let product = (fa.isInfinite && fc == 0) || (fa == 0 && fc.isInfinite)
+            arithmetic(i, (i >> 1) & 1 == 0 ? .multiplySubtract : .multiplyAdd, fa, fb, fc, operands: [fa, fb, fc], single: single,
+                       negate: (i >> 1) & 31 >= 30, invalid: product ? 0x0010_0000 : 0x0080_0000)
         default: throw PPCInterrupt.program(0x80000)
         }
+    }
+
+    func floatingSingle(_ i: UInt32) throws {
+        try requireFP()
+        try arithmeticForm(i, single: true)
     }
 
     func floatingDouble(_ i: UInt32) throws {
@@ -131,26 +197,13 @@ extension PowerPC750 {
         let d = Int((i >> 21) & 31), a = Int((i >> 16) & 31), b = Int((i >> 11) & 31), c = Int((i >> 6) & 31)
         let fa = f(a), fb = f(b), fc = f(c)
         let short = (i >> 1) & 31
+        if short == 23 { // fsel: no FPSCR/FPRF update
+            setF(d, (fa >= 0 && !fa.isNaN) ? fc : fb)
+            if i & 1 != 0 { setField(1, fpscr >> 28) }
+            return
+        }
         if short >= 18 && short != 22 && short != 24 && short != 27 && short != 19 {
-            switch short {
-            case 18:
-                if fb == 0 && !fa.isNaN && fa != 0 { raise(0x0400_0000) }
-                let r = fa / fb; checkInvalid(r, [fa, fb], kind: fa == 0 ? 0x0020_0000 : 0x0040_0000); finish(i, d, r, single: false)
-            case 20: let r = fa - fb; checkInvalid(r, [fa, fb], kind: 0x0080_0000); finish(i, d, r, single: false)
-            case 21: let r = fa + fb; checkInvalid(r, [fa, fb], kind: 0x0080_0000); finish(i, d, r, single: false)
-            case 23: // fsel: no FPSCR/FPRF update
-                setF(d, (fa >= 0 && !fa.isNaN) ? fc : fb)
-                if i & 1 != 0 { setField(1, fpscr >> 28) }
-            case 25: let r = fa * fc; checkInvalid(r, [fa, fc], kind: 0x0010_0000); finish(i, d, r, single: false)
-            case 26:
-                if fb == 0 { raise(0x0400_0000) }
-                if fb < 0 { raise(0x0000_0200) } // VXSQRT
-                finish(i, d, 1.0 / fb.squareRoot(), single: false)
-            default:
-                let product = short & 1 == 0 ? (-fb).addingProduct(fa, fc) : fb.addingProduct(fa, fc)
-                checkInvalid(product, [fa, fb, fc], kind: 0x0080_0000)
-                finish(i, d, short >= 30 && !product.isNaN ? -product : product, single: false)
-            }
+            try arithmeticForm(i, single: false)
             return
         }
         switch (i >> 1) & 1023 {
@@ -161,7 +214,7 @@ extension PowerPC750 {
             setField(field, code)
             if fa.isSignalingNaN || fb.isSignalingNaN { raise(0x0100_0000) }
             else if (i >> 1) & 1023 == 32 && code == 1 { raise(0x0008_0000) } // VXVC
-        case 12: finish(i, d, fb, single: true) // frsp
+        case 12: arithmetic(i, .round, fa, fb, fc, operands: [fb], single: true) // frsp
         case 14, 15: // fctiw, fctiwz
             let mode = (i >> 1) & 1023 == 15 ? 1 : fpscr & 3
             var result: UInt32
@@ -191,6 +244,7 @@ extension PowerPC750 {
             let bits = (fpscr >> shift) & 15
             setField(d >> 2, bits)
             fpscr &= ~((bits & 0x9FF8_0700 >> shift) << shift & 0x9FF8_0700)
+            if fpscr & 0x01F8_0700 == 0 { fpscr &= ~0x2000_0000 } // VX summary
         case 134: // mtfsfi
             let shift = UInt32(28 - (d >> 2) * 4)
             fpscr = (fpscr & ~(15 << shift)) | ((i >> 12) & 15) << shift

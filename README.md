@@ -48,6 +48,7 @@ Verified on Apple M4: debug/release readback tests passed with Metal API validat
 - Separate instruction/data BAT translation, validity and protection checks. Translation misses stop; there is no silent identity-map fallback (`Sources/BeigeBoxCore/PowerPC750.swift:340`).
 - Checked big-endian RAM, read-only 4 MiB ROM at `0xFFC00000`, and non-overlapping MMIO mappings (`Sources/BeigeBoxCore/MemoryBus.swift:29`). Reset execution begins at `0xFFF00100` (`Sources/BeigeBoxCore/PowerPC750.swift:8`).
 - MPC106/Grackle map-B PCI configuration transport, host identification, PICR1/PICR2 and PMCR1/PMCR2/ODCR subsets: byte-lane access, read-only straps, sticky flash lockout and disabled-L2 flush requests. Power-management activation and reserved memory-driver encodings are rejected atomically (`Sources/BeigeBoxCore/Grackle.swift:13`, `:55`). Timing and electrical settings are retained, not simulated.
+- Local PCI configuration routing with per-function endpoints, byte-lane preservation and decoded unsupported-target diagnostics (`Sources/BeigeBoxCore/Grackle.swift:21`). The CLI attaches no external PCI device yet; test endpoints are transport fixtures, not Heathrow emulation.
 - Standalone VIA port direction, timer, IFR/IER and IRQ model. **Not connected to the machine**; timers use abstract decrement ticks, not accurate PHI2 timing (`Sources/BeigeBoxCore/VIA6522.swift:1`).
 - ROM size checking, SHA-256 reporting, bounded execution, recent-instruction history, register dumps (`Sources/BeigeBox/BeigeBoxCommand.swift:69`).
 
@@ -58,9 +59,9 @@ The interpreter is cacheless: ordering instructions are synchronous and cache ma
 On Apple Silicon with Apple Swift 6.4.2:
 
 - Debug and release builds succeeded.
-- 38 XCTest cases passed in both debug and release: 19 CPU/bus tests and 19 chip/MMIO tests. Five new power/driver tests cover reset values, byte/halfword/word lanes, reserved bits, atomic rejection, all 256 output-driver encodings and a CPU/bus initialization sequence. Tests are an initial regression suite, not architectural certification.
+- 45 XCTest cases passed in both debug and release: 19 CPU/bus, 19 chip/MMIO and 7 PCI transport tests. New coverage includes all 21 external device numbers and 8 functions, all 256 configuration bytes, byte/halfword/word lanes, isolation, invalid attachments/accesses, endpoint errors and a CPU/bus write sequence. Tests are an initial regression suite, not architectural certification.
 - Both supplied ROMs executed **269 instructions** from reset with a 1,000,000-instruction budget in both debug and release.
-- Both stop at **PC `0xFFF031F4`**, instruction **`0x7C608D2C`**, attempting a configuration write to unimplemented **PCI target `0x80008010`**, with `r3=0xF3000000`. Power/driver initialization now proceeds past the previous 252-instruction stop at Grackle register `0x70`; this is not a boot screen or OS boot.
+- Both stop at **PC `0xFFF031F4`**, instruction **`0x7C608D2C`**, attempting a configuration write to unimplemented **PCI target `0x80008010`** (bus 0, device 16, function 0, register `0x10`), with `r3=0xF3000000`. Routing infrastructure alone does not advance this boundary: the device itself remains unimplemented. This is not a boot screen or OS boot.
 - Both ROMs were SHA-256 checked before and after execution and remained unchanged. Neither ROM is copied into the repository.
 - CLI help, missing file, invalid/unknown options, and a one-instruction budget were exercised.
 
@@ -73,7 +74,7 @@ These are observed file hashes, not an authenticity certification. Supply your o
 
 ## Roadmap toward the requested operating systems
 
-1. Establish the documented routing and device identity for the observed PCI configuration target `0x80008010`, then implement the required device behavior. Continue Grackle memory-controller reset/programming behavior from the manual; extend ROM traces one documented device interaction at a time.
+1. Implement and attach the actual device at bus 0, device 16, function 0 after verifying its identity, BAR/reset fields and mappings from hardware documentation. Local configuration routing is now available; do not substitute a writable test fixture for the device. Continue Grackle memory-controller programming one documented interaction at a time.
 2. Finish PowerPC privileged/exception behavior, page-table MMU, protection, interrupt delivery, decrementer/time-base scheduling, remaining integer/string instructions and FPU/FPSCR. Add independent instruction conformance vectors.
 3. Implement Heathrow PCI configuration and BARs, interrupt controller and DBDMA; establish documented reset mappings. Wire VIA to CUDA/ADB/RTC with real clock domains and protocol state machines.
 4. Connect the Metal presenter to an implemented onboard video adapter rather than the host diagnostic pattern. Implement input devices and boot storage controllers with read-only disk-image support first. Add serial/debug output and firmware diagnostics.

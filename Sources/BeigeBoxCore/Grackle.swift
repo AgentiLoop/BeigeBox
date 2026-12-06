@@ -20,7 +20,63 @@ public final class Grackle: MemoryMappedDevice {
 
     private var pciConfigurations: [UInt32: any MemoryMappedDevice] = [:]
 
-    public init() {}
+    // Memory-boundary, error, emulation-support and MCCR registers
+    // (MPC106UM 1997, Tables 3-25–3-34 and 3-38–3-41), stored in PCI
+    // little-endian byte order. Masks: writable bits; clear: write-1-to-clear.
+    private var file = [UInt8](repeating: 0, count: 256)
+    private var writable = [UInt8](repeating: 0, count: 256)
+    private var implemented = [Bool](repeating: false, count: 256)
+    private var writeOneClears = Set<Int>()
+
+    public init() {
+        func define(_ offset: Int, reset: UInt32, mask: UInt32, bytes: Int = 4) {
+            for lane in 0..<bytes {
+                file[offset + lane] = UInt8(truncatingIfNeeded: reset >> (lane * 8))
+                writable[offset + lane] = UInt8(truncatingIfNeeded: mask >> (lane * 8))
+                implemented[offset + lane] = true
+            }
+        }
+        define(0x80, reset: 0, mask: .max)            // Memory starting address 1
+        define(0x84, reset: 0, mask: .max)            // Memory starting address 2
+        define(0x88, reset: 0, mask: 0x0303_0303)     // Extended starting address 1
+        define(0x8C, reset: 0, mask: 0x0303_0303)     // Extended starting address 2
+        define(0x90, reset: 0, mask: .max)            // Memory ending address 1
+        define(0x94, reset: 0, mask: .max)            // Memory ending address 2
+        define(0x98, reset: 0, mask: 0x0303_0303)     // Extended ending address 1
+        define(0x9C, reset: 0, mask: 0x0303_0303)     // Extended ending address 2
+        define(0xA0, reset: 0, mask: 0xFF00_00FF)     // Bank enable (0xA0), page mode (0xA3)
+        define(0xB8, reset: 0x0400_0000, mask: 0x0127_FFFF) // ECC counter/trigger, alt OS 1/2
+        define(0xC0, reset: 0, mask: 0x0000_00FF, bytes: 1) // ErrEnR1
+        define(0xC1, reset: 0, mask: 0, bytes: 3)           // ErrDR1, reserved, 60x error status
+        define(0xC4, reset: 0, mask: 0x0000_00B9, bytes: 1) // ErrEnR2
+        define(0xC5, reset: 0, mask: 0, bytes: 3)           // ErrDR2, reserved, PCI error status
+        define(0xC8, reset: 0, mask: 0)                     // 60x/PCI error address
+        define(0xE0, reset: 0x0FFF_0042, mask: 0x0FFF_FF7D) // ESCR1; EMULATION_MODE_HW read-only
+        define(0xE4, reset: 0, mask: 0)                     // Modified memory status (no clear)
+        define(0xE8, reset: 0, mask: 0x0000_00FF)           // ESCR2
+        define(0xEC, reset: 0, mask: 0)                     // Modified memory status (read clear)
+        // MCCR1: ROMNAL/ROMFAL all ones, RAM_TYPE=1; 8N64 (bit 21) strap selected
+        // as 64-bit ROM bank 0 (0). Bit 22 reserved.
+        define(0xF0, reset: 0xFF82_0000, mask: 0xFF9F_FFFF)
+        define(0xF4, reset: 0x0000_0002, mask: 0x0003_FFFF) // MCCR2: BUF_MODE=1
+        define(0xF8, reset: 0, mask: .max)                  // MCCR3
+        define(0xFC, reset: 0x0010_0000, mask: 0xFF3F_FFFF) // MCCR4: RCBUF=1
+        writeOneClears = [0xC1, 0xC3, 0xC5, 0xC7]
+    }
+
+    /// MCCR1 MEMGO: RAM interface enabled by firmware.
+    public var memoryInterfaceEnabled: Bool { file[0xF2] & 0x08 != 0 }
+
+    /// Enabled RAM banks as half-open byte ranges (MPC106UM section 3.2.6.1).
+    public var enabledMemoryBanks: [Range<UInt64>] {
+        (0..<8).compactMap { bank in
+            guard file[0xA0] & (1 << bank) != 0 else { return nil }
+            let group = bank < 4 ? 0 : 4, lane = bank & 3
+            let start = UInt64(file[0x88 + group + lane] & 3) << 28 | UInt64(file[0x80 + group + lane]) << 20
+            let end = (UInt64(file[0x98 + group + lane] & 3) << 28 | UInt64(file[0x90 + group + lane]) << 20) | 0xFFFFF
+            return end >= start ? start..<(end + 1) : nil
+        }
+    }
 
     /// Attach a local PCI function's 256-byte configuration space. Access values
     /// use MemoryMappedDevice's CPU-visible big-endian byte order; the endpoint
@@ -53,6 +109,14 @@ public final class Grackle: MemoryMappedDevice {
             for lane in 0..<width {
                 let shift = ((register & 3) + lane) * 8
                 value = (value << 8) | ((contents >> shift) & 0xFF)
+            }
+            return value
+        }
+        if (register..<(register + width)).allSatisfy({ $0 < 256 && implemented[$0] }) {
+            var value: UInt32 = 0
+            for index in register..<(register + width) { value = value << 8 | UInt32(file[index]) }
+            if register <= 0xEC && register + width > 0xEC {
+                for index in max(register, 0xEC)..<min(register + width, 0xF0) { file[index] = 0 }
             }
             return value
         }
@@ -136,6 +200,18 @@ public final class Grackle: MemoryMappedDevice {
             // cacheless bus model. MCP/TEA enables are retained, but bus errors
             // still stop diagnostically; guest error delivery is not implemented.
             processorInterfaceConfiguration1 = candidate
+            return
+        }
+        if (register..<(register + width)).allSatisfy({ $0 < 256 && implemented[$0] }) {
+            for lane in 0..<width {
+                let index = register + lane
+                let byte = UInt8(truncatingIfNeeded: value >> ((width - 1 - lane) * 8))
+                if writeOneClears.contains(index) {
+                    file[index] &= ~byte
+                } else {
+                    file[index] = (file[index] & ~writable[index]) | (byte & writable[index])
+                }
+            }
             return
         }
         // Implemented read-only identification fields ignore writes.

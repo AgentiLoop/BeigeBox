@@ -1,4 +1,4 @@
-/// Heathrow PCI identity, command and BAR0 subset; no MMIO or DMA engine yet.
+/// Heathrow PCI identity, command and BAR0; MMIO decoding lives in HeathrowIO.swift.
 /// Identity: NetBSD pcidevs (APPLE HEATHROW); revision/class/aperture:
 /// physical Beige G3 report, Debian bug 393190 (2006-10-15).
 /// BAR sizing follows Sun Writing Device Drivers, PCI Configuration Base Address Registers.
@@ -10,6 +10,15 @@ public final class Heathrow: MemoryMappedDevice {
     // Zero is the selected disabled startup state. Enables are permissions,
     // not DMA start commands; no transfers or MMIO are fabricated here.
     public private(set) var command: UInt16 = 0
+
+    // MMIO state (see HeathrowIO.swift).
+    public let via = VIA6522()
+    public internal(set) var interruptEvents: [UInt32] = [0, 0]   // [irq 0–31, irq 32–63]
+    public internal(set) var interruptEnables: [UInt32] = [0, 0]
+    public var interruptLevels: [UInt32] = [0, 0]
+    public internal(set) var featureControl: [UInt32] = [0, 0, 0, 0] // 0x30–0x3C
+    var dbdma = [[UInt32]](repeating: [UInt32](repeating: 0, count: 64), count: 16)
+    public internal(set) var nvram = [UInt8](repeating: 0, count: 8192)
 
     public init() {}
 

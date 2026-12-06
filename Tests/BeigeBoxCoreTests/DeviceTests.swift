@@ -20,10 +20,104 @@ final class DeviceTests: XCTestCase {
         try bridge.write(offset: 0x1FFFFC, width: 4, value: UInt32(0x80000008).byteSwapped)
         XCTAssertEqual(try bridge.read(offset: 0, width: 4), UInt32(0x80000008).byteSwapped)
         XCTAssertEqual(try bridge.read(offset: 0x2FFFFC, width: 4), 0x40000006)
-        try bridge.write(offset: 0, width: 4, value: UInt32(0x800000A8).byteSwapped)
+        try bridge.write(offset: 0, width: 4, value: UInt32(0x80000070).byteSwapped)
         XCTAssertThrowsError(try bridge.read(offset: 0x200000, width: 4))
         try bridge.write(offset: 0, width: 4, value: UInt32(0x80000800).byteSwapped)
         XCTAssertThrowsError(try bridge.read(offset: 0x200000, width: 4))
+    }
+
+    private func selectPICR(_ bridge: Grackle, _ address: UInt32) throws {
+        try bridge.write(offset: 0, width: 4, value: (0x80000000 | address).byteSwapped)
+    }
+
+    func testPICRResetAndAllReadLanes() throws {
+        let bridge = Grackle()
+        for (address, expected) in [(UInt32(0xA8), UInt32(0xFF100010)), (0xAC, 0x000C060C)] {
+            try selectPICR(bridge, address)
+            XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), expected.byteSwapped)
+            for lane in 0..<4 {
+                XCTAssertEqual(try bridge.read(offset: 0x200000 + UInt32(lane), width: 1),
+                               (expected >> (8 * lane)) & 255)
+            }
+            for lane in [0, 2] {
+                let half = UInt16(truncatingIfNeeded: expected >> (8 * lane))
+                XCTAssertEqual(try bridge.read(offset: 0x200000 + UInt32(lane), width: 2), UInt32(half.byteSwapped))
+            }
+        }
+    }
+
+    func testPICR1PartialWritesAndReadOnlyStraps() throws {
+        let bridge = Grackle()
+        try selectPICR(bridge, 0xA8)
+        try bridge.write(offset: 0x200003, width: 1, value: 0x5A)
+        XCTAssertEqual(bridge.processorInterfaceConfiguration1, 0x5A100010)
+        try bridge.write(offset: 0x200002, width: 1, value: 0x04)
+        XCTAssertEqual(bridge.processorInterfaceConfiguration1, 0x5A140010)
+        try bridge.write(offset: 0x200000, width: 2, value: 0x1CCE)
+        XCTAssertEqual(bridge.processorInterfaceConfiguration1, 0x5A140E1C)
+        try bridge.write(offset: 0x200002, width: 2, value: 0x0455)
+        XCTAssertEqual(bridge.processorInterfaceConfiguration1, 0x55140E1C)
+        try bridge.write(offset: 0x200000, width: 4, value: 0)
+        XCTAssertEqual(bridge.processorInterfaceConfiguration1, 0x00100000)
+    }
+
+    func testPICR1UnsupportedModesDoNotMutateState() throws {
+        let bridge = Grackle()
+        try selectPICR(bridge, 0xA8)
+        let initial = bridge.processorInterfaceConfiguration1
+        for bit: UInt32 in [0x10000, 0x2000, 0x1000, 0x100, 0x20, 1, 2, 0x20000, 0x60000] {
+            XCTAssertThrowsError(try bridge.write(offset: 0x200000, width: 4, value: (initial | bit).byteSwapped))
+            XCTAssertEqual(bridge.processorInterfaceConfiguration1, initial)
+        }
+        XCTAssertThrowsError(try bridge.write(offset: 0x200001, width: 1, value: 0x20))
+        XCTAssertEqual(bridge.processorInterfaceConfiguration1, initial)
+        XCTAssertThrowsError(try bridge.write(offset: 0x200003, width: 2, value: 0))
+    }
+
+    func testPICR2PartialWritesReservedBitAndStickyLockout() throws {
+        let bridge = Grackle()
+        try selectPICR(bridge, 0xAC)
+        try bridge.write(offset: 0x200000, width: 1, value: 0x04)
+        XCTAssertEqual(bridge.processorInterfaceConfiguration2, 0x000C0604)
+        try bridge.write(offset: 0x200001, width: 1, value: 0x86)
+        XCTAssertEqual(bridge.processorInterfaceConfiguration2, 0x000C0604)
+        try bridge.write(offset: 0x200002, width: 2, value: 0x0412)
+        XCTAssertEqual(bridge.processorInterfaceConfiguration2, 0x12040604)
+        try bridge.write(offset: 0x200003, width: 1, value: 0)
+        XCTAssertEqual(bridge.processorInterfaceConfiguration2, 0x02040604)
+        try bridge.write(offset: 0x200000, width: 4, value: 0)
+        XCTAssertEqual(bridge.processorInterfaceConfiguration2, 0x02000000)
+        XCTAssertEqual(Grackle().processorInterfaceConfiguration2, 0x000C060C)
+    }
+
+    func testPICR2UnsupportedCacheRequestsAreAtomic() throws {
+        let bridge = Grackle()
+        try selectPICR(bridge, 0xAC)
+        for byte: UInt32 in [0x40, 0x80, 0xD2] {
+            XCTAssertThrowsError(try bridge.write(offset: 0x200003, width: 1, value: byte))
+            XCTAssertEqual(bridge.processorInterfaceConfiguration2, 0x000C060C)
+        }
+    }
+
+    func testPICRROMInitializationThroughCPUAndBus() throws {
+        let bus = try MemoryBus(ramSize: 4096, rom: [UInt8](repeating: 0, count: MemoryBus.romSize))
+        let bridge = Grackle()
+        try bus.map(base: Grackle.base, size: Grackle.size, device: bridge)
+        let cpu = PowerPC750(bus: bus)
+        cpu.pc = 0
+        cpu.gpr[16] = 0xFEC00000; cpu.gpr[17] = 0xFEE00000
+        // stwbrx r4,0,r16; lwbrx r3,0,r17; or r3,r3,r5; stwbrx r3,0,r17
+        let words: [UInt32] = [0x7C80852C, 0x7C608C2C, 0x7C632B78, 0x7C608D2C]
+        for (index, word) in words.enumerated() { try bus.write(UInt32(index * 4), value: word) }
+        for (register, flags, expected) in [(UInt32(0xA8), UInt32(0x00040E0C), UInt32(0xFF140E1C)),
+                                             (0xAC, 0x12000000, 0x120C060C)] {
+            cpu.pc = 0; cpu.gpr[4] = 0x80000000 | register; cpu.gpr[5] = flags
+            for _ in 0..<4 { try cpu.step() }
+            XCTAssertEqual(try bus.read(0xFEE00000).byteSwapped, expected)
+        }
+        // Firmware then removes the disabled-L2 flush request.
+        try bus.write(0xFEE00000, value: UInt32(0x020C060C).byteSwapped)
+        XCTAssertEqual(bridge.processorInterfaceConfiguration2, 0x020C060C)
     }
 
     func testMMIOBoundariesAndOverlaps() throws {

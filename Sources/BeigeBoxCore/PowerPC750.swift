@@ -302,8 +302,11 @@ public final class PowerPC750 {
         case 528...543: spr[number] = value
         case 1008: spr[number] = value & ~0xC00 // Immediate I/D cache flash invalidation.
         case 1017:
-            guard value == 0 else { throw stop(instruction, "L2 cache control not implemented") }
-            spr[number] = value
+            guard value & 0x8020_0000 != 0x8020_0000 else {
+                throw stop(instruction, "L2 invalidation requested while enabled")
+            }
+            // No cache lines are retained: invalidation completes synchronously (L2IP=0).
+            spr[number] = value & 0xFFFF_E000
         default:
             guard spr[number] != nil else { throw stop(instruction, "Unsupported/read-only SPR \(number)") }
             spr[number] = value

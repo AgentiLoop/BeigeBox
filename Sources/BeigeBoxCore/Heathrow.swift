@@ -1,4 +1,4 @@
-/// Heathrow PCI identity and BAR0 subset; no MMIO or DMA engine yet.
+/// Heathrow PCI identity, command and BAR0 subset; no MMIO or DMA engine yet.
 /// Identity: NetBSD pcidevs (APPLE HEATHROW); revision/class/aperture:
 /// physical Beige G3 report, Debian bug 393190 (2006-10-15).
 /// BAR sizing follows Sun Writing Device Drivers, PCI Configuration Base Address Registers.
@@ -6,6 +6,10 @@ public final class Heathrow: MemoryMappedDevice {
     public static let apertureSize: UInt32 = 0x0008_0000
     // Unassigned startup value is a model choice, not a measured reset value.
     public private(set) var baseAddress: UInt32 = 0
+    // PCI command bits 1/2/4: memory space, bus master, write-invalidate.
+    // Zero is the selected disabled startup state. Enables are permissions,
+    // not DMA start commands; no transfers or MMIO are fabricated here.
+    public private(set) var command: UInt16 = 0
 
     public init() {}
 
@@ -14,6 +18,7 @@ public final class Heathrow: MemoryMappedDevice {
         let contents: UInt32
         switch offset & ~3 {
         case 0x00: contents = 0x0010_106B
+        case 0x04 where offset + UInt32(width) <= 6: contents = UInt32(command)
         case 0x08: contents = 0xFF00_0001
         case 0x10: contents = baseAddress
         default:
@@ -30,6 +35,26 @@ public final class Heathrow: MemoryMappedDevice {
         try validate(offset, width: width)
         switch offset & ~3 {
         case 0x00, 0x08: return // Read-only identification.
+        case 0x04:
+            var candidate = UInt32(command)
+            for lane in 0..<width {
+                let shift = (Int(offset & 3) + lane) * 8
+                let byte = (value >> ((width - 1 - lane) * 8)) & 0xFF
+                candidate = (candidate & ~(UInt32(0xFF) << shift)) | (byte << shift)
+            }
+            // PCI status is read-only / write-one-to-clear: zero lanes are
+            // inert, including the upper half of the ROM's word write.
+            // Nonzero status writes and all status reads remain diagnostic
+            // until Heathrow status capabilities/error delivery are modeled.
+            guard candidate & 0xFFFF_0000 == 0 else {
+                throw EmulationError.configuration("Heathrow nonzero status write not implemented")
+            }
+            // Deliberately narrow policy, not a claim these other bits trap
+            // on hardware. Validate the entire access before changing state.
+            guard candidate & ~UInt32(0x0016) == 0 else {
+                throw EmulationError.configuration("Unsupported Heathrow command \(hex(candidate))")
+            }
+            command = UInt16(candidate)
         case 0x10:
             var candidate = baseAddress
             for lane in 0..<width {

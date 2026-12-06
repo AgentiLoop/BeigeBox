@@ -56,6 +56,7 @@ struct BeigeBoxCommand {
         let data = try Data(contentsOf: url)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let bus = try MemoryBus(ramSize: ramMiB * 1024 * 1024, rom: Array(data))
+        try bus.map(base: Grackle.base, size: Grackle.size, device: Grackle())
         let cpu = PowerPC750(bus: bus)
         print("BeigeBox | PowerPC 750 bring-up | \(ramMiB) MiB RAM")
         print("ROM: \(url.lastPathComponent) | header \(hex(try bus.read(MemoryBus.romBase)))")
@@ -65,7 +66,7 @@ struct BeigeBoxCommand {
         do {
             for index in 0..<steps {
                 let pc = cpu.pc
-                let instruction = try bus.read(pc)
+                let instruction = try cpu.fetchInstruction()
                 if recent.count == 16 { recent.removeFirst() }
                 recent.append((pc, instruction))
                 if index < trace { print("\(hex(pc)): \(hex(instruction))") }

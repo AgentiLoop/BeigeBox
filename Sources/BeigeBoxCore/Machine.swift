@@ -17,8 +17,12 @@ public final class Machine {
     public let cuda: Cuda
     /// Heathrow interrupt number of the VIA/CUDA source.
     public static let viaInterrupt = 18
+    /// Heathrow interrupt number of the onboard video (PCI device 18, INTA#). Inferred:
+    /// Mac OS enables source 22 once its ATI driver has installed the vertical-blank handler.
+    public static let videoInterrupt = 22
 
     private var viaPhase = 0
+    private var videoBlank = false
     private let instructionsPerVIATick: Int
 
     public init(rom: [UInt8], ramSize: Int, machineID: UInt16 = 0x00EC) throws {
@@ -39,6 +43,7 @@ public final class Machine {
         instructionsPerVIATick = max(1, Int(cpu.timeBaseDivider) * 64 / 3)
         cuda.instructionsPerSecond = 16_705_000 * Int(cpu.timeBaseDivider)
         video.clock = { [unowned self] in self.cpu.retired }
+        video.instructionsPerFrame = UInt64(cuda.instructionsPerSecond / 60)
         cuda.onReset = { [unowned self] in self.resetRequested = true }
         // Sound output/input DMA (channels 8/9) stream at 44.1 kHz, 16-bit stereo.
         for k in [8, 9] { heathrow.dbdma[k].bytesPerInstruction = 176_400 / Double(cuda.instructionsPerSecond) }
@@ -94,6 +99,9 @@ public final class Machine {
             viaPhase += slice
             while viaPhase >= instructionsPerVIATick { viaPhase -= instructionsPerVIATick; heathrow.via.tick() }
             cuda.tick(slice)
+            let blank = video.inVerticalBlank
+            if blank && !videoBlank { video.verticalBlank() }
+            videoBlank = blank
             for (index, channel) in heathrow.dbdma.enumerated() where channel.status & 0x0400 != 0 {
                 channel.accrue(slice)
                 channel.run(bus: bus, budget: 1)
@@ -105,6 +113,7 @@ public final class Machine {
 
     public func updateInterrupts() {
         heathrow.setInterrupt(Self.viaInterrupt, heathrow.via.irq)
+        heathrow.setInterrupt(Self.videoInterrupt, video.interruptAsserted)
         cpu.externalInterrupt = heathrow.interruptPending
     }
 }

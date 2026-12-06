@@ -55,8 +55,9 @@ public final class PowerPC750 {
     /// External interrupt input (driven by the machine's interrupt controller).
     public var externalInterrupt = false
     public internal(set) var decrementerPending = false
-    /// Instructions per time-base tick (a model choice; TB runs at bus/4).
-    public var timeBaseDivider: UInt32 = 8
+    /// Instructions per time-base tick. 2 models a ~33 MIPS guest against the 16.7 MHz
+    /// time base, close to this interpreter's host speed, so guest time is near real time.
+    public var timeBaseDivider: UInt32 = 2
     private var tbPhase: UInt32 = 0
     /// Count of exceptions taken, by vector offset (diagnostics only).
     public internal(set) var exceptionCounts: [UInt32: Int] = [:]

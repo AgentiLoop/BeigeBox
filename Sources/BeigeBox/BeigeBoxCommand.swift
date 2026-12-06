@@ -28,7 +28,8 @@ struct BeigeBoxCommand {
               --cdrom PATH CD image (2048-byte sectors) on IDE channel 1 master (--cdrom-channel N)
               --scsi-cdrom PATH CD image as a SCSI CD-ROM (ID 3) on the MESH bus
               --disk PATH  hard-disk image on IDE channel 0 master
-              --display    open a live Metal window showing the emulated ATI display
+              --display    open a live Metal window showing the emulated ATI display; click it to
+                           capture mouse and keyboard, Escape releases the pointer to the host
               --survey     log unmapped accesses instead of stopping (reads = all ones,
                            writes dropped); a bring-up map of missing devices, NOT emulation
             Host video diagnostics (standalone; cannot be combined with ROM options):
@@ -118,6 +119,7 @@ struct BeigeBoxCommand {
                 }
             }
             let display = try GuestDisplay(device: device, shared: shared)
+            display.input = machine.cuda
             display.run()
             return
         }
@@ -145,8 +147,41 @@ struct BeigeBoxCommand {
         if ProcessInfo.processInfo.environment["BEIGEBOX_DIAG"] != nil {
             machine.cuda.trace = { ring.add("[\(cpu.retired)] \($0)") }
         }
+        let sampleFrom = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SAMPLE_FROM"] ?? "") ?? .max
+        var samples: [UInt32: Int] = [:]
+        var ppcSamples: [UInt32: Int] = [:]
+        if let from = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SCC_TRACE"] ?? "") {
+            var last = "", repeats = 0, lines = 0
+            machine.heathrow.scc.trace = { text in
+                guard cpu.retired >= from, lines < 3000 else { return }
+                let line = "\(hex(cpu.gpr[24])) \(text)"
+                if line == last { repeats += 1; return }
+                if repeats > 0 { print("SCC    (repeated \(repeats) more)") }
+                last = line; repeats = 0; lines += 1
+                print("SCC[\(cpu.retired)] sr=\(hex(cpu.gpr[26]))/\(hex(cpu.gpr[25])) \(line)")
+            }
+        }
         let dumpDiag = {
             print(machine.diagnostics())
+            print("DIAG " + cpu.m68kState)
+            if let spec = ProcessInfo.processInfo.environment["BEIGEBOX_DUMP"] {
+                let parts = spec.split(separator: ",").compactMap { UInt32($0, radix: 16) }
+                if parts.count == 2 {
+                    let bytes = (0..<parts[1]).map { UInt8(cpu.peek(parts[0] &+ $0) ?? 0) }
+                    try? Data(bytes).write(to: URL(fileURLWithPath: "/tmp/guest-dump.bin"))
+                    print("Dumped \(bytes.count) bytes from \(hex(parts[0])) to /tmp/guest-dump.bin")
+                }
+            }
+            if !samples.isEmpty {
+                print("68k PC samples (page: count): " + Dictionary(grouping: samples, by: { $0.key & ~0xFF }).mapValues { $0.reduce(0) { $0 + $1.value } }.sorted { $0.value > $1.value }.prefix(16).map { "\(hex($0.key)):\($0.value)" }.joined(separator: " "))
+                for (pc, n) in samples.sorted(by: { $0.value > $1.value }).prefix(24) {
+                    let bytes = (0..<16).map { k in cpu.peek(pc &- 4 &+ UInt32(k * 2), width: 2).map { String(format: "%04X", $0) } ?? "????" }.joined(separator: " ")
+                    print("  68k \(hex(pc)) x\(n): [-4] \(bytes)")
+                }
+                print("PPC PC samples outside emulator: " + ppcSamples.sorted { $0.value > $1.value }.prefix(12).map { "\(hex($0.key)):\($0.value)" }.joined(separator: " "))
+                let name = (0..<32).compactMap { cpu.peek(0x910 + UInt32($0)) }.map { $0 >= 32 && $0 < 127 ? String(UnicodeScalar(UInt8($0))) : "." }.joined()
+                print("CurApName(0x910): \(name)")
+            }
             if !ring.lines.isEmpty { print("CUDA trace tail:"); for line in ring.lines.suffix(60) { print("  " + line) } }
         }
         let breakpoints = Set((ProcessInfo.processInfo.environment["BEIGEBOX_BREAK"] ?? "")
@@ -167,7 +202,10 @@ struct BeigeBoxCommand {
                     print("MESH CDBs so far: \(machine.heathrow.mesh.log.count)"); fflush(stdout)
                 }
                 if diagEvery > 0 && cpu.retired % diagEvery == 0 {
-                    print("PROGRESS \(cpu.retired / 1_000_000)M CDBs \(machine.heathrow.mesh.cdbCount) cudaPackets \(machine.cuda.packetCount) ticks \((try? bus.read(0x16A)) ?? 0) irq500 \(cpu.exceptionCounts[0x500, default: 0]) pc \(hex(cpu.pc))")
+                    print("PROGRESS \(cpu.retired / 1_000_000)M sccB_R0 \(machine.heathrow.scc.stats["B R0", default: 0]) CDBs \(machine.heathrow.mesh.cdbCount) cudaPackets \(machine.cuda.packetCount) ticks \((try? bus.read(0x16A)) ?? 0) irq500 \(cpu.exceptionCounts[0x500, default: 0]) pc \(hex(cpu.pc))")
+                }
+                if cpu.retired >= sampleFrom && cpu.retired & 1023 == 0 {
+                    if cpu.pc >> 24 == 0x68 { samples[cpu.gpr[24], default: 0] += 1 } else { ppcSamples[cpu.pc & ~0xFF, default: 0] += 1 }
                 }
                 recent[cursor] = (cpu.pc, 0)
                 cursor = (cursor + 1) & 31

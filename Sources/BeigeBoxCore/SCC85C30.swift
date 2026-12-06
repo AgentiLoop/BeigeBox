@@ -12,21 +12,39 @@ public final class SCC85C30 {
     }
     let channels = [Channel(), Channel()] // [A, B]
     public var onTransmit: ((Int, UInt8) -> Void)?
+    /// Access histogram (diagnostics): "A R0", "B W5", "B data R" …
+    public var stats: [String: Int] = [:]
+    public var trace: ((String) -> Void)?
 
     public init() {}
 
     private func channel(_ offset: UInt32) -> Channel { offset & 0x20 != 0 ? channels[0] : channels[1] }
 
     public func read(_ offset: UInt32) -> UInt8 {
+        let value = read2(offset)
+        trace?("R " + lastAccess + String(format: " = %02X", value))
+        return value
+    }
+    var lastAccess = ""
+
+    func read2(_ offset: UInt32) -> UInt8 {
         let c = channel(offset)
-        if offset & 0x10 != 0 { return c.receive.isEmpty ? 0 : c.receive.removeFirst() }
+        let name = offset & 0x20 != 0 ? "A" : "B"
+        lastAccess = "\(name) data"
+        if offset & 0x10 != 0 { stats["\(name) data R", default: 0] += 1; return c.receive.isEmpty ? 0 : c.receive.removeFirst() }
         let register = c.pointer; c.pointer = 0
+        stats["\(name) R\(register)", default: 0] += 1
+        lastAccess = "\(name) RR\(register)"
         switch register {
-        case 0, 4: return (c.receive.isEmpty ? 0 : 0x01) | 0x04 | 0x20 | 0x08 // Rx avail, Tx empty, CTS, DCD
+        // RR0 with nothing connected: Tx buffer empty, Tx underrun/EOM, receiver hunting (no carrier).
+        case 0, 4: return (c.receive.isEmpty ? 0 : 0x01) | 0x04 | 0x40 | 0x10
         case 1, 5: return 0x01 // all sent
         case 2, 6: return channels[1].write[2] // vector (unmodified)
         case 3, 7: return 0
         case 8: return c.receive.isEmpty ? 0 : c.receive.removeFirst()
+        // RR10: no missing clocks latched. Apple's LocalTalk driver (SCC LocalTalk B,
+        // 68k code at its carrier-sense loop) resets the DPLL missing-clock latch,
+        // waits an inter-dialog gap and treats bit 7 set as "line busy, defer".
         case 10, 14: return 0
         case 12: return c.write[12]
         case 13, 9: return c.write[13]
@@ -37,7 +55,10 @@ public final class SCC85C30 {
 
     public func write(_ offset: UInt32, _ value: UInt8) {
         let c = channel(offset)
+        let name = offset & 0x20 != 0 ? "A" : "B"
         if offset & 0x10 != 0 {
+            trace?("W \(name) data = " + String(format: "%02X", value))
+            stats["\(name) data W", default: 0] += 1
             c.transmitted.append(value)
             if c.transmitted.count > 4096 { c.transmitted.removeFirst(2048) }
             onTransmit?(offset & 0x20 != 0 ? 0 : 1, value)
@@ -45,6 +66,8 @@ public final class SCC85C30 {
         }
         if c.pointer == 0 {
             c.pointer = Int(value & 7) | ((value >> 3) & 7 == 1 ? 8 : 0)
+            stats["\(name) W0 cmd \((value >> 3) & 7)", default: 0] += 1
+            if value & 0xF8 != 0 && (value >> 3) & 7 != 1 || value & 0xC0 != 0 { trace?("W \(name) WR0 = " + String(format: "%02X", value)) }
             if value & 0x38 != 0x08 { // commands other than "point high" act now; pointer still selected
                 if value & 7 == 0 && value & 0x38 == 0 { c.pointer = 0 }
             }
@@ -52,6 +75,8 @@ public final class SCC85C30 {
         }
         let register = c.pointer
         c.pointer = 0
+        stats["\(name) W\(register)", default: 0] += 1
+        trace?("W \(name) WR\(register) = " + String(format: "%02X", value))
         if register == 9 {
             // WR9 is shared; reset commands (bits 7–6) clear channel state.
             channels[0].write[9] = value; channels[1].write[9] = value

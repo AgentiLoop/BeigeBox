@@ -23,6 +23,9 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private var texture: MTLTexture?
     private let shared: GuestFrame
     private var window: NSWindow?
+    private var view: GuestView?
+    /// Receives host keyboard and mouse input (the machine's CUDA/ADB controller).
+    var input: Cuda?
 
     init(device: MTLDevice, shared: GuestFrame) throws {
         self.device = device
@@ -60,7 +63,9 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
                               styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         window.title = "BeigeBox — Power Macintosh G3"
         window.contentAspectRatio = NSSize(width: 4, height: 3)
-        let view = MTKView(frame: window.contentView!.bounds, device: device)
+        let view = GuestView(frame: window.contentView!.bounds, device: device)
+        view.onKey = { [weak self] code, down in self?.input?.key(code, down: down) }
+        view.onMouse = { [weak self] dx, dy, button in self?.input?.mouse(dx: dx, dy: dy, button: button) }
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         view.preferredFramesPerSecond = 30
@@ -68,14 +73,20 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         view.autoresizingMask = [.width, .height]
         window.contentView = view
         window.delegate = self
+        window.acceptsMouseMovedEvents = true
         window.center()
         window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(view)
         self.window = window
+        self.view = view
         app.activate(ignoringOtherApps: true)
         app.run()
     }
 
+    func windowDidResignKey(_ notification: Notification) { view?.releaseInput() }
+
     func windowWillClose(_ notification: Notification) {
+        view?.releaseInput()
         shared.stop = true
         NSApplication.shared.terminate(nil)
     }
@@ -83,10 +94,12 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
-        window?.title = "BeigeBox — Power Macintosh G3 — \(shared.status)"
+        let hint = self.view?.captured == true ? "Esc releases the mouse" : "click to capture mouse"
+        window?.title = "BeigeBox — Power Macintosh G3 — \(shared.status) — \(hint)"
         guard let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
               let command = queue.makeCommandBuffer() else { return }
         if let frame = shared.latest() {
+            self.view?.guestSize = CGSize(width: frame.width, height: frame.height)
             if texture?.width != frame.width || texture?.height != frame.height {
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: frame.width,
                                                                  height: frame.height, mipmapped: false)
@@ -107,5 +120,132 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         }
         command.present(drawable)
         command.commit()
+    }
+}
+
+/// The guest's screen, keyboard and mouse. A click captures the pointer, which then
+/// moves the guest's; Escape releases it to the host Mac. Keys go to the guest while
+/// the view has the focus.
+final class GuestView: MTKView {
+    var onKey: ((UInt8, Bool) -> Void)?
+    var onMouse: ((Int, Int, Bool) -> Void)?
+    var guestSize = CGSize(width: 640, height: 480)
+    private(set) var captured = false
+    private var buttonDown = false
+    private var remainder = NSPoint.zero
+    private var modifiers: NSEvent.ModifierFlags = []
+    private var held: Set<UInt8> = []
+    private var tracking: NSTrackingArea?
+    private var commandKeyUps: Any?
+    private static let modifierKeys: [(NSEvent.ModifierFlags, UInt8)] = [
+        (.command, 0x37), (.shift, 0x38), (.capsLock, 0x39), (.option, 0x3A), (.control, 0x36)]
+
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow,
+            .inVisibleRect, .enabledDuringMouseDrag], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    /// macOS virtual key codes are the ADB key codes, except for the arrow keys.
+    private func guestKey(_ code: UInt16) -> UInt8? {
+        switch code {
+        case 123...126: return UInt8(code - 64) // left, right, down, up = 0x3B...0x3E
+        case 0...53, 65...92, 96...122: return UInt8(code)
+        default: return nil
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 && captured { releaseInput(); return }
+        if !event.isARepeat, let code = guestKey(event.keyCode), held.insert(code).inserted { onKey?(code, true) }
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if let code = guestKey(event.keyCode), held.remove(code) != nil { onKey?(code, false) }
+    }
+
+    /// AppKit does not dispatch a key's release while Command is down, so the guest
+    /// would keep the letter of every Command shortcut held. This hears those releases.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let commandKeyUps { NSEvent.removeMonitor(commandKeyUps) }
+        commandKeyUps = window == nil ? nil : NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            MainActor.assumeIsolated {
+                if let self, event.modifierFlags.contains(.command), let window = self.window,
+                   (event.window ?? NSApp.keyWindow) === window, window.firstResponder === self {
+                    self.keyUp(with: event)
+                }
+            }
+            return event
+        }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // Command-Q remains the host's Quit shortcut; every other Command key goes to the guest.
+        guard event.modifierFlags.contains(.command), event.keyCode != 12,
+              window?.firstResponder === self else { return false }
+        keyDown(with: event)
+        return true
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        for (flag, code) in Self.modifierKeys where modifiers.contains(flag) != event.modifierFlags.contains(flag) {
+            onKey?(code, event.modifierFlags.contains(flag))
+        }
+        modifiers = event.modifierFlags
+    }
+
+    private func moveMouse(_ event: NSEvent) {
+        guard captured, bounds.width > 0, bounds.height > 0 else { return }
+        let scale = min(bounds.width / guestSize.width, bounds.height / guestSize.height)
+        remainder.x += event.deltaX / scale
+        remainder.y += event.deltaY / scale
+        let dx = Int(remainder.x), dy = Int(remainder.y)
+        remainder.x -= CGFloat(dx)
+        remainder.y -= CGFloat(dy)
+        if dx != 0 || dy != 0 { onMouse?(dx, dy, buttonDown) }
+    }
+
+    override func mouseMoved(with event: NSEvent) { moveMouse(event) }
+    override func mouseDragged(with event: NSEvent) { moveMouse(event) }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        if !captured {
+            guard window?.isKeyWindow == true, CGAssociateMouseAndMouseCursorPosition(0) == .success else { return }
+            captured = true
+            remainder = .zero
+            NSCursor.hide()
+            flagsChanged(with: event)
+            return // The capturing click is not sent to the guest.
+        }
+        buttonDown = true
+        onMouse?(0, 0, true)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard buttonDown else { return }
+        buttonDown = false
+        onMouse?(0, 0, false)
+    }
+
+    /// Give the pointer back to the host and release everything the guest holds down.
+    func releaseInput() {
+        if captured {
+            captured = false
+            CGAssociateMouseAndMouseCursorPosition(1)
+            NSCursor.unhide()
+        }
+        if buttonDown { buttonDown = false; onMouse?(0, 0, false) }
+        for code in held { onKey?(code, false) }
+        held = []
+        for (flag, code) in Self.modifierKeys where modifiers.contains(flag) { onKey?(code, false) }
+        modifiers = []
     }
 }

@@ -214,6 +214,14 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         return (UInt32(position), position >= height)
     }
 
+    public var inVerticalBlank: Bool { raster.vblank }
+    /// Start of vertical blanking: latches CRTC_VBLANK_INT when CRTC_VBLANK_INT_EN is set.
+    public func verticalBlank() {
+        if registers[0x18 / 4] & 0x02 != 0 { registers[0x18 / 4] |= 0x04 }
+    }
+    /// PCI INTA#: a vertical-blank interrupt is latched and enabled.
+    public var interruptAsserted: Bool { registers[0x18 / 4] & 0x06 == 0x06 }
+
     func readRegisterByte(_ offset: Int) -> UInt8 {
         let index = offset >> 2, shift = UInt32((offset & 3) * 8)
         var value = registers[index]
@@ -257,8 +265,10 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         case 0xE0 / 4: return // CONFIG_CHIP_ID is read-only
         case 0x18 / 4 where shift == 0:
             if intControlWrites.count < 64 { intControlWrites.append(byte) }
-            // CRTC_INT_CNTL: interrupt status bits (1, 3, 5, …) are write-one-to-clear; keep enables.
-            registers[index] = (registers[index] & ~0xFF) | UInt32(byte & 0x54)
+            // CRTC_INT_CNTL: bits 1 and 3 enable the vertical-blank and line interrupts;
+            // their status bits 2 and 4 are acknowledged by writing one.
+            let status = registers[index] & 0x14 & ~UInt32(byte)
+            registers[index] = (registers[index] & ~0xFF) | UInt32(byte & 0x0A) | status
             return
         default: break
         }

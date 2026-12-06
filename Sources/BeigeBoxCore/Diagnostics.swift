@@ -20,6 +20,7 @@ extension Machine {
             scc.append((k == 0 ? "A " : "B ") + c.write.map { String($0, radix: 16) }.joined(separator: ","))
         }
         lines.append("DIAG SCC write registers: " + scc.joined(separator: " | "))
+        lines.append("DIAG SCC stats: " + h.scc.stats.sorted { $0.value > $1.value }.map { "\($0.key)x\($0.value)" }.joined(separator: " "))
         lines.append("DIAG Heathrow: output latch \(h.outputLatch) previousActive \(hex(h.previousActive[0]))/\(hex(h.previousActive[1]))")
         lines.append("DIAG ATI: CRTC_INT_CNTL \(hex(video.registers[0x18 / 4])) low-byte writes \(video.intControlWrites)")
         var detail: [String] = []
@@ -30,5 +31,21 @@ extension Machine {
         lines.append("DIAG unmodeled detail: " + detail.joined(separator: " | "))
         lines.append("DIAG Ticks(0x16A) \((try? bus.read(0x16A)) ?? 0)")
         return lines.joined(separator: "\n")
+    }
+}
+
+extension PowerPC750 {
+    /// Diagnostic read of guest logical memory (no exceptions, nil if unmapped).
+    public func peek(_ ea: UInt32, width: Int = 1) -> UInt32? {
+        guard let physical = try? translate(ea, kind: .read) else { return nil }
+        return try? bus.read(physical, width: width)
+    }
+    /// 68k emulator register view (Apple's ROM 68k emulator keeps D0–D7 in r8–r15,
+    /// A0–A6 in r16–r22, A7 in r1 and the 68k PC in r24 — inferred from the ROM's
+    /// 68k reset code at 0xFFC00510 and observed register contents).
+    public var m68kState: String {
+        let d = (8...15).map { hex(gpr[$0]) }.joined(separator: " ")
+        let a = ((16...22).map { hex(gpr[$0]) } + [hex(gpr[1])]).joined(separator: " ")
+        return "68k PC \(hex(gpr[24])) D: \(d) A: \(a)"
     }
 }

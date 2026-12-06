@@ -69,7 +69,53 @@ public final class Cuda {
                 if queue.count < 4 { queue.append([3, 0x40, 0, 0]) }
             }
         }
+        pollTimer += instructions
+        if pollTimer >= instructionsPerSecond / 90 { // ADB autopoll, about every 11 ms
+            pollTimer = 0
+            if autopoll && queue.isEmpty { autopollInput() }
+        }
     }
+
+    // Host keyboard/mouse input: queued from the UI thread under a lock and delivered
+    // as ADB autopoll packets [0, 0x40, Talk R0 command, data...].
+    private let inputLock = NSLock()
+    private var hostKeys: [UInt8] = []
+    private var hostButtons: [Bool] = []
+    private var hostDX = 0, hostDY = 0
+    private var mouseButton = false
+    private var pollTimer = 0
+
+    /// Queue a key transition (thread-safe). `code` is the 7-bit ADB key code.
+    public func key(_ code: UInt8, down: Bool) {
+        inputLock.lock(); hostKeys.append(code & 0x7F | (down ? 0 : 0x80)); inputLock.unlock()
+    }
+
+    /// Queue relative mouse motion (+x right, +y down) and the button state (thread-safe).
+    public func mouse(dx: Int, dy: Int, button: Bool) {
+        inputLock.lock()
+        hostDX += dx; hostDY += dy
+        if button != (hostButtons.last ?? mouseButton) { hostButtons.append(button) }
+        inputLock.unlock()
+    }
+
+    private func autopollInput() {
+        inputLock.lock(); defer { inputLock.unlock() }
+        if !hostKeys.isEmpty {
+            // Keyboard register 0: two transitions, bit 7 set = key up, 0xFF = none.
+            let first = hostKeys.removeFirst()
+            let second = hostKeys.isEmpty ? 0xFF : hostKeys.removeFirst()
+            queue.append([0, 0x40, adb.devices[0].address << 4 | 0x0C, first, second])
+        } else if hostDX != 0 || hostDY != 0 || !hostButtons.isEmpty {
+            // Mouse register 0: [button up | 7-bit Y delta, 1 | 7-bit X delta].
+            if !hostButtons.isEmpty { mouseButton = hostButtons.removeFirst() }
+            let dx = max(-63, min(63, hostDX)), dy = max(-63, min(63, hostDY))
+            hostDX -= dx; hostDY -= dy
+            queue.append([0, 0x40, adb.devices[1].address << 4 | 0x0C,
+                          (mouseButton ? 0 : 0x80) | UInt8(truncatingIfNeeded: dy) & 0x7F,
+                          0x80 | UInt8(truncatingIfNeeded: dx) & 0x7F])
+        }
+    }
+
 
     public var trace: ((String) -> Void)?
 
@@ -276,7 +322,8 @@ public struct ADBBus {
                 let newHandler = data[1]
                 if newHandler == 0xFE { // address change
                     devices[index].address = data[0] & 0x0F
-                } else if newHandler != 0 && newHandler < 0xFD {
+                } else if index == 1 ? newHandler == 1 || newHandler == 2 : newHandler != 0 && newHandler < 0xFD {
+                    // The mouse is a classic 100/200 cpi device: it refuses handler 4 (extended protocol).
                     devices[index].handler = newHandler
                 }
             }

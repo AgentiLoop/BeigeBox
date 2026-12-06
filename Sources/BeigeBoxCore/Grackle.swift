@@ -18,12 +18,32 @@ public final class Grackle: MemoryMappedDevice {
         0x40, 0x00, 0x00, 0x06, 0x08, 0x00, 0x00, 0x00
     ] // Revision 4.0 is the selected model, not a measurement of a physical board.
 
+    private var pciConfigurations: [UInt32: any MemoryMappedDevice] = [:]
+
     public init() {}
+
+    /// Attach a local PCI function's 256-byte configuration space. Access values
+    /// use MemoryMappedDevice's CPU-visible big-endian byte order; the endpoint
+    /// owns its PCI little-endian register layout and all register side effects.
+    /// MPC106UM Table 7-4: external IDSEL targets are devices 10 through 30.
+    public func attachPCIConfiguration(device: Int, function: Int = 0,
+                                       configuration: any MemoryMappedDevice) throws {
+        guard (10...30).contains(device), (0...7).contains(function) else {
+            throw EmulationError.configuration("Invalid Grackle local PCI device/function \(device)/\(function)")
+        }
+        let target = UInt32(device << 11 | function << 8)
+        guard pciConfigurations[target] == nil else {
+            throw EmulationError.configuration("Duplicate Grackle PCI function \(device)/\(function)")
+        }
+        pciConfigurations[target] = configuration
+    }
 
     public func read(offset: UInt32, width: Int) throws -> UInt32 {
         try validate(offset, width: width, write: false)
         if offset < 0x0020_0000 { return configurationAddress.byteSwapped }
-        try validateTarget()
+        if let target = try configurationTarget() {
+            return try target.read(offset: (configurationAddress & 0xFC) + (offset & 3), width: width)
+        }
         let register = Int(configurationAddress & 0xFC) + Int(offset & 3)
         if (register >= 0x70 && register + width <= 0x74) ||
            (register >= 0xA8 && register + width <= 0xB0) {
@@ -50,7 +70,10 @@ public final class Grackle: MemoryMappedDevice {
             configurationAddress = value.byteSwapped & 0x80FF_FFFC
             return
         }
-        try validateTarget()
+        if let target = try configurationTarget() {
+            try target.write(offset: (configurationAddress & 0xFC) + (offset & 3), width: width, value: value)
+            return
+        }
         let register = Int(configurationAddress & 0xFC) + Int(offset & 3)
         if register >= 0x70 && register + width <= 0x74 {
             var candidate = powerAndDriverConfiguration
@@ -128,12 +151,18 @@ public final class Grackle: MemoryMappedDevice {
         }
     }
 
-    private func validateTarget() throws {
+    private func configurationTarget() throws -> (any MemoryMappedDevice)? {
         guard configurationAddress & 0x8000_0000 != 0 else {
             throw EmulationError.configuration("Grackle disabled configuration cycle is not modeled")
         }
-        guard configurationAddress & 0x00FF_FF00 == 0 else {
-            throw EmulationError.configuration("PCI target \(hex(configurationAddress)) not implemented; no fabricated absent-device response")
+        let target = configurationAddress & 0x00FF_FF00
+        if target == 0 { return nil }
+        guard let configuration = pciConfigurations[target] else {
+            let bus = (target >> 16) & 255
+            let device = (target >> 11) & 31
+            let function = (target >> 8) & 7
+            throw EmulationError.configuration("PCI target \(hex(configurationAddress)) not implemented (bus \(bus), device \(device), function \(function)); no fabricated absent-device response")
         }
+        return configuration
     }
 }

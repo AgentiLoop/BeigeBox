@@ -1,10 +1,13 @@
-/// MPC106 (Grackle) map-B configuration transport and identification subset.
+/// MPC106 (Grackle) map-B configuration transport, identification and PICR1 subset.
 /// Motorola MPC106UM rev. 2, sections 3.2.1–3.2.3 and 7.4.5.2.
 /// Unimplemented bridge controls stop rather than behaving like writable RAM.
 public final class Grackle: MemoryMappedDevice {
     public static let base: UInt32 = 0xFEC0_0000
     public static let size: UInt32 = 0x0030_0000
     public private(set) var configurationAddress: UInt32 = 0
+    // MPC106UM Table 3-38. Board model straps: map B, ROM on memory bus.
+    // PROC_TYPE resets to 601 encoding; firmware selects 750 timing later.
+    public private(set) var processorInterfaceConfiguration1: UInt32 = 0xFF10_0010
     private let header: [UInt8] = [
         0x57, 0x10, 0x02, 0x00, 0x06, 0x00, 0x80, 0x00,
         0x40, 0x00, 0x00, 0x06, 0x08, 0x00, 0x00, 0x00
@@ -17,6 +20,14 @@ public final class Grackle: MemoryMappedDevice {
         if offset < 0x0020_0000 { return configurationAddress.byteSwapped }
         try validateTarget()
         let register = Int(configurationAddress & 0xFC) + Int(offset & 3)
+        if register >= 0xA8 && register + width <= 0xAC {
+            var value: UInt32 = 0
+            for lane in 0..<width {
+                let shift = (register - 0xA8 + lane) * 8
+                value = (value << 8) | ((processorInterfaceConfiguration1 >> shift) & 0xFF)
+            }
+            return value
+        }
         guard register + width <= header.count else {
             throw EmulationError.configuration("Grackle config read at \(hex(UInt32(register))) not implemented")
         }
@@ -33,6 +44,32 @@ public final class Grackle: MemoryMappedDevice {
         }
         try validateTarget()
         let register = Int(configurationAddress & 0xFC) + Int(offset & 3)
+        if register >= 0xA8 && register + width <= 0xAC {
+            var candidate = processorInterfaceConfiguration1
+            for lane in 0..<width {
+                let shift = (register - 0xA8 + lane) * 8
+                let byte = (value >> ((width - 1 - lane) * 8)) & 0xFF
+                candidate = (candidate & ~(UInt32(0xFF) << shift)) | (byte << shift)
+            }
+            // RCS0 (20) and CF_MP_ID (15:14) are read-only.
+            let readOnly: UInt32 = 0x0010_C000
+            candidate = (candidate & ~readOnly) | (processorInterfaceConfiguration1 & readOnly)
+            // This machine only implements map B, big endian, one CPU and no
+            // bridge-managed L2/local-bus slave/flash programming. Reject before
+            // changing state; retaining these bits would imply nonexistent hardware.
+            guard candidate & 0x0001_3123 == 0 else {
+                throw EmulationError.configuration("Unsupported Grackle PICR1 mode \(hex(candidate)) (map A, little endian, L2/multiprocessor, local bus or flash writes)")
+            }
+            let processorType = candidate & 0x0006_0000
+            guard processorType == 0 || processorType == 0x0004_0000 else {
+                throw EmulationError.configuration("Unsupported Grackle PICR1 processor timing \(hex(processorType))")
+            }
+            // Arbitration/wait-state controls are retained in the synchronous,
+            // cacheless bus model. MCP/TEA enables are retained, but bus errors
+            // still stop diagnostically; guest error delivery is not implemented.
+            processorInterfaceConfiguration1 = candidate
+            return
+        }
         // Implemented read-only identification fields ignore writes.
         if register + width <= 4 || (register >= 8 && register + width <= 16) { return }
         throw EmulationError.configuration("Grackle config write at \(hex(UInt32(register))) not implemented")

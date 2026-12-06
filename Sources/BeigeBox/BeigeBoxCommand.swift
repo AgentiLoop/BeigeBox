@@ -25,6 +25,9 @@ struct BeigeBoxCommand {
               --steps N    bounded execution budget, default 1000000 (1...100000000)
               --ram-mib N  zero-filled RAM, default 64 (1...768)
               --trace N    print first N attempted instructions, default 0 (0...10000)
+              --cdrom PATH CD image (2048-byte sectors) on IDE channel 1 master (--cdrom-channel N)
+              --scsi-cdrom PATH CD image as a SCSI CD-ROM (ID 3) on the MESH bus
+              --disk PATH  hard-disk image on IDE channel 0 master
               --display    open a live Metal window showing the emulated ATI display
               --survey     log unmapped accesses instead of stopping (reads = all ones,
                            writes dropped); a bring-up map of missing devices, NOT emulation
@@ -59,7 +62,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--cdrom-channel", "--scsi-cdrom"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -85,6 +88,19 @@ struct BeigeBoxCommand {
         let data = try Data(contentsOf: url)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024)
+        if let disk = options["--disk"] {
+            try machine.attach(.disk, image: URL(fileURLWithPath: (disk as NSString).expandingTildeInPath), channel: 0)
+            print("IDE0 master: disk \(disk)")
+        }
+        if let cd = options["--scsi-cdrom"] {
+            try machine.attachSCSICDROM(image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath))
+            print("SCSI ID 3: CD-ROM \(cd)")
+        }
+        if let cd = options["--cdrom"] {
+            let channel = try number("--cdrom-channel", default: 1, range: 0...1)
+            try machine.attach(.cdrom, image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath), channel: channel)
+            print("IDE\(channel) master: CD-ROM \(cd)")
+        }
         let bus = machine.bus, cpu = machine.cpu
         if live {
             guard let device = MTLCreateSystemDefaultDevice() else { throw EmulationError.configuration("No Metal device available") }
@@ -192,6 +208,7 @@ struct BeigeBoxCommand {
         print("Heathrow: events \(hex(h.interruptEvents[0]))/\(hex(h.interruptEvents[1])) enables \(hex(h.interruptEnables[0]))/\(hex(h.interruptEnables[1])) levels \(hex(h.interruptLevels[0]))/\(hex(h.interruptLevels[1])) FCR \(h.featureControl.map { hex($0) })")
         print("VIA: IFR \(String(via.interruptFlags, radix: 16)) IER \(String(via.interruptEnable, radix: 16)) ACR \(String(via.auxiliary, radix: 16)) PB \(String(via.portBValue, radix: 16)) DIRB \(String(via.directionB, radix: 16))")
         print("Unmodeled Heathrow blocks: \(h.unmodeledAccesses.sorted { $0.key < $1.key }.map { "\(hex($0.key))×\($0.value)" })  ROM writes: \(machine.bus.romWrites)")
+        if !machine.heathrow.mesh.log.isEmpty { print("MESH: " + machine.heathrow.mesh.log.suffix(70).joined(separator: " | ")) }
         if !machine.cuda.log.isEmpty { print("CUDA packets: " + machine.cuda.log.suffix(12).joined(separator: " | ")) }
         if !machine.serialOutput.isEmpty {
             let text = machine.serialOutput.suffix(600).map { $0 >= 32 && $0 < 127 || $0 == 10 ? String(UnicodeScalar($0)) : String(format: "<%02X>", $0) }.joined()

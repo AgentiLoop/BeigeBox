@@ -40,6 +40,11 @@ public final class Machine {
         cuda.instructionsPerSecond = 16_705_000 * Int(cpu.timeBaseDivider)
         video.clock = { [unowned self] in self.cpu.retired }
         cuda.onReset = { [unowned self] in self.resetRequested = true }
+        let mesh = heathrow.mesh
+        mesh.dma = heathrow.dbdma[0]
+        mesh.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(12, asserted) }
+        heathrow.dbdma[0].input = { [unowned mesh] n in mesh.dmaInput(n) }
+        heathrow.dbdma[0].output = { [unowned mesh] bytes in mesh.dmaOutput(bytes) }
         for (k, channel) in heathrow.ide.enumerated() {
             channel.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(13 + k, asserted) }
             channel.reset()
@@ -57,6 +62,18 @@ public final class Machine {
             self.serialOutput.append(byte)
             if self.serialOutput.count > 65536 { self.serialOutput.removeFirst(32768) }
         }
+    }
+
+    /// Attach a disk or CD image to IDE `channel` (0 or 1), unit 0 (master) or 1 (slave).
+    public func attach(_ kind: ATADevice.Kind, image: URL, channel: Int, unit: Int = 0) throws {
+        let device = ATADevice(kind: kind, image: try BlockImage(url: image, readOnly: kind == .cdrom))
+        heathrow.ide[channel].devices[unit] = device
+        heathrow.ide[channel].reset()
+    }
+
+    /// Attach a CD image as a SCSI CD-ROM on the internal MESH bus.
+    public func attachSCSICDROM(image: URL, id: Int = 3) throws {
+        heathrow.mesh.targets[id] = SCSICDROM(image: try BlockImage(url: image, readOnly: true))
     }
 
     public var resetRequested = false

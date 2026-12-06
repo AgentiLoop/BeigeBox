@@ -140,10 +140,17 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         var value: UInt32 = 0
         for k in 0..<width {
             var byteAddress = local + k
-            if bigEndian { byteAddress ^= 3 }
+            if bigEndian { byteAddress ^= local + k >= 0x7F_F800 ? 3 : frameBufferSwap }
             value = value << 8 | UInt32(readByte(byteAddress))
         }
         return value
+    }
+
+    /// Big-endian aperture byte swap for frame-buffer data: by pixel size, so
+    /// 8 bpp is unswapped, 16 bpp swaps within halfwords, 32 bpp within words.
+    /// (Register blocks always swap within 32-bit registers.)
+    var frameBufferSwap: Int {
+        switch bitsPerPixel { case 16: return 1; case 32: return 3; default: return 0 }
     }
 
     public func memoryWrite(_ address: UInt32, width: Int, value: UInt32) throws {
@@ -168,9 +175,9 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             }
             return
         }
+        let swap = bigEndian ? frameBufferSwap : 0
         for k in 0..<width {
-            var byteAddress = local + k
-            if bigEndian { byteAddress ^= 3 }
+            let byteAddress = (local + k) ^ swap
             if byteAddress < Self.vramSize { vram[byteAddress] = UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF) }
         }
     }

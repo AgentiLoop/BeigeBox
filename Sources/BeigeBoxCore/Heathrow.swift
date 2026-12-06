@@ -28,6 +28,7 @@ public final class Heathrow: MemoryMappedDevice {
     public internal(set) var nvram = [UInt8](repeating: 0, count: 8192)
     var soundRegisters = [UInt32](repeating: 0, count: 16)
     public let scc = SCC85C30()
+    public let mesh = MESH()
     var scratch: [UInt32: UInt32] = [:]
     /// Accesses to not-yet-modeled sub-devices, keyed by 4 KiB block offset.
     public internal(set) var unmodeledAccesses: [UInt32: Int] = [:]

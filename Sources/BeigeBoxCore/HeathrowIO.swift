@@ -105,6 +105,8 @@ extension Heathrow: PCIMemoryTarget {
             return UInt32(scc.read(offset - 0x13000))
         case 0x60000..<0x80000 where width == 1 && offset & 0xF == 0:
             return UInt32(nvram[Int(offset - 0x60000) >> 4])
+        case 0x10000..<0x10100 where width == 1 && offset & 0xF == 0:
+            return UInt32(mesh.read(Int(offset - 0x10000) >> 4))
         case 0x10000..<0x13000, 0x15000..<0x16000:
             // MESH SCSI, BMAC Ethernet and SWIM3 floppy are not yet modeled: their
             // registers read back the last value written (counted in unmodeledAccesses).
@@ -176,6 +178,8 @@ extension Heathrow: PCIMemoryTarget {
             scc.write(offset - 0x13000, UInt8(truncatingIfNeeded: value))
         case 0x60000..<0x80000 where width == 1 && offset & 0xF == 0:
             nvram[Int(offset - 0x60000) >> 4] = UInt8(truncatingIfNeeded: value)
+        case 0x10000..<0x10100 where width == 1 && offset & 0xF == 0:
+            mesh.write(Int(offset - 0x10000) >> 4, UInt8(truncatingIfNeeded: value))
         case 0x10000..<0x13000, 0x15000..<0x16000:
             unmodeledAccesses[offset & ~0xFFF, default: 0] += 1
             let shift = UInt32((4 - width - Int(offset & 3)) * 8)

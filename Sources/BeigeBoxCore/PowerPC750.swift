@@ -60,6 +60,7 @@ public final class PowerPC750 {
     private var tbPhase: UInt32 = 0
     /// Count of exceptions taken, by vector offset (diagnostics only).
     public internal(set) var exceptionCounts: [UInt32: Int] = [:]
+    public internal(set) var illegalOpcodes: [UInt32: Int] = [:]
     /// When set, illegal/unimplemented instructions stop instead of raising a program exception.
     public var stopOnIllegal = false
 
@@ -110,6 +111,7 @@ public final class PowerPC750 {
             case .isi(let bits): deliver(0x400, srr1Bits: bits, returnPC: start)
             case .alignment(let address, let status): dar = address; dsisr = status; deliver(0x600, srr1Bits: 0, returnPC: start)
             case .program(let bits):
+                if bits & 0x80000 != 0 { illegalOpcodes[lastInstruction, default: 0] += 1 }
                 if stopOnIllegal && bits & 0x80000 != 0 { pc = start; throw stop(lastInstruction, "Illegal instruction") }
                 deliver(0x700, srr1Bits: bits, returnPC: start)
             case .fpUnavailable: deliver(0x800, srr1Bits: 0, returnPC: start)

@@ -33,3 +33,32 @@ public final class PCIMemorySpace: MemoryMappedDevice {
         try target.memoryWrite(address, width: width, value: value)
     }
 }
+
+/// A PCI function that claims I/O cycles through an I/O BAR.
+public protocol PCIIOTarget: AnyObject {
+    func decodesIO(_ port: UInt32) -> Bool
+    func ioRead(_ port: UInt32, width: Int) throws -> UInt32
+    func ioWrite(_ port: UInt32, width: Int, value: UInt32) throws
+}
+
+/// MPC106 address map B PCI I/O space: processor 0xFE000000–0xFEBFFFFF maps to
+/// PCI I/O addresses 0x000000–0xBFFFFF (MPC106UM Table 3-4).
+public final class PCIIOSpace: MemoryMappedDevice {
+    public static let base: UInt32 = 0xFE00_0000
+    public static let size: UInt32 = 0x00C0_0000
+    private var targets: [any PCIIOTarget] = []
+    public init() {}
+    public func attach(_ target: any PCIIOTarget) { targets.append(target) }
+
+    public func read(offset: UInt32, width: Int) throws -> UInt32 {
+        guard let target = targets.first(where: { $0.decodesIO(offset) }) else {
+            return width == 4 ? 0xFFFF_FFFF : (1 << UInt32(width * 8)) - 1 // master abort
+        }
+        return try target.ioRead(offset, width: width)
+    }
+
+    public func write(offset: UInt32, width: Int, value: UInt32) throws {
+        guard let target = targets.first(where: { $0.decodesIO(offset) }) else { return }
+        try target.ioWrite(offset, width: width, value: value)
+    }
+}

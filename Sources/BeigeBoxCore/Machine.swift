@@ -11,7 +11,9 @@ public final class Machine {
     public let grackle = Grackle()
     public let heathrow = Heathrow()
     public let pciMemory = PCIMemorySpace()
+    public let pciIO = PCIIOSpace()
     public let board: BoardRegisters
+    public let video = ATIRage()
     public let cuda: Cuda
     /// Heathrow interrupt number of the VIA/CUDA source.
     public static let viaInterrupt = 18
@@ -26,12 +28,17 @@ public final class Machine {
         cuda = Cuda(via: heathrow.via)
         try grackle.attachPCIConfiguration(device: 16, configuration: heathrow)
         pciMemory.attach(heathrow)
+        try grackle.attachPCIConfiguration(device: 18, configuration: video)
+        pciMemory.attach(video)
+        pciIO.attach(video)
+        try bus.map(base: PCIIOSpace.base, size: PCIIOSpace.size, device: pciIO)
         try bus.map(base: PCIMemorySpace.base, size: PCIMemorySpace.size, device: pciMemory)
         try bus.map(base: Grackle.base, size: Grackle.size, device: grackle)
         try bus.map(base: BoardRegisters.base, size: BoardRegisters.size, device: board)
         // 16.705 MHz TB / 783.36 kHz VIA ≈ 21.33 TB ticks per VIA tick.
         instructionsPerVIATick = max(1, Int(cpu.timeBaseDivider) * 64 / 3)
         cuda.instructionsPerSecond = 16_705_000 * Int(cpu.timeBaseDivider)
+        video.clock = { [unowned self] in self.cpu.retired }
         cuda.onReset = { [unowned self] in self.resetRequested = true }
         for (k, channel) in heathrow.ide.enumerated() {
             channel.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(13 + k, asserted) }

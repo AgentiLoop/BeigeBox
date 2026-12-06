@@ -1,0 +1,319 @@
+import Foundation
+
+/// Onboard ATI 3D Rage II+ (mach64 GT-B, PCI 1002:4755) of the Beige G3.
+///
+/// PCI: BAR0 = 16 MiB memory aperture, BAR1 = 256-byte I/O (registers).
+/// Aperture layout (mach64 family): 0–8 MiB little-endian aperture,
+/// 8–16 MiB big-endian aperture (bytes swapped within 32 bits). In each half
+/// the frame buffer starts at 0 and the 1 KiB register block sits in the last
+/// 1 KiB. Registers are little-endian; byte k of register r is at r*4+k.
+/// VRAM is stored in chip (little-endian) byte order.
+/// Register meanings used here: CRTC_H_TOTAL_DISP(0x00), CRTC_V_TOTAL_DISP(0x08),
+/// CRTC_VLINE_CRNT_VLINE(0x10), CRTC_OFF_PITCH(0x14), CRTC_INT_CNTL(0x18),
+/// CRTC_GEN_CNTL(0x1C), CLOCK_CNTL(0x90), MEM_CNTL(0xB0), DAC_REGS(0xC0),
+/// DAC_CNTL(0xC4), CONFIG_CHIP_ID(0xE0), FIFO_STAT(0x310), GUI_STAT(0x338).
+/// Drawing-engine registers are stored; no acceleration is performed.
+public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
+    public static let vramSize = 4 * 1024 * 1024
+    public let vram: UnsafeMutablePointer<UInt8>
+    var registers = [UInt32](repeating: 0, count: 256)
+    var pll = [UInt8](repeating: 0, count: 64)
+    /// Register block 1 (aperture 0x7FF800–0x7FFBFF: scaler/engine extensions), stored only.
+    var block1 = [UInt8](repeating: 0, count: 1024)
+    public var palette = [UInt8](repeating: 0, count: 768)
+    var dacWriteIndex = 0, dacWriteComponent = 0, dacReadIndex = 0, dacReadComponent = 0, dacMask: UInt8 = 0xFF
+    // PCI configuration.
+    public private(set) var memoryBase: UInt32 = 0
+    public private(set) var ioBase: UInt32 = 0
+    public private(set) var command: UInt16 = 0
+    public private(set) var romBase: UInt32 = 0
+    /// Expansion ROM holding an original minimal FCode program (IEEE 1275 PCI
+    /// binding: 55AA, pointer to FCode at 02h, PCIR with code type 1) that names
+    /// the node "ATY,mach64_3DU" (the name the Mac OS ROM's ATI NDRV matches),
+    /// sets device_type "display" and publishes reg for config and BAR0 (the NDRV uses the first assigned
+    /// address as its aperture, so the I/O BAR is not published).
+    public let expansionROM: [UInt8] = ATIRage.makeExpansionROM()
+    static let romSize: UInt32 = 0x1_0000
+
+    static func makeExpansionROM() -> [UInt8] {
+        var f: [UInt8] = []
+        func token(_ t: Int) { if t > 0xFF { f.append(UInt8(t >> 8)) }; f.append(UInt8(t & 0xFF)) }
+        func string(_ s: String) { token(0x12); f.append(UInt8(s.utf8.count)); f += Array(s.utf8) }
+        func literal(_ v: UInt32) { token(0x10); f += [UInt8(v >> 24), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)] }
+        let encodeString = 0x114, property = 0x110, encodeInt = 0x111, encodePlus = 0x112, encodePhys = 0x113
+        let deviceName = 0x201, deviceType = 0x11A, myAddress = 0x102, mySpace = 0x103, or = 0x24
+        string("ATY,mach64_3DU"); token(deviceName)
+        string("display"); token(deviceType)
+        string("ATY,mach64_3DU"); token(encodeString); string("compatible"); token(property)
+        // reg: config space (size 0), BAR0 32-bit memory 16 MiB, BAR1 I/O 256 bytes.
+        token(myAddress); token(mySpace); token(encodePhys); literal(0); token(encodeInt); token(encodePlus); literal(0); token(encodeInt); token(encodePlus)
+        token(myAddress); token(mySpace); literal(0x0200_0010); token(or); token(encodePhys); token(encodePlus)
+        literal(0); token(encodeInt); token(encodePlus); literal(0x0100_0000); token(encodeInt); token(encodePlus)
+        string("reg"); token(property)
+        token(0x00) // end0
+        let length = UInt32(f.count + 8)
+        let sum = f.reduce(0) { ($0 + Int($1)) & 0xFFFF }
+        let header: [UInt8] = [0xF1, 0x08, UInt8(sum >> 8), UInt8(sum & 0xFF),
+                               UInt8(length >> 24), UInt8((length >> 16) & 0xFF), UInt8((length >> 8) & 0xFF), UInt8(length & 0xFF)]
+        var rom = [UInt8](repeating: 0, count: Int(romSize))
+        rom[0] = 0x55; rom[1] = 0xAA
+        rom[2] = 0x40; rom[3] = 0x00         // FCode at 0x40
+        rom[0x18] = 0x20; rom[0x19] = 0x00   // PCIR at 0x20
+        let pcir: [UInt8] = [0x50, 0x43, 0x49, 0x52, 0x02, 0x10, 0x55, 0x47, 0, 0, 0x18, 0x00, 0x00,
+                             0x00, 0x00, 0x03, 0x80, 0x00, 0x01, 0x00, 0x01, 0x80, 0, 0]
+        for (k, b) in pcir.enumerated() { rom[0x20 + k] = b }
+        for (k, b) in (header + f).enumerated() { rom[0x40 + k] = b }
+        return rom
+    }
+    var configMisc = [UInt8](repeating: 0, count: 256)
+    /// Instruction counter supplied by the machine for raster timing.
+    public var clock: () -> UInt64 = { 0 }
+    public var instructionsPerFrame: UInt64 = 2_000_000
+
+    public init() {
+        vram = .allocate(capacity: Self.vramSize)
+        vram.initialize(repeating: 0, count: Self.vramSize)
+        registers[0xB0 / 4] = 0x0000_0003           // MEM_CNTL: 4 MiB
+        registers[0xE0 / 4] = 0x9A00_4755           // CONFIG_CHIP_ID: GT-B rev 0x9A
+        registers[0xE4 / 4] = 0x0000_0207           // CONFIG_STAT0: PCI bus, SGRAM (model choice)
+        registers[0xC4 / 4] = 0x0000_0100           // DAC_CNTL: 8-bit DAC
+        pll[0x02] = 0x2D                            // PLL_REF_DIV (model choice)
+        configMisc[0x3D] = 1                        // interrupt pin A
+    }
+
+    deinit { vram.deallocate() }
+
+    // MARK: PCI configuration space
+
+    public func read(offset: UInt32, width: Int) throws -> UInt32 {
+        let contents: UInt32
+        switch offset & ~3 {
+        case 0x00: contents = 0x4755_1002
+        case 0x04: contents = UInt32(command) | 0x0280_0000 // medium DEVSEL, fast back-to-back
+        case 0x08: contents = 0x0300_009A                   // VGA-compatible display controller, rev 0x9A
+        case 0x0C: contents = UInt32(configMisc[0x0C]) | UInt32(configMisc[0x0D]) << 8
+        case 0x10: contents = memoryBase
+        case 0x14: contents = ioBase | 1
+        case 0x30: contents = romBase
+        case 0x3C: contents = UInt32(configMisc[0x3C]) | UInt32(configMisc[0x3D]) << 8
+        default: contents = 0
+        }
+        var value: UInt32 = 0
+        for lane in 0..<width { value = value << 8 | ((contents >> UInt32((Int(offset & 3) + lane) * 8)) & 0xFF) }
+        return value
+    }
+
+    public func write(offset: UInt32, width: Int, value: UInt32) throws {
+        for lane in 0..<width {
+            let address = Int(offset) + lane
+            let byte = UInt32((value >> UInt32((width - 1 - lane) * 8)) & 0xFF)
+            let shift = UInt32((address & 3) * 8)
+            switch address & ~3 {
+            case 0x04: if address < 6 { command = UInt16((UInt32(command) & ~(0xFF << shift)) | (byte << shift)) & 0x03FF }
+            case 0x10: memoryBase = ((memoryBase & ~(0xFF << shift)) | (byte << shift)) & 0xFF00_0000
+            case 0x14: ioBase = ((ioBase & ~(0xFF << shift)) | (byte << shift)) & 0xFFFF_FF00
+            case 0x30: romBase = ((romBase & ~(0xFF << shift)) | (byte << shift)) & (~(Self.romSize - 1) | 1)
+            case 0x0C, 0x3C: configMisc[address] = UInt8(byte)
+            default: break
+            }
+        }
+    }
+
+    // MARK: Memory aperture
+
+    var romDecodes: Bool { command & 2 != 0 && romBase & 1 != 0 && romBase & ~1 != 0 }
+
+    public func decodes(_ address: UInt32) -> Bool {
+        if romDecodes && address & ~(Self.romSize - 1) == romBase & ~1 { return true }
+        return command & 2 != 0 && memoryBase != 0 && address & 0xFF00_0000 == memoryBase
+    }
+
+    public func memoryRead(_ address: UInt32, width: Int) throws -> UInt32 {
+        if romDecodes && address & ~(Self.romSize - 1) == romBase & ~1 {
+            var value: UInt32 = 0
+            for k in 0..<width { value = value << 8 | UInt32(expansionROM[Int((address & (Self.romSize - 1)) + UInt32(k)) & Int(Self.romSize - 1)]) }
+            return value
+        }
+        let offset = Int(address & 0x00FF_FFFF)
+        let bigEndian = offset >= 0x80_0000
+        let local = offset & 0x7F_FFFF
+        var value: UInt32 = 0
+        for k in 0..<width {
+            var byteAddress = local + k
+            if bigEndian { byteAddress ^= 3 }
+            value = value << 8 | UInt32(readByte(byteAddress))
+        }
+        return value
+    }
+
+    public func memoryWrite(_ address: UInt32, width: Int, value: UInt32) throws {
+        if romDecodes && address & ~(Self.romSize - 1) == romBase & ~1 { return }
+        let offset = Int(address & 0x00FF_FFFF)
+        let bigEndian = offset >= 0x80_0000
+        let local = offset & 0x7F_FFFF
+        if local >= 0x7F_F800 && local < 0x7F_FC00 {
+            for k in 0..<width {
+                var byteAddress = local + k
+                if bigEndian { byteAddress ^= 3 }
+                block1[(byteAddress - 0x7F_F800) & 1023] = UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF)
+            }
+            return
+        }
+        if local >= 0x7F_FC00 {
+            // Register writes: gather into whole-register updates.
+            for k in 0..<width {
+                var byteAddress = local + k
+                if bigEndian { byteAddress ^= 3 }
+                writeRegisterByte(byteAddress - 0x7F_FC00, UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF))
+            }
+            return
+        }
+        for k in 0..<width {
+            var byteAddress = local + k
+            if bigEndian { byteAddress ^= 3 }
+            if byteAddress < Self.vramSize { vram[byteAddress] = UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF) }
+        }
+    }
+
+    @inline(__always) private func readByte(_ local: Int) -> UInt8 {
+        if local >= 0x7F_FC00 { return readRegisterByte(local - 0x7F_FC00) }
+        if local >= 0x7F_F800 { return block1[local - 0x7F_F800] }
+        return local < Self.vramSize ? vram[local] : 0xFF
+    }
+
+    // MARK: I/O aperture (block I/O: same byte layout as the register block)
+
+    public func decodesIO(_ port: UInt32) -> Bool {
+        command & 1 != 0 && ioBase != 0 && port & ~0xFF == ioBase
+    }
+
+    public func ioRead(_ port: UInt32, width: Int) throws -> UInt32 {
+        var value: UInt32 = 0
+        for k in 0..<width { value = value << 8 | UInt32(readRegisterByte(Int((port + UInt32(k)) & 0xFF))) }
+        return value
+    }
+
+    public func ioWrite(_ port: UInt32, width: Int, value: UInt32) throws {
+        for k in 0..<width { writeRegisterByte(Int((port + UInt32(k)) & 0xFF), UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF)) }
+    }
+
+    // MARK: Registers
+
+    private var raster: (line: UInt32, vblank: Bool) {
+        let height = UInt64(max(1, displayHeight))
+        let total = height + height / 24 + 1
+        let position = clock() % instructionsPerFrame * total / instructionsPerFrame
+        return (UInt32(position), position >= height)
+    }
+
+    func readRegisterByte(_ offset: Int) -> UInt8 {
+        let index = offset >> 2, shift = UInt32((offset & 3) * 8)
+        var value = registers[index]
+        switch index {
+        case 0x10 / 4: value = (value & 0x7FF) | (raster.line & 0x7FF) << 16
+        case 0x18 / 4: value = (value & ~1) | (raster.vblank ? 1 : 0)
+        case 0x90 / 4: // CLOCK_CNTL: byte 2 returns the addressed PLL register
+            let address = Int((registers[index] >> 10) & 0x3F)
+            value = (value & 0xFF00_FFFF) | UInt32(pll[address]) << 16
+        case 0xC0 / 4:
+            switch offset & 3 {
+            case 0: return UInt8(dacWriteIndex)
+            case 1:
+                let byte = palette[dacReadIndex * 3 + dacReadComponent]
+                dacReadComponent += 1
+                if dacReadComponent == 3 { dacReadComponent = 0; dacReadIndex = (dacReadIndex + 1) & 255 }
+                return byte
+            case 2: return dacMask
+            default: return UInt8(dacReadIndex)
+            }
+        case 0x310 / 4, 0x338 / 4: value = 0 // FIFO empty, engine idle
+        default: break
+        }
+        return UInt8((value >> shift) & 0xFF)
+    }
+
+    func writeRegisterByte(_ offset: Int, _ byte: UInt8) {
+        let index = offset >> 2, shift = UInt32((offset & 3) * 8)
+        switch index {
+        case 0xC0 / 4:
+            switch offset & 3 {
+            case 0: dacWriteIndex = Int(byte); dacWriteComponent = 0
+            case 1:
+                palette[dacWriteIndex * 3 + dacWriteComponent] = byte
+                dacWriteComponent += 1
+                if dacWriteComponent == 3 { dacWriteComponent = 0; dacWriteIndex = (dacWriteIndex + 1) & 255 }
+            case 2: dacMask = byte
+            default: dacReadIndex = Int(byte); dacReadComponent = 0
+            }
+            return
+        case 0xE0 / 4: return // CONFIG_CHIP_ID is read-only
+        case 0x18 / 4 where shift == 0:
+            // CRTC_INT_CNTL: interrupt status bits (1, 3, 5, …) are write-one-to-clear; keep enables.
+            registers[index] = (registers[index] & ~0xFF) | UInt32(byte & 0x54)
+            return
+        default: break
+        }
+        registers[index] = (registers[index] & ~(0xFF << shift)) | UInt32(byte) << shift
+        if index == 0x90 / 4 && shift == 16 {
+            let control = registers[index]
+            if control & 0x200 != 0 { pll[Int((control >> 10) & 0x3F)] = byte } // PLL_WR_EN
+        }
+    }
+
+    // MARK: Display
+
+    var generalControl: UInt32 { registers[0x1C / 4] }
+    public var displayEnabled: Bool { generalControl & 0x0200_0000 != 0 && generalControl & 0x40 == 0 }
+    public var displayWidth: Int { Int((registers[0] >> 16) & 0x1FF + 1) * 8 }
+    public var displayHeight: Int { Int((registers[2] >> 16) & 0x7FF) + 1 }
+    public var bitsPerPixel: Int { [0, 4, 8, 16, 16, 24, 32, 0][Int((generalControl >> 8) & 7)] }
+
+    /// Render the current CRTC image as BGRA8. Returns nil when the CRTC is off.
+    public func snapshot() -> (width: Int, height: Int, pixels: [UInt8])? {
+        guard displayEnabled else { return nil }
+        let width = displayWidth, height = displayHeight, depth = Int((generalControl >> 8) & 7)
+        guard (64...2048).contains(width), (64...2048).contains(height), bitsPerPixel != 0 else { return nil }
+        let offPitch = registers[0x14 / 4]
+        let start = Int(offPitch & 0xF_FFFF) * 8
+        let pitchBytes = Int(offPitch >> 22) * 8 * bitsPerPixel / 8
+        let eightBit = registers[0xC4 / 4] & 0x100 != 0
+        func dac(_ v: UInt8) -> UInt8 { eightBit ? v : UInt8(min(255, Int(v) * 255 / 63)) }
+        var out = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            let row = start + y * pitchBytes
+            for x in 0..<width {
+                var r: UInt8 = 0, g: UInt8 = 0, b: UInt8 = 0
+                switch depth {
+                case 1:
+                    let a = row + x / 2
+                    let index = a < Self.vramSize ? Int(x & 1 == 0 ? vram[a] >> 4 : vram[a] & 15) : 0
+                    r = dac(palette[index * 3]); g = dac(palette[index * 3 + 1]); b = dac(palette[index * 3 + 2])
+                case 2:
+                    let a = row + x
+                    let index = a < Self.vramSize ? Int(vram[a] & dacMask) : 0
+                    r = dac(palette[index * 3]); g = dac(palette[index * 3 + 1]); b = dac(palette[index * 3 + 2])
+                case 3, 4:
+                    let a = row + x * 2
+                    guard a + 1 < Self.vramSize else { break }
+                    let p = UInt16(vram[a]) | UInt16(vram[a + 1]) << 8
+                    if depth == 3 {
+                        r = UInt8((p >> 10) & 31) << 3; g = UInt8((p >> 5) & 31) << 3; b = UInt8(p & 31) << 3
+                    } else {
+                        r = UInt8((p >> 11) & 31) << 3; g = UInt8((p >> 5) & 63) << 2; b = UInt8(p & 31) << 3
+                    }
+                case 5:
+                    let a = row + x * 3
+                    guard a + 2 < Self.vramSize else { break }
+                    b = vram[a]; g = vram[a + 1]; r = vram[a + 2]
+                default:
+                    let a = row + x * 4
+                    guard a + 3 < Self.vramSize else { break }
+                    b = vram[a]; g = vram[a + 1]; r = vram[a + 2]
+                }
+                let o = (y * width + x) * 4
+                out[o] = b; out[o + 1] = g; out[o + 2] = r; out[o + 3] = 255
+            }
+        }
+        return (width, height, out)
+    }
+}

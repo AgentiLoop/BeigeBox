@@ -1,6 +1,8 @@
 import Foundation
 import CryptoKit
 import Metal
+import CoreGraphics
+import ImageIO
 import BeigeBoxCore
 
 @main
@@ -55,7 +57,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -94,7 +96,7 @@ struct BeigeBoxCommand {
         if let start = ProcessInfo.processInfo.environment["BEIGEBOX_MMIO_TRACE"].flatMap({ UInt64($0) }) {
             var printed = 0
             bus.accessHook = { address, width, write, value in
-                guard cpu.retired >= start, printed < 2_000_000 else { return }
+                guard cpu.retired >= start, printed < 40_000_000 else { return }
                 printed += 1
                 print("MMIO[\(cpu.retired)] pc=\(hex(cpu.pc)) \(write ? "W" : "R")\(width * 8) \(hex(address)) = \(hex(value))")
             }
@@ -137,6 +139,25 @@ struct BeigeBoxCommand {
         dump(cpu)
         summary(machine, started)
         report(bus)
+        if let path = options["--screenshot"] { screenshot(machine, path) }
+    }
+
+    static func screenshot(_ machine: Machine, _ path: String) {
+        let v = machine.video
+        print("Video PCI: command \(hex(UInt32(v.command))) mem \(hex(v.memoryBase)) io \(hex(v.ioBase)) rom \(hex(v.romBase))")
+        print("Video: enabled \(v.displayEnabled) \(v.displayWidth)x\(v.displayHeight) \(v.bitsPerPixel) bpp")
+        guard let (w, h, pixels) = v.snapshot() else { print("Screenshot: CRTC disabled, nothing written"); return }
+        var data = pixels
+        let ok = data.withUnsafeMutableBytes { raw -> Bool in
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                          space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                  let image = context.makeImage(),
+                  let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil) else { return false }
+            CGImageDestinationAddImage(dest, image, nil)
+            return CGImageDestinationFinalize(dest)
+        }
+        print(ok ? "Screenshot written: \(path) (\(w)x\(h))" : "Screenshot failed")
     }
 
     static func summary(_ machine: Machine, _ started: Date) {
@@ -145,6 +166,7 @@ struct BeigeBoxCommand {
         print(String(format: "Elapsed %.2fs, %.1f MIPS", seconds, Double(cpu.retired) / max(seconds, 0.001) / 1e6))
         print("SRR0=\(hex(cpu.srr0)) SRR1=\(hex(cpu.srr1)) DAR=\(hex(cpu.dar)) DSISR=\(hex(cpu.dsisr)) SDR1=\(hex(cpu.sdr1)) HID0=\(hex(cpu.hid0)) DEC=\(hex(cpu.decrementer))")
         print("Exceptions: " + cpu.exceptionCounts.sorted { $0.key < $1.key }.map { "\(String(format: "0x%X", $0.key))×\($0.value)" }.joined(separator: " "))
+        print("Illegal opcodes: " + cpu.illegalOpcodes.sorted { $0.value > $1.value }.prefix(12).map { "\(hex($0.key))×\($0.value)" }.joined(separator: " "))
         let h = machine.heathrow, via = h.via
         print("Heathrow: events \(hex(h.interruptEvents[0]))/\(hex(h.interruptEvents[1])) enables \(hex(h.interruptEnables[0]))/\(hex(h.interruptEnables[1])) levels \(hex(h.interruptLevels[0]))/\(hex(h.interruptLevels[1])) FCR \(h.featureControl.map { hex($0) })")
         print("VIA: IFR \(String(via.interruptFlags, radix: 16)) IER \(String(via.interruptEnable, radix: 16)) ACR \(String(via.auxiliary, radix: 16)) PB \(String(via.portBValue, radix: 16)) DIRB \(String(via.directionB, radix: 16))")

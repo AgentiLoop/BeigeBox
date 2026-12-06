@@ -516,7 +516,7 @@ public final class PowerPC750 {
         case 1009: hid1 = value
         case 1010: iabr = value
         case 1013: dabr = value
-        case 1017: l2cr = value & ~0x0020_0001 // L2I completes at once; L2IP (bit 31) reads 0.
+        case 1017: l2cr = value & ~0x0000_0001 // L2I completes at once: L2IP (bit 31) always reads 0.
         case 1019: ictc = value
         case 1020...1022: thrm[number - 1020] = value
         default: throw PPCInterrupt.program(0x80000)

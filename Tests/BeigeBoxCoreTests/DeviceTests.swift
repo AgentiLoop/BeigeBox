@@ -21,9 +21,9 @@ final class DeviceTests: XCTestCase {
         XCTAssertEqual(try bridge.read(offset: 0, width: 4), UInt32(0x80000008).byteSwapped)
         XCTAssertEqual(try bridge.read(offset: 0x2FFFFC, width: 4), 0x40000006)
         try bridge.write(offset: 0, width: 4, value: UInt32(0x80000074).byteSwapped)
-        XCTAssertThrowsError(try bridge.read(offset: 0x200000, width: 4))
+        XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0) // reserved register reads zero
         try bridge.write(offset: 0, width: 4, value: UInt32(0x80000800).byteSwapped)
-        XCTAssertThrowsError(try bridge.read(offset: 0x200000, width: 4))
+        XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), .max) // absent device: master abort
     }
 
     private func selectPICR(_ bridge: Grackle, _ address: UInt32) throws {
@@ -65,13 +65,18 @@ final class DeviceTests: XCTestCase {
         let bridge = Grackle()
         try selectPICR(bridge, 0xA8)
         let initial = bridge.processorInterfaceConfiguration1
-        for bit: UInt32 in [0x10000, 0x2000, 0x1000, 0x100, 0x20, 1, 2, 0x20000, 0x60000] {
+        // Address map A and little-endian mode are rejected atomically.
+        for bit: UInt32 in [0x10000, 0x20] {
             XCTAssertThrowsError(try bridge.write(offset: 0x200000, width: 4, value: (initial | bit).byteSwapped))
             XCTAssertEqual(bridge.processorInterfaceConfiguration1, initial)
         }
-        XCTAssertThrowsError(try bridge.write(offset: 0x200001, width: 1, value: 0x20))
-        XCTAssertEqual(bridge.processorInterfaceConfiguration1, initial)
-        XCTAssertThrowsError(try bridge.write(offset: 0x200003, width: 2, value: 0))
+        // Other modes (L2, flash write, local bus, processor type) are retained.
+        for bit: UInt32 in [0x2000, 0x1000, 0x100, 1, 2, 0x20000, 0x60000] {
+            try bridge.write(offset: 0x200000, width: 4, value: (initial | bit).byteSwapped)
+            XCTAssertEqual(bridge.processorInterfaceConfiguration1, initial | bit)
+            try bridge.write(offset: 0x200000, width: 4, value: initial.byteSwapped)
+        }
+        XCTAssertThrowsError(try bridge.write(offset: 0x200003, width: 2, value: 0)) // misaligned
     }
 
     func testPICR2PartialWritesReservedBitAndStickyLockout() throws {
@@ -93,9 +98,10 @@ final class DeviceTests: XCTestCase {
     func testPICR2UnsupportedCacheRequestsAreAtomic() throws {
         let bridge = Grackle()
         try selectPICR(bridge, 0xAC)
-        for byte: UInt32 in [0x40, 0x80, 0xD2] {
-            XCTAssertThrowsError(try bridge.write(offset: 0x200003, width: 1, value: byte))
-            XCTAssertEqual(bridge.processorInterfaceConfiguration2, 0x000C060C)
+        // Bridge L2 enable/update requests are retained (no L2 cache is modeled).
+        for byte: UInt32 in [0x40, 0x80, 0xD0] {
+            try bridge.write(offset: 0x200003, width: 1, value: byte)
+            XCTAssertEqual(bridge.processorInterfaceConfiguration2, 0x000C060C | byte << 24)
         }
     }
 
@@ -287,6 +293,7 @@ final class DeviceTests: XCTestCase {
         XCTAssertEqual(try bus.read(156), 0)
         XCTAssertEqual(try bus.read(160), .max)
         core.pc = 0; core.gpr[3] = 0x80200000
-        XCTAssertThrowsError(try core.step())
+        try core.step() // invalidation while enabled completes immediately
+        XCTAssertEqual(core.l2cr, 0x80200000)
     }
 }

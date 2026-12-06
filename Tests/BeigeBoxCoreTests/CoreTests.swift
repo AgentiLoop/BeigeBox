@@ -3,7 +3,7 @@ import XCTest
 
 final class CoreTests: XCTestCase {
     private func cpu(_ words: [UInt32]) throws -> PowerPC750 {
-        let bus = try MemoryBus(ramSize: 4096, rom: [UInt8](repeating: 0, count: MemoryBus.romSize))
+        let bus = try MemoryBus(ramSize: 0x20000, rom: [UInt8](repeating: 0, count: MemoryBus.romSize))
         for (index, word) in words.enumerated() { try bus.write(UInt32(index * 4), value: word) }
         let cpu = PowerPC750(bus: bus)
         cpu.pc = 0
@@ -26,7 +26,9 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(core.msr, 0x40)
         XCTAssertEqual(try bus.read(.max, width: 1), 0xA5)
         XCTAssertEqual(try bus.read(0xFFFF_FFFC), 0xA5A5A5A5)
-        XCTAssertThrowsError(try bus.write(MemoryBus.romBase, value: 0))
+        try bus.write(MemoryBus.romBase, value: 0) // ROM ignores processor writes
+        XCTAssertEqual(try bus.read(MemoryBus.romBase), 0xA5A5A5A5)
+        XCTAssertEqual(bus.romWrites, 1)
         XCTAssertThrowsError(try bus.read(.max, width: 2))
         XCTAssertThrowsError(try bus.read(63, width: 2))
         XCTAssertThrowsError(try bus.read(0, width: 8))
@@ -137,14 +139,17 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(core.gpr[4], 133)
     }
 
-    func testInvalidUpdateAndAlignmentDoNotRetire() throws {
+    func testInvalidUpdateRaisesProgramAndMisalignedLoadCompletes() throws {
         let core = try cpu([d(33, 3, 3, 0), d(32, 4, 0, 1)])
-        XCTAssertThrowsError(try core.step())
-        XCTAssertEqual(core.pc, 0)
+        try core.step() // lwzu r3,0(r3): invalid form → program exception (MSR[IP]=1 vectors at 0xFFF0_0700)
+        XCTAssertEqual(core.pc, 0xFFF00700)
+        XCTAssertEqual(core.srr0, 0)
+        XCTAssertEqual(core.srr1 & 0x80000, 0x80000)
         XCTAssertEqual(core.retired, 0)
-        core.pc = 4
-        XCTAssertThrowsError(try core.step())
-        XCTAssertEqual(core.gpr[4], 0)
+        core.pc = 4; core.msr = 0x40
+        try core.step() // lwz r4,1(0): the 750 handles misaligned big-endian word loads in hardware
+        XCTAssertEqual(core.gpr[4], (d(33, 3, 3, 0) << 8) | (d(32, 4, 0, 1) >> 24))
+        XCTAssertEqual(core.pc, 8)
     }
 
     func testByteReversedAccess() throws {
@@ -176,8 +181,11 @@ final class CoreTests: XCTestCase {
         core.gpr[3] = 0xDEADBEEF
         for _ in 0..<3 { try core.step() }
         XCTAssertEqual(core.gpr[4], 0xDEADBEEF)
-        XCTAssertEqual(core.gpr[5], 0x00080000)
-        XCTAssertThrowsError(try core.step())
+        XCTAssertEqual(core.gpr[5], 0x00080202)
+        try core.step() // mtspr PVR is illegal → program exception, PVR unchanged
+        XCTAssertEqual(core.pc, 0xFFF00700)
+        XCTAssertEqual(core.srr0, 12)
+        XCTAssertEqual(core.pvr, 0x00080202)
     }
 
     func testInstructionBATNonIdentityTranslation() throws {
@@ -198,16 +206,28 @@ final class CoreTests: XCTestCase {
         core.msr |= 0x10
         try core.step()
         XCTAssertEqual(core.gpr[6], 123)
-        XCTAssertThrowsError(try core.step())
-        core.pc = 8; core.gpr[5] = 0x90000080
-        XCTAssertThrowsError(try core.step())
+        try core.step() // store through a read-only BAT → DSI (protection, store)
+        XCTAssertEqual(core.pc, 0xFFF00300)
+        XCTAssertEqual(core.dar, 0x80000080)
+        XCTAssertEqual(core.dsisr, 0x0A000000)
+        XCTAssertEqual(try core.bus.read(128), 123)
+        core.msr = 0x50; core.pc = 8; core.gpr[5] = 0x90000080
+        try core.step() // no BAT and no PTE → DSI (page fault)
+        XCTAssertEqual(core.pc, 0xFFF00300)
+        XCTAssertEqual(core.dsisr, 0x40000000)
     }
 
-    func testUnknownOpcodeStopsWithoutAdvancing() throws {
+    func testUnknownOpcodeRaisesProgramExceptionOrStopsWhenRequested() throws {
         let core = try cpu([0])
-        XCTAssertThrowsError(try core.step())
-        XCTAssertEqual(core.pc, 0)
+        try core.step()
+        XCTAssertEqual(core.pc, 0xFFF00700)
+        XCTAssertEqual(core.srr0, 0)
+        XCTAssertEqual(core.srr1 & 0x80000, 0x80000)
         XCTAssertEqual(core.retired, 0)
+        let strict = try cpu([0])
+        strict.stopOnIllegal = true
+        XCTAssertThrowsError(try strict.step())
+        XCTAssertEqual(strict.pc, 0)
     }
 
     func testSeededAddAndRotateVectors() throws {

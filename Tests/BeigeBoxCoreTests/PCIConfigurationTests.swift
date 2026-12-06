@@ -90,11 +90,16 @@ final class PCIConfigurationTests: XCTestCase {
         let bridge = Grackle()
         let configuration = Configuration()
         try bridge.attachPCIConfiguration(device: 16, configuration: configuration)
-        for address: UInt32 in [0x00008010, 0x80008110, 0x80008810, 0x80018010,
+        // Disabled cycles still stop diagnostically.
+        try select(bridge, 0x00008010)
+        XCTAssertThrowsError(try bridge.read(offset: 0x200000, width: 4))
+        XCTAssertThrowsError(try bridge.write(offset: 0x200000, width: 4, value: 0x12345678))
+        // Absent functions, devices and other buses master-abort: reads all ones, writes discarded.
+        for address: UInt32 in [0x80008110, 0x80008810, 0x80018010,
                                 0x80FF8010, 0x8000F810, 0x80000100, 0x80000800] {
             try select(bridge, address)
-            XCTAssertThrowsError(try bridge.read(offset: 0x200000, width: 4))
-            XCTAssertThrowsError(try bridge.write(offset: 0x200000, width: 4, value: 0x12345678))
+            XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), .max)
+            try bridge.write(offset: 0x200000, width: 4, value: 0x12345678)
         }
         XCTAssertEqual(configuration.reads, 0)
         XCTAssertEqual(configuration.writes, 0)

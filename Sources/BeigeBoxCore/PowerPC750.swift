@@ -2,7 +2,7 @@ import Foundation
 
 /// Original, instruction-at-a-time, 32-bit PowerPC interpreter.
 /// Reference: Motorola MPCFPE32B ch. 8 and MPC750UM ch. 2/4.
-/// This bring-up core deliberately stops at MMU, FPU, and unimplemented facilities.
+/// This bring-up core supports BAT translation, not page tables, FPU, or exceptions.
 public final class PowerPC750 {
     public var gpr = [UInt32](repeating: 0, count: 32)
     public var pc: UInt32 = 0xFFF0_0100
@@ -28,11 +28,11 @@ public final class PowerPC750 {
 
     @discardableResult
     public func step() throws -> UInt32 {
-        guard msr & 0x4031 == 0 else {
-            throw stop(0, "User mode, address translation, or little-endian execution is not implemented")
+        guard msr & 0x4001 == 0 else {
+            throw stop(0, "User mode or little-endian execution is not implemented")
         }
         guard pc & 3 == 0 else { throw stop(0, "Unaligned instruction address") }
-        let instruction = try bus.read(pc)
+        let instruction = try fetchInstruction()
         lastInstruction = instruction
         let op = instruction >> 26
         let d = Int((instruction >> 21) & 31)
@@ -94,8 +94,8 @@ public final class PowerPC750 {
             if op == 46 && a >= d { throw stop(instruction, "Invalid lmw base register") }
             for r in d..<32 {
                 let ea = address &+ UInt32((r - d) * 4)
-                if op == 46 { gpr[r] = try bus.read(ea) }
-                else { try bus.write(ea, value: gpr[r]) }
+                if op == 46 { gpr[r] = try readData(ea) }
+                else { try writeData(ea, value: gpr[r]) }
             }
         default: throw stop(instruction, "Unsupported primary opcode \(op)")
         }
@@ -192,14 +192,16 @@ public final class PowerPC750 {
         case 19: gpr[d] = cr
         case 20:
             try aligned(ea, width: 4, instruction: i)
-            guard UInt64(ea) + 4 <= UInt64(bus.ram.count) else { throw stop(i, "lwarx outside RAM") }
-            gpr[d] = try bus.read(ea)
-            reservation = (ea, bus.writeGeneration)
+            let physical = try translate(ea, instruction: false, write: false)
+            guard UInt64(physical) + 4 <= UInt64(bus.ram.count) else { throw stop(i, "lwarx outside RAM") }
+            gpr[d] = try bus.read(physical)
+            reservation = (physical, bus.writeGeneration)
         case 150:
             guard rc else { throw stop(i, "stwcx requires Rc=1") }
             try aligned(ea, width: 4, instruction: i)
-            let success = reservation?.address == ea && reservation?.generation == bus.writeGeneration
-            if success { try bus.write(ea, value: s) }
+            let physical = try translate(ea, instruction: false, write: true)
+            let success = reservation?.address == physical && reservation?.generation == bus.writeGeneration
+            if success { try bus.write(physical, value: s) }
             reservation = nil
             setField(0, (success ? 2 : 0) | ((xer >> 31) & 1))
         case 23, 55, 87, 119, 151, 183, 215, 247, 279, 311, 343, 375, 407, 439:
@@ -254,20 +256,21 @@ public final class PowerPC750 {
         case 534, 790:
             let width = xo == 534 ? 4 : 2
             try aligned(ea, width: width, instruction: i)
-            let value = try bus.read(ea, width: width)
+            let value = try readData(ea, width: width)
             gpr[d] = width == 4 ? value.byteSwapped : UInt32(UInt16(value).byteSwapped)
         case 662, 918:
             let width = xo == 662 ? 4 : 2
             try aligned(ea, width: width, instruction: i)
             let value = width == 4 ? s.byteSwapped : UInt32(UInt16(truncatingIfNeeded: s).byteSwapped)
-            try bus.write(ea, width: width, value: value)
+            try writeData(ea, width: width, value: value)
         case 595: gpr[d] = segments[a & 15]
         case 659: gpr[d] = segments[Int(y >> 28)]
         case 598, 854: break // sync/eieio: all accesses execute synchronously.
         case 54, 86, 246, 278, 470, 982: break // No data/instruction cache in this interpreter.
-        case 306, 370, 566: break // No TLB while translation is disabled.
+        case 306, 370, 566: break // BAT translation has no cached TLB entries.
         case 1014:
-            let start = ea & ~UInt32(31)
+            guard spr[1008, default: 0] & 0x4000 != 0 else { throw stop(i, "dcbz with data cache disabled") }
+            let start = try translate(ea & ~UInt32(31), instruction: false, write: true, zeroBlock: true)
             guard UInt64(start) + 32 <= UInt64(bus.ram.count) else { throw stop(i, "dcbz outside RAM") }
             for offset in stride(from: UInt32(0), to: 32, by: 4) { try bus.write(start + offset, value: 0) }
         default: throw stop(i, "Unsupported opcode 31 XO \(xo)")
@@ -282,7 +285,7 @@ public final class PowerPC750 {
         case 268: return UInt32(truncatingIfNeeded: timeBase)
         case 269: return UInt32(timeBase >> 32)
         case 287: return 0x0008_0000 // Selected MPC750 v1.0 model, not host CPU identity.
-        case 528...543: return spr[number, default: 0] // BAT storage; no translation yet.
+        case 528...543: return spr[number, default: 0]
         default:
             guard let value = spr[number] else { throw stop(instruction, "Unsupported SPR \(number)") }
             return value
@@ -311,12 +314,45 @@ public final class PowerPC750 {
                           width: Int, store: Bool, update: Bool, signed: Bool) throws {
         if update && (base == 0 || (!store && base == register)) { throw stop(i, "Invalid update-form operands") }
         try aligned(address, width: width, instruction: i)
-        if store { try bus.write(address, width: width, value: gpr[register]) }
+        if store { try writeData(address, width: width, value: gpr[register]) }
         else {
-            let value = try bus.read(address, width: width)
+            let value = try readData(address, width: width)
             gpr[register] = signed ? Self.signExtend(value, bits: 16) : value
         }
         if update { gpr[base] = address }
+    }
+
+    public func fetchInstruction() throws -> UInt32 {
+        try bus.read(translate(pc, instruction: true, write: false))
+    }
+
+    private func readData(_ address: UInt32, width: Int = 4) throws -> UInt32 {
+        try bus.read(translate(address, instruction: false, write: false), width: width)
+    }
+
+    private func writeData(_ address: UInt32, width: Int = 4, value: UInt32) throws {
+        try bus.write(translate(address, instruction: false, write: true), width: width, value: value)
+    }
+
+    /// BAT-only MMU. A miss is a diagnostic stop, never an identity-map fallback.
+    private func translate(_ address: UInt32, instruction: Bool, write: Bool, zeroBlock: Bool = false) throws -> UInt32 {
+        guard msr & (instruction ? 0x20 : 0x10) != 0 else { return address }
+        let first = instruction ? 528 : 536
+        for index in stride(from: first, to: first + 8, by: 2) {
+            let upper = spr[index, default: 0], lower = spr[index + 1, default: 0]
+            guard upper & 2 != 0 else { continue } // Supervisor-valid; PR mode is stopped above.
+            let length = (upper >> 2) & 0x7FF
+            guard length & (length + 1) == 0 else { throw stop(lastInstruction, "Invalid BAT block length") }
+            let offsetMask = (length << 17) | 0x1FFFF
+            guard address & ~offsetMask == upper & 0xFFFE_0000 & ~offsetMask else { continue }
+            let permission = lower & 3
+            guard permission != 0 && (!write || permission == 2) else {
+                throw stop(lastInstruction, "BAT protection fault at \(hex(address)); guest exception not implemented")
+            }
+            if zeroBlock && lower & 0x60 != 0 { throw stop(lastInstruction, "dcbz on write-through/cache-inhibited BAT") }
+            return (lower & 0xFFFE_0000 & ~offsetMask) | (address & offsetMask)
+        }
+        throw stop(lastInstruction, "\(instruction ? "Instruction" : "Data") BAT miss at \(hex(address)); page-table translation not implemented")
     }
 
     private func aligned(_ address: UInt32, width: Int, instruction: UInt32) throws {

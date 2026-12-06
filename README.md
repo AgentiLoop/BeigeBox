@@ -49,7 +49,7 @@ Verified on Apple M4: debug/release readback tests passed with Metal API validat
 - Checked big-endian RAM, read-only 4 MiB ROM at `0xFFC00000`, and non-overlapping MMIO mappings (`Sources/BeigeBoxCore/MemoryBus.swift:29`). Reset execution begins at `0xFFF00100` (`Sources/BeigeBoxCore/PowerPC750.swift:8`).
 - MPC106/Grackle map-B PCI configuration transport, host identification, PICR1/PICR2 and PMCR1/PMCR2/ODCR subsets: byte-lane access, read-only straps, sticky flash lockout and disabled-L2 flush requests. Power-management activation and reserved memory-driver encodings are rejected atomically (`Sources/BeigeBoxCore/Grackle.swift:13`, `:55`). Timing and electrical settings are retained, not simulated.
 - Local PCI configuration routing with per-function endpoints, byte-lane preservation and decoded unsupported-target diagnostics (`Sources/BeigeBoxCore/Grackle.swift:21`). The CLI now attaches a Heathrow identity/BAR0 subset at device 16 (`Sources/BeigeBox/BeigeBoxCommand.swift:80–82`).
-- Heathrow read-only identity and 512 KiB BAR0 assignment/sizing with partial-write support (`Sources/BeigeBoxCore/Heathrow.swift:1–55`). The initial unassigned BAR is a model choice, not a measured reset value. Command/status, MMIO, interrupts and DMA remain unimplemented; BAR assignment alone does not map memory.
+- Heathrow read-only identity, 512 KiB BAR0 assignment/sizing and a guarded command-register subset (`Sources/BeigeBoxCore/Heathrow.swift:1–80`). Command bits `0x16` are retained as permissions; other command bits and nonzero status writes are rejected atomically. Status reads remain unsupported. Initial disabled command/unassigned BAR values are model choices. MMIO, interrupts and DMA remain unimplemented; setting permissions does not fabricate transfers or memory mappings.
 - Standalone VIA port direction, timer, IFR/IER and IRQ model. **Not connected to the machine**; timers use abstract decrement ticks, not accurate PHI2 timing (`Sources/BeigeBoxCore/VIA6522.swift:1`).
 - ROM size checking, SHA-256 reporting, bounded execution, recent-instruction history, register dumps (`Sources/BeigeBox/BeigeBoxCommand.swift:69`).
 
@@ -60,9 +60,9 @@ The interpreter is cacheless: ordering instructions are synchronous and cache ma
 On Apple Silicon with Apple Swift 6.4.2:
 
 - Debug and release builds succeeded.
-- 50 XCTest cases passed in both debug and release: 19 CPU/bus, 19 chip/MMIO, 7 PCI transport and 5 Heathrow tests. New coverage includes read-only identity, BAR assignment/sizing/restore, partial writes, hardwired address bits, invalid accesses and CPU/bus integration without fabricated MMIO. Tests are an initial regression suite, not architectural certification.
-- Both supplied ROMs executed **277 instructions** from reset with a 1,000,000-instruction budget in both debug and release, up from 269.
-- Both stop at **PC `0xFFF03214`**, instruction **`0x7C608D2C`**, attempting a **Heathrow configuration write at `0x04`**, with `r3=0x00000016` and `r4=0x80008004`. The preceding BAR0 assignment now succeeds. This is not a boot screen or OS boot.
+- 55 XCTest cases passed in both debug and release: 19 CPU/bus, 19 chip/MMIO, 7 PCI transport and 10 Heathrow tests. Five new tests cover command lanes, all 65,536 command encodings, inert zero status writes, atomic rejection and CPU/bus integration without fabricated MMIO. Tests are an initial regression suite, not architectural certification.
+- Both supplied ROMs executed **286 instructions** from reset with a 1,000,000-instruction budget in both debug and release, up from 277.
+- Both stop at **PC `0xFFF040E8`**, instruction **`0xA0840000`**, attempting an unmapped **16-bit read at `0xFF000004`**. The Heathrow command write now succeeds. The new address's board-level meaning remains to be verified; this is not a boot screen or OS boot.
 - Both ROMs were SHA-256 checked before and after execution and remained unchanged. Neither ROM is copied into the repository.
 - CLI help, missing file, invalid/unknown options, and a one-instruction budget were exercised.
 
@@ -75,7 +75,7 @@ These are observed file hashes, not an authenticity certification. Supply your o
 
 ## Roadmap toward the requested operating systems
 
-1. Implement Heathrow command/status and memory decoding with documented semantics, starting with the observed configuration write at `0x04`. Continue Grackle memory-controller programming one documented interaction at a time. Do not substitute writable fixtures for real device behavior.
+1. Verify the board-level mapping behind the observed read at `0xFF000004` and implement its documented behavior. Continue Heathrow status/memory decoding and Grackle memory-controller programming one documented interaction at a time. Do not substitute writable fixtures for real device behavior.
 2. Finish PowerPC privileged/exception behavior, page-table MMU, protection, interrupt delivery, decrementer/time-base scheduling, remaining integer/string instructions and FPU/FPSCR. Add independent instruction conformance vectors.
 3. Implement Heathrow PCI configuration and BARs, interrupt controller and DBDMA; establish documented reset mappings. Wire VIA to CUDA/ADB/RTC with real clock domains and protocol state machines.
 4. Connect the Metal presenter to an implemented onboard video adapter rather than the host diagnostic pattern. Implement input devices and boot storage controllers with read-only disk-image support first. Add serial/debug output and firmware diagnostics.

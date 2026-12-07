@@ -211,48 +211,28 @@ struct BeigeBoxCommand {
                 var reportedFailures = 0, reportedFrames = 0, hdScanned = 0
                 func log(_ text: String) { print("[\(Date())] \(text)"); fflush(stdout) }
                 audio.log = { log($0) }
-                // Speed and rest. A guest with work to do runs as fast as this Mac can carry
-                // it — nothing is paced away and nothing is throttled, so a boot takes exactly
-                // as long as it takes to execute. A guest that is only waiting is rested: a
-                // share of the frame is executed, the rest goes to Machine.idle(), which moves
-                // its clocks, drives and transfers on as if it had all run, and the thread
-                // sleeps out the frame. That is where the idle processor load went — a whole
-                // core spinning through Mac OS's event loop, 104 % of one.
-                //
-                // Waiting is recognised by what the guest WRITES, which is the one thing that
-                // tells work from waiting without guessing:
-                //  - a guest decompressing a system file, drawing, or copying memory writes all
-                //    over it, and MemoryBus.writtenPages sets most of its 64 bits in a frame;
-                //  - a guest turning an idle event loop over writes its stack and a global or
-                //    two — a handful of bits — however much it reads or polls;
-                //  - a guest spinning on a device register or an interrupt flag writes nothing
-                //    at all, and that is rested at once.
-                // Drawing, a drive command, sound and host input are watched too, so anything
-                // the user can see or hear keeps the machine at full speed. None of this can
-                // slow real work: work writes memory, and writing memory ends the rest.
-                //
-                // The guest never says it is idle: it has no halt instruction, and Mac OS 8.5
-                // was measured never to set MSR[POW] on this machine (PowerPC750.dozeCount
-                // stayed 0 through a boot to the desktop), so this is a host-side judgement,
-                // not a hardware signal. BEIGEBOX_IDLE=1...60 sets the deepest share executed
-                // while resting (1 = never rest, run flat out); BEIGEBOX_TURBO=1 also never rests.
+                // Speed and rest. Active execution gets equal work and sleep time instead
+                // of monopolising a host core; turbo explicitly opts out. A guest that
+                // appears to be waiting is rested more deeply: a share of the frame runs,
+                // Machine.idle() advances the remaining device time, and the thread sleeps.
+                // Memory-write locality is only a heuristic: a small working set can also
+                // be useful work. Drawing, drive commands, sound and input wake the guest.
+                // BEIGEBOX_IDLE=1...60 sets the deepest resting divisor (1 disables deep
+                // rest); BEIGEBOX_TURBO=1 disables both deep rest and the active duty budget.
                 let frame = m.cuda.instructionsPerSecond / 60
                 let turbo = ProcessInfo.processInfo.environment["BEIGEBOX_TURBO"] != nil
                 let deepest = max(1, min(60, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE"] ?? "") ?? 48))
-                /// Pages a frame may be spread over and still count as waiting. A boot phase
-                /// writes dozens; Mac OS's idle loop was measured at a few.
-                let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 6))
+                // The running Mac OS 8.5 event loop touches 19–22 write buckets per part.
+                let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
                 var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0)
                 var spinning = false, calibrated = false, spread = 0, repeats = 8
                 var wokeWorking = 0, wokeInput = 0, wokeSpread = 0
                 var restUntil = ProcessInfo.processInfo.systemUptime, logged = 0
-                // How many instructions a second this Mac carries the guest while it is working,
-                // the best seen rather than the average. A rest advances the guest's clock by
-                // that much, so resting does not change how fast the guest's own time passes:
-                // a start-up that waits two seconds for a drive waits exactly as long as before.
+                // Calibrate execution throughput before sleeping; rest advances device time
+                // at that rate. Active pacing itself never skips guest instructions.
                 var speed = Double(m.cuda.instructionsPerSecond), measured = ProcessInfo.processInfo.systemUptime
-                log("START live display, budget \(budget) instructions, full speed while the guest works"
-                    + (turbo || deepest == 1 ? ", never resting" : ", resting to 1/\(deepest) speed while it waits"))
+                log("START live display, budget \(budget) instructions, \(turbo ? "full speed" : "50% host duty budget") while the guest works"
+                    + (turbo || deepest == 1 ? ", no deep rest" : ", resting to 1/\(deepest) speed while it waits"))
                 while done < budget && !shared.stop {
                     let work = m.video.drawCount &+ UInt64(m.video.rectangleCount)
                         &+ m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
@@ -265,40 +245,22 @@ struct BeigeBoxCommand {
                     }
                     activity = work
                     inputs = shared.inputCount
-                    // Waking up is graded. Something the user did, or memory written all over,
-                    // gets the whole machine at once; a desktop's small stirring — a clock
-                    // redrawn, a drive polled for a disc — only comes back as far as the shallow
-                    // rest, so that a quiet machine is not pushed to full speed every few
-                    // seconds by it. The spin shortcut waits until the speed of this Mac has
-                    // been measured once: a rest advances the guest's clock at that speed, and
-                    // resting before it is known would leave the clock at the modelled rate and
-                    // make every wait in the start-up take longer than it needs to.
+                    // Input and broad writes restore the active budget. Small drawing or
+                    // drive activity restores shallow rest; quiet frames deepen the rest.
                     if turbo || deepest == 1 { idleFrames = 0 }
                     else if typed || spread > localityLimit { idleFrames = 0 }
                     else if drew { idleFrames = min(idleFrames, 45) }
                     else { idleFrames = max(idleFrames + 1, spinning && calibrated ? 61 : 0) }
-                    // A quarter second awake, then a quarter speed, the deepest share after
-                    // one second. The divisors never exceed what BEIGEBOX_IDLE allows.
                     let share = idleFrames < 15 ? 1 : min(deepest, idleFrames < 60 ? 4 : deepest)
-                    // A rest covers the guest time that has passed on the host clock since the
-                    // last one, at the speed this Mac runs the guest when it is working. However
-                    // long the host takes to come back to this loop, the guest's own time keeps
-                    // the rate it has when it is busy — a start-up that waits two seconds for a
-                    // drive waits exactly as long whether it was rested through or not.
                     let started = ProcessInfo.processInfo.systemUptime
                     let since = min(0.1, max(0, started - measured))
                     measured = started
                     let step = share == 1 ? frame : max(frame, Int(speed * since))
                     let instructions = max(1, step / share)
-                    // Run the frame in eight parts, watching where the processor is and
-                    // whether it writes anything, so that a spin is seen within a frame.
+                    // Sample write locality in eight parts, so a short waiting loop does
+                    // not accumulate the whole frame's working set before being measured.
                     var pageChanges = 0, writes = m.bus.writeGeneration
                     var page = m.cpu.pc & ~0xFFF
-                    // The frame is run in parts, and the spread of each part is measured
-                    // separately: over a whole frame even an idle loop touches a lot of
-                    // memory, while in a short stretch it keeps to its stack and its globals.
-                    // The narrowest part of the frame is what says whether the guest is
-                    // waiting — work is wide in every part of it.
                     var narrowest = 64
                     var paths = Set<UInt64>()
                     do {
@@ -320,28 +282,22 @@ struct BeigeBoxCommand {
                     repeats = paths.count
                     let uptime = ProcessInfo.processInfo.systemUptime
                     if share > 1 {
-                        // The guest's clocks move on through the part that was not executed, and
-                        // the host processor is given back the rest of the frame.
                         m.idle(step - instructions)
-                        // Rest in long stretches once it is deep: waking sixty times a second
-                        // to execute a sliver each time costs more than the sliver, because the
-                        // interpreter starts cold every time — measured at 25 M instructions a
-                        // second in 1/60 s bursts against 89 M running on. Input wakes it at
-                        // once, so the guest is no slower to answer a click or a key.
+                        // Deep rest wakes twelve times a second, or immediately on input.
                         let period = share >= deepest ? 1.0 / 12 : 1.0 / 60
                         restUntil = max(restUntil, uptime - 0.005) + period
                         let wait = restUntil - ProcessInfo.processInfo.systemUptime
                         if wait > 0.001 { shared.rest(upTo: wait) }
                     } else {
-                        // Full speed: remember the best this Mac manages, for the rests to keep
-                        // the guest's clock at. The best, not the average, so that a frame that
-                        // lost the processor to the host does not make guest time run slow.
                         let elapsed = uptime - started
                         if elapsed > 0.001 {
                             speed = max(min(500_000_000, Double(instructions) / elapsed), speed * 0.999)
                             calibrated = true
                         }
-                        restUntil = uptime
+                        // Equal work and sleep bounds active duty even if idle detection
+                        // misses a loop. Input cannot bypass this budget; turbo can.
+                        if !turbo { Thread.sleep(forTimeInterval: max(0, elapsed)) }
+                        restUntil = ProcessInfo.processInfo.systemUptime
                     }
                     if m.poweredOff {
                         log("SHUTDOWN: guest switched the machine off (CUDA power-down command) after \(m.cpu.retired / 1_000_000)M instructions; quitting")

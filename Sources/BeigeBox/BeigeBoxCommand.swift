@@ -211,12 +211,9 @@ struct BeigeBoxCommand {
                 var reportedFailures = 0, reportedFrames = 0, hdScanned = 0
                 func log(_ text: String) { print("[\(Date())] \(text)"); fflush(stdout) }
                 audio.log = { log($0) }
-                // Speed and rest. Active execution gets equal work and sleep time instead
-                // of monopolising a host core; turbo explicitly opts out. A guest that
-                // appears to be waiting is rested more deeply: a share of the frame runs,
-                // Machine.idle() advances the remaining device time, and the thread sleeps.
-                // Memory-write locality is only a heuristic: a small working set can also
-                // be useful work. Drawing, drive commands, sound and input wake the guest.
+                // Idle frames can skip polling work; active frames use a bounded duty budget.
+                // Disk transfers get a larger budget and cannot be mistaken for idle merely
+                // because their PIO loop writes only a small set of memory pages.
                 // BEIGEBOX_IDLE=1...60 sets the deepest resting divisor (1 disables deep
                 // rest); BEIGEBOX_TURBO=1 disables both deep rest and the active duty budget.
                 let frame = m.cuda.instructionsPerSecond / 60
@@ -225,34 +222,40 @@ struct BeigeBoxCommand {
                 // The running Mac OS 8.5 event loop touches 19–22 write buckets per part.
                 let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
                 var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0)
+                var diskCommands = UInt64(0), diskActiveUntil = 0.0
                 var spinning = false, calibrated = false, spread = 0, repeats = 8
                 var wokeWorking = 0, wokeInput = 0, wokeSpread = 0
                 var restUntil = ProcessInfo.processInfo.systemUptime, logged = 0
                 // Calibrate execution throughput before sleeping; rest advances device time
                 // at that rate. Active pacing itself never skips guest instructions.
                 var speed = Double(m.cuda.instructionsPerSecond), measured = ProcessInfo.processInfo.systemUptime
-                log("START live display, budget \(budget) instructions, \(turbo ? "full speed" : "50% host duty budget") while the guest works"
+                log("START live display, budget \(budget) instructions, \(turbo ? "full speed" : "50% active / 75% disk host duty budgets")"
                     + (turbo || deepest == 1 ? ", no deep rest" : ", resting to 1/\(deepest) speed while it waits"))
                 while done < budget && !shared.stop {
+                    let started = ProcessInfo.processInfo.systemUptime
+                    let commands = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
+                        &+ UInt64(m.heathrow.mesh.cdbCount)
+                    // Alternate status does not acknowledge the interrupt. BSY or DRQ keeps
+                    // the budget up throughout a multi-block command, not just at its start.
+                    let pendingDisk = m.heathrow.ide.contains { $0.read(register: 22, width: 1) & 0x88 != 0 }
+                    if commands != diskCommands || pendingDisk { diskActiveUntil = started + 0.25 }
+                    diskCommands = commands
+                    let diskActive = started < diskActiveUntil
                     let work = m.video.drawCount &+ UInt64(m.video.rectangleCount)
-                        &+ m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
-                        &+ UInt64(m.heathrow.mesh.cdbCount) &+ UInt64(m.heathrow.sound.framesPlayed)
+                        &+ commands &+ UInt64(m.heathrow.sound.framesPlayed)
                     let drew = work != activity
                     let typed = shared.inputCount != inputs
-                    let busy = drew || typed || spread > localityLimit
+                    let busy = diskActive || drew || typed || spread > localityLimit
                     if busy && idleFrames > 0 {
-                        if typed { wokeInput += 1 } else if drew { wokeWorking += 1 } else { wokeSpread += 1 }
+                        if typed { wokeInput += 1 } else if drew || diskActive { wokeWorking += 1 } else { wokeSpread += 1 }
                     }
                     activity = work
                     inputs = shared.inputCount
-                    // Input and broad writes restore the active budget. Small drawing or
-                    // drive activity restores shallow rest; quiet frames deepen the rest.
-                    if turbo || deepest == 1 { idleFrames = 0 }
+                    if turbo || deepest == 1 || diskActive { idleFrames = 0 }
                     else if typed || spread > localityLimit { idleFrames = 0 }
                     else if drew { idleFrames = min(idleFrames, 45) }
                     else { idleFrames = max(idleFrames + 1, spinning && calibrated ? 61 : 0) }
                     let share = idleFrames < 15 ? 1 : min(deepest, idleFrames < 60 ? 4 : deepest)
-                    let started = ProcessInfo.processInfo.systemUptime
                     let since = min(0.1, max(0, started - measured))
                     measured = started
                     let step = share == 1 ? frame : max(frame, Int(speed * since))
@@ -281,7 +284,11 @@ struct BeigeBoxCommand {
                     spread = narrowest
                     repeats = paths.count
                     let uptime = ProcessInfo.processInfo.systemUptime
-                    if share > 1 {
+                    let diskWorking = diskActive
+                        || m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
+                            &+ UInt64(m.heathrow.mesh.cdbCount) != commands
+                        || m.heathrow.ide.contains { $0.read(register: 22, width: 1) & 0x88 != 0 }
+                    if share > 1 && !diskWorking {
                         m.idle(step - instructions)
                         // Deep rest wakes twelve times a second, or immediately on input.
                         let period = share >= deepest ? 1.0 / 12 : 1.0 / 60
@@ -290,13 +297,19 @@ struct BeigeBoxCommand {
                         if wait > 0.001 { shared.rest(upTo: wait) }
                     } else {
                         let elapsed = uptime - started
-                        if elapsed > 0.001 {
+                        if share == 1 && elapsed > 0.001 {
                             speed = max(min(500_000_000, Double(instructions) / elapsed), speed * 0.999)
                             calibrated = true
                         }
-                        // Equal work and sleep bounds active duty even if idle detection
-                        // misses a loop. Input cannot bypass this budget; turbo can.
-                        if !turbo { Thread.sleep(forTimeInterval: max(0, elapsed)) }
+                        // Like MacXT's deadline pacing, subtract time already spent on work
+                        // before sleeping. Disk work gets 75% duty, other active work 50%.
+                        // Recheck after execution so a new command never incurs deep sleep.
+                        if !turbo {
+                            let duty = diskWorking ? 0.75 : 0.5
+                            let deadline = started + elapsed / duty
+                            let wait = deadline - ProcessInfo.processInfo.systemUptime
+                            if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+                        }
                         restUntil = ProcessInfo.processInfo.systemUptime
                     }
                     if m.poweredOff {

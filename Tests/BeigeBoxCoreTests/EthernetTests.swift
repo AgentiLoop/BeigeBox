@@ -82,7 +82,8 @@ final class EthernetTests: XCTestCase {
         XCTAssertEqual(link.sent.first?.count, 60)
         XCTAssertEqual(Array(link.sent.first?.prefix(28) ?? []), frame)
         XCTAssertEqual(m.heathrow.ethernet.framesSent, 1)
-        XCTAssertEqual(m.heathrow.interruptEvents[0] & (1 << 2), 1 << 2, "transmit DMA interrupt")
+        XCTAssertEqual(m.heathrow.interruptEvents[1] & 1, 1, "transmit DMA interrupt 32")
+        XCTAssertEqual(m.heathrow.interruptEvents[0] & (1 << 2), 0)
     }
 
     func testTransmitIsSilentWhileTheTransmitterIsDisabled() {
@@ -122,7 +123,8 @@ final class EthernetTests: XCTestCase {
         // The driver computes the frame length as requested - residual - 2 - 4.
         let residual = try m.bus.read(0x100C).byteSwapped & 0xFFFF
         XCTAssertEqual(1520 - Int(residual) - 2 - 4, mine.count)
-        XCTAssertEqual(m.heathrow.interruptEvents[0] & (1 << 3), 1 << 3, "receive DMA interrupt")
+        XCTAssertEqual(m.heathrow.interruptEvents[1] & 2, 2, "receive DMA interrupt 33")
+        XCTAssertEqual(m.heathrow.interruptEvents[0] & (1 << 3), 0)
     }
 
     func testReceiveEndOfFrameBranchesAndCompletesEachDescriptor() throws {

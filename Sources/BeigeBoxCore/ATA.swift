@@ -27,18 +27,24 @@ public final class BlockImage {
     }
 
     public func read(_ offset: UInt64, _ count: Int) -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: count)
-        guard offset < size, count > 0 else { return bytes }
+        var bytes: [UInt8] = []
+        read(offset, count, into: &bytes)
+        return bytes
+    }
+
+    func read(_ offset: UInt64, _ count: Int, into bytes: inout [UInt8]) {
+        if bytes.count != count { bytes = [UInt8](repeating: 0, count: count) }
+        guard count > 0 else { return }
         bytes.withUnsafeMutableBytes { buffer in
             var done = 0
-            while done < count {
+            while offset < size && done < count {
                 let n = pread(handle.fileDescriptor, buffer.baseAddress! + done, count - done, off_t(offset) + off_t(done))
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { break }
                 done += n
             }
+            if done < count { memset(buffer.baseAddress! + done, 0, count - done) }
         }
-        return bytes
     }
 
     public func write(_ offset: UInt64, _ bytes: [UInt8]) {
@@ -300,12 +306,14 @@ public final class ATAChannel {
         guard let pending = pendingRead, pending.sectors > 0 else { pendingRead = nil; status[selected] = 0x50; return }
         let n = min(multiple, pending.sectors)
         guard pending.lba + UInt64(n) <= d.sectorCount else { pendingRead = nil; fail(0x10); return }
-        let data = d.image.read(pending.lba * 512, n * 512)
+        d.image.read(pending.lba * 512, n * 512, into: &buffer)
         pendingRead = (pending.lba + UInt64(n), pending.sectors - n)
         setLBA(pending.lba + UInt64(n) - 1)
         count = UInt8(truncatingIfNeeded: pending.sectors - n)
         readMultiple = multiple
-        provide(data)
+        bufferIndex = 0
+        status[selected] = 0x58
+        raise()
     }
     private var readMultiple = 1
     /// Sectors per interrupt on the current write (WRITE MULTIPLE block size, else 1).
@@ -326,7 +334,7 @@ public final class ATAChannel {
         if let pending = pendingWrite, buffer.count >= 512, let d = device {
             guard pending.lba < d.sectorCount else { pendingWrite = nil; buffer = []; fail(0x10); return }
             d.image.write(pending.lba * 512, Array(buffer.prefix(512)))
-            buffer = []
+            buffer.removeAll(keepingCapacity: true)
             pendingWrite = pending.sectors > 1 ? (pending.lba + 1, pending.sectors - 1) : nil
             setLBA(pending.lba)
             status[selected] = pendingWrite == nil ? 0x50 : 0x58
@@ -336,10 +344,14 @@ public final class ATAChannel {
     }
 
     private func bufferDrained() {
-        buffer = []; bufferIndex = 0
+        bufferIndex = 0
         if let d = device, pendingRead != nil {
             nextReadBlock(d, multiple: readMultiple)
-        } else if !atapiRemaining.isEmpty {
+            if pendingRead == nil { buffer.removeAll(keepingCapacity: true) }
+            return
+        }
+        buffer.removeAll(keepingCapacity: true)
+        if !atapiRemaining.isEmpty {
             sendATAPIChunk()
         } else if device?.kind == .cdrom && count & 0x02 != 0 {
             atapiComplete()

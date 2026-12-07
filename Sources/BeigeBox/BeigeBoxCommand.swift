@@ -211,59 +211,51 @@ struct BeigeBoxCommand {
                 var reportedFailures = 0, reportedFrames = 0, hdScanned = 0
                 func log(_ text: String) { print("[\(Date())] \(text)"); fflush(stdout) }
                 audio.log = { log($0) }
-                // Disk transfers cannot be mistaken for idle merely because their PIO
-                // loop writes only a small set of memory pages. All work, including idle
-                // device advancement, is paced before input can wake a resting frame.
-                // BEIGEBOX_IDLE=1...60 sets the deepest resting divisor (1 disables deep
-                // rest); BEIGEBOX_TURBO=1 disables both deep rest and the active duty budget.
+                // Pace guest time, not host CPU usage. Quiet polling executes less work
+                // while devices keep their real-time rate; active work gets the full slice.
+                // BEIGEBOX_TURBO=1 bypasses pacing and idle skipping.
+                let rate = Double(m.cuda.instructionsPerSecond)
                 let frame = m.cuda.instructionsPerSecond / 60
                 let turbo = ProcessInfo.processInfo.environment["BEIGEBOX_TURBO"] == "1"
                 let deepest = max(1, min(60, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE"] ?? "") ?? 48))
-                // The running Mac OS 8.5 event loop touches 19–22 write buckets per part.
                 let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
                 var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0)
                 var audioFrames = 0, audioActiveUntil = 0.0
                 var diskCommands = UInt64(0), diskActiveUntil = 0.0
-                var spinning = false, calibrated = false, spread = 0, repeats = 8
+                var spinning = false, spread = 0, repeats = 8
                 var wokeWorking = 0, wokeInput = 0, wokeSpread = 0
-                var restUntil = ProcessInfo.processInfo.systemUptime, logged = 0
-                // Calibrate execution throughput before sleeping; rest advances device time
-                // at that rate. Active pacing itself never skips guest instructions.
-                var speed = Double(m.cuda.instructionsPerSecond), measured = ProcessInfo.processInfo.systemUptime
-                log("START live display, budget \(budget) instructions, \(turbo ? "full speed" : "25% active / 35% disk host duty budgets")"
-                    + (turbo || deepest == 1 ? ", no deep rest" : ", resting to 1/\(deepest) speed while it waits"))
+                var deadline = ProcessInfo.processInfo.systemUptime, logged = 0
+                log("START live display, budget \(budget) instructions, \(turbo ? "full speed" : "guest-time deadline pacing at \(Int(rate)) instructions/sec")"
+                    + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)"))
                 while done < budget && !shared.stop {
                     let started = ProcessInfo.processInfo.systemUptime
                     let commands = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
                         &+ UInt64(m.heathrow.mesh.cdbCount)
-                    // Alternate status does not acknowledge the interrupt. BSY or DRQ keeps
-                    // the budget up throughout a multi-block command, not just at its start.
                     let pendingDisk = m.heathrow.ide.contains { $0.read(register: 22, width: 1) & 0x88 != 0 }
                     if commands != diskCommands || pendingDisk { diskActiveUntil = started + 0.25 }
                     diskCommands = commands
                     let diskActive = started < diskActiveUntil
                     let work = m.video.drawCount &+ UInt64(m.video.rectangleCount)
-                        &+ commands &+ UInt64(m.heathrow.sound.framesPlayed)
                     let drew = work != activity
                     let typed = shared.inputCount != inputs
-                    let busy = diskActive || drew || typed || spread > localityLimit
-                    if busy && idleFrames > 0 {
-                        if typed { wokeInput += 1 } else if drew || diskActive { wokeWorking += 1 } else { wokeSpread += 1 }
+                    if idleFrames > 0 {
+                        if typed { wokeInput += 1 }
+                        else if diskActive || drew { wokeWorking += 1 }
+                        else if spread > localityLimit { wokeSpread += 1 }
                     }
                     activity = work
                     inputs = shared.inputCount
-                    if turbo || deepest == 1 || diskActive || started < audioActiveUntil { idleFrames = 0 }
-                    else if typed || spread > localityLimit { idleFrames = 0 }
-                    else if drew { idleFrames = min(idleFrames, 45) }
-                    else { idleFrames = max(idleFrames + 1, spinning && calibrated ? 61 : 0) }
+                    if turbo || deepest == 1 || diskActive || started < audioActiveUntil || typed || spread > localityLimit {
+                        idleFrames = 0
+                    } else if drew {
+                        idleFrames = min(idleFrames, 45)
+                    } else {
+                        idleFrames = max(idleFrames + 1, spinning ? 61 : 0)
+                    }
                     let share = idleFrames < 15 ? 1 : min(deepest, idleFrames < 60 ? 4 : deepest)
-                    let since = min(0.1, max(0, started - measured))
-                    measured = started
-                    let step = share == 1 ? frame : max(frame, Int(speed * since))
-                    let instructions = max(1, step / share)
-                    // Sample write locality in eight parts, so a short waiting loop does
-                    // not accumulate the whole frame's working set before being measured.
-                    var pageChanges = 0, writes = m.bus.writeGeneration
+                    let instructions = max(1, frame / share)
+                    var pageChanges = 0
+                    let writes = m.bus.writeGeneration
                     var page = m.cpu.pc & ~0xFFF
                     var narrowest = 64
                     var paths = Set<UInt64>()
@@ -277,6 +269,7 @@ struct BeigeBoxCommand {
                                 lastTicks = 0
                                 idleFrames = 0
                                 diskActiveUntil = 0
+                                deadline = ProcessInfo.processInfo.systemUptime
                                 shared.publish(m.video.displayState(), drew: true)
                                 log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far")
                             }
@@ -292,7 +285,6 @@ struct BeigeBoxCommand {
                     spinning = pageChanges == 0 && m.bus.writeGeneration == writes
                     spread = narrowest
                     repeats = paths.count
-                    let uptime = ProcessInfo.processInfo.systemUptime
                     let diskWorking = diskActive
                         || m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
                             &+ UInt64(m.heathrow.mesh.cdbCount) != commands
@@ -301,38 +293,29 @@ struct BeigeBoxCommand {
                         audioFrames = m.heathrow.sound.framesPlayed
                         audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25
                     }
-                    let resting = share > 1 && !diskWorking && uptime >= audioActiveUntil
-                    if resting { m.idle(step - instructions) }
-                    else if share == 1 {
-                        let elapsed = uptime - started
-                        if elapsed > 0.001 {
-                            speed = max(min(500_000_000, Double(instructions) / elapsed), speed * 0.999)
-                            calibrated = true
-                        }
-                    }
-                    // Present reset/video changes before sleeping, not one budget later.
+                    // Recheck activity after execution: a transfer or drawing that started
+                    // in a quiet slice must not have its CPU work skipped.
+                    let resting = share > 1 && !diskWorking
+                        && m.video.drawCount &+ UInt64(m.video.rectangleCount) == work
+                        && shared.inputCount == inputs && spread <= localityLimit
+                        && ProcessInfo.processInfo.systemUptime >= audioActiveUntil
+                    if resting { m.idle(frame - instructions) }
                     shared.publish(m.video.displayState(), drew: drew)
                     if m.heathrow.sound.framesPlayed != audioFrames {
                         audioFrames = m.heathrow.sound.framesPlayed
                         audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25
                     }
-                    // AudioOutput.play already waits for queued sound to be consumed.
-                    // Do not multiply that wait by the CPU duty budget or add deep rest.
-                    let audioWorking = ProcessInfo.processInfo.systemUptime < audioActiveUntil
-                    if !turbo && !audioWorking {
-                        let elapsed = ProcessInfo.processInfo.systemUptime - started
-                        let duty = diskWorking ? 0.35 : 0.25
-                        let deadline = started + elapsed / duty
-                        let wait = deadline - ProcessInfo.processInfo.systemUptime
-                        if wait > 0 { Thread.sleep(forTimeInterval: wait) }
-                    }
-                    if resting && !audioWorking {
-                        let period = share >= deepest ? 1.0 / 12 : 1.0 / 60
-                        restUntil = max(restUntil, uptime - 0.005) + period
-                        let wait = restUntil - ProcessInfo.processInfo.systemUptime
-                        if wait > 0.001 { shared.rest(upTo: wait) }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if turbo || now < audioActiveUntil {
+                        // AudioOutput.play supplies backpressure; never add another sleep.
+                        deadline = now
                     } else {
-                        restUntil = ProcessInfo.processInfo.systemUptime
+                        // Bound catch-up after host stalls. Unlike a duty budget, time
+                        // spent executing is subtracted, not multiplied into more sleep.
+                        deadline = max(deadline, started - 0.03)
+                            + Double(resting ? frame : instructions) / rate
+                        let wait = deadline - now
+                        if wait > 0 { Thread.sleep(forTimeInterval: wait) }
                     }
                     if m.poweredOff {
                         log("SHUTDOWN: guest switched the machine off (CUDA power-down command) after \(m.cpu.retired / 1_000_000)M instructions; quitting")

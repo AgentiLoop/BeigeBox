@@ -147,6 +147,45 @@ final class ATIEngineTests: XCTestCase {
         XCTAssertEqual((200..<208).map { pixel($0, 300) }, [1, 2, 1, 2, 3, 4, 5, 6])
     }
 
+    /// Alternate packed registers used by Mac OS 8.5's scrolling copy (0x2E8/0x2EC).
+    func testScrollAliasesCopyOverlappingRectanglesThroughBothApertures() throws {
+        for bigEndian in [false, true] {
+            for (code, bytes): (UInt32, Int) in [(2, 1), (3, 2), (4, 2), (6, 4)] {
+                for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+                    func write(_ offset: UInt32, _ value: UInt32) throws {
+                        try video.memoryWrite((bigEndian ? 0x81FF_FC00 : 0x817F_FC00) + offset,
+                                              width: 4, value: bigEndian ? value : value.byteSwapped)
+                    }
+                    for y in 0..<10 { for x in 0..<12 { for b in 0..<bytes {
+                        video.vram[screen + (y * 640 + x) * bytes + b] = UInt8((y * 17 + x * 3 + b) & 255)
+                    } } }
+                    let before = Array(UnsafeBufferPointer(start: video.vram + screen, count: 640 * 10 * bytes))
+                    let x = dx > 0 ? 7 : 2, y = dy > 0 ? 6 : 2
+                    let count = video.rectangleCount
+                    try write(0x2F8, 0xA440_1877 | code << 23 | (dx > 0 ? 0 : 1) << 16 | (dy > 0 ? 0 : 1) << 17)
+                    try write(0x2E8, UInt32(y + dy) << 16 | UInt32(x + dx))
+                    try write(0x18C, UInt32(x) << 16 | UInt32(y))
+                    try write(0x190, 6)
+                    try write(0x2C8, 0xFFFF_FFFF)
+                    XCTAssertEqual(video.rectangleCount, count, "Coordinates must not trigger a copy")
+                    try write(0x2EC, 5 << 16 | 6)
+                    XCTAssertEqual(video.rectangleCount, count + 1)
+                    var expected = before
+                    for row in 0..<5 { for column in 0..<6 {
+                        let sx = x + column * (dx > 0 ? -1 : 1)
+                        let sy = y + row * (dy > 0 ? -1 : 1)
+                        for b in 0..<bytes {
+                            expected[((sy + dy) * 640 + sx + dx) * bytes + b] = before[(sy * 640 + sx) * bytes + b]
+                        }
+                    } }
+                    XCTAssertEqual(Array(UnsafeBufferPointer(start: video.vram + screen, count: expected.count)), expected,
+                                   "aperture BE=\(bigEndian), pixel code=\(code), scroll=\(dx),\(dy)")
+                    XCTAssertTrue(video.unsupportedDraws.isEmpty)
+                }
+            }
+        }
+    }
+
     func testOperationsNotImplementedDrawNothingAndAreCounted() throws {
         try set(0x2C4, 0xFF); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x100); try set(0x330, 3)
         try set(0x10C, 0); try set(0x120, 10)                    // Bresenham line

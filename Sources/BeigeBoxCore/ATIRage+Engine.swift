@@ -2,7 +2,7 @@
 ///
 /// Register layout, bit fields, mixes and sources follow Finn Thøgersen's VGADOC (ATI.TXT,
 /// mach64 memory-mapped registers M+100h–M+338h). Implemented: rectangles started by
-/// DST_HEIGHT_WIDTH or DST_WIDTH in 8, 15/16 and 32 bits per pixel; foreground/background
+/// DST_HEIGHT_WIDTH, DST_WIDTH_HEIGHT or DST_WIDTH in 8, 15/16 and 32 bits per pixel; foreground/background
 /// colours, host data and video memory (plain or tiled, with rotation) as colour sources;
 /// the 8×8 monochrome pattern as selector between foreground and background; the sixteen
 /// logical mixes; write mask and scissors. Everything else the engine can do (lines, polygons,
@@ -74,6 +74,9 @@ extension ATIRage {
         case 0x1B0: set(0x1AC, v & 0x7FFF); set(0x1A8, (v >> 16) & 0x1FFF)
         case 0x2A8: set(0x2A0, v & 0x1FFF); set(0x2A4, (v >> 16) & 0x1FFF)
         case 0x2B4: set(0x2AC, v & 0x7FFF); set(0x2B0, (v >> 16) & 0x7FFF)
+        // Mac OS 8.5 scroll copies use these reversed-halfword aliases, not 0x10C/0x118.
+        case 0x2E8: set(0x104, v & 0x1FFF); set(0x108, (v >> 16) & 0x7FFF) // DST_X_Y
+        case 0x2EC: set(0x110, v & 0x1FFF); set(0x114, (v >> 16) & 0x7FFF); drawRectangle() // DST_WIDTH_HEIGHT
         case 0x2F8: setGUIEngine2(v)
         case 0x2FC: unsupported("DP_SET_GUI_ENGINE write")
         case 0x330: // GUI_TRAJ_CNTL: DST_CNTL, SRC_CNTL, PAT_CNTL and HOST_CNTL in one write

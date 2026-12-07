@@ -14,12 +14,15 @@ public protocol SCSITarget: AnyObject {
 /// The INQUIRY identity is that of an Apple-branded Sony CD-ROM drive, which
 /// the Apple CD-ROM driver on Mac OS media recognizes.
 public final class SCSICDROM: SCSITarget {
-    let image: BlockImage
+    let image: any OpticalMedia
     var blockSize = 2048
-    var sense: (key: UInt8, asc: UInt8) = (0, 0) // medium present and ready at power-on
+    var sense: (key: UInt8, asc: UInt8) = (0, 0)
     var pendingModeSelect = 0
+    private var ejected = false
+    private var preventRemoval = false
 
     public init(image: BlockImage) { self.image = image }
+    public init(media: any OpticalMedia) { image = media }
 
     var blocks: Int { Int(image.size) / blockSize }
 
@@ -28,13 +31,30 @@ public final class SCSICDROM: SCSITarget {
     }
 
     public func execute(_ c: [UInt8]) -> (dataIn: [UInt8], dataOutLength: Int, status: UInt8) {
-        let op = c[0]
+        guard let op = c.first, c.count >= MESH.cdbLength(op) else { return check(0x05, 0x24) }
         func be(_ k: Int, _ n: Int) -> Int { (0..<n).reduce(0) { $0 << 8 | Int(c[k + $1]) } }
+        if ![0x03, 0x12, 0x1B, 0x1E].contains(op) && (ejected || !image.isPresent) {
+            return check(0x02, 0x3A)
+        }
         if op != 0x03 && op != 0x12 && sense.key == 0x06 {
             return check(0x06, 0x28)
         }
         switch op {
-        case 0x00, 0x1B, 0x1E, 0x2B, 0x35, 0x2F, 0x01, 0x16, 0x17: sense = (0, 0); return ([], 0, 0)
+        case 0x1B:
+            if c[4] & 0x02 != 0 {
+                if c[4] & 0x01 == 0 {
+                    guard !preventRemoval else { return check(0x05, 0x53) }
+                    ejected = true // Guest-only eject; never eject or unmount host media.
+                } else {
+                    guard image.isPresent else { return check(0x02, 0x3A) }
+                    ejected = false; sense = (0x06, 0x28)
+                    return ([], 0, 0)
+                }
+            }
+            sense = (0, 0); return ([], 0, 0)
+        case 0x1E: preventRemoval = c[4] & 1 != 0; sense = (0, 0); return ([], 0, 0)
+        case 0x0A, 0x2A, 0xAA: return check(0x07, 0x27)
+        case 0x00, 0x2B, 0x35, 0x2F, 0x01, 0x16, 0x17: sense = (0, 0); return ([], 0, 0)
         case 0x03:
             var data = [UInt8](repeating: 0, count: 18)
             data[0] = 0x70; data[2] = sense.key; data[7] = 10; data[12] = sense.asc
@@ -56,8 +76,14 @@ public final class SCSICDROM: SCSITarget {
             var count = op == 0x08 ? Int(c[4]) : (op == 0x28 ? be(7, 2) : be(6, 4))
             if op == 0x08 && count == 0 { count = 256 }
             guard lba + count <= blocks else { return check(0x05, 0x21) }
+            guard count <= (32 * 1024 * 1024) / blockSize else { return check(0x05, 0x24) }
             sense = (0, 0)
-            return (image.read(UInt64(lba) * UInt64(blockSize), count * blockSize), 0, 0)
+            do {
+                let data = try image.readBytes(UInt64(lba) * UInt64(blockSize), count: count * blockSize)
+                guard data.count == count * blockSize else { return check(0x03, 0x11) }
+                return (data, 0, 0)
+            } catch OpticalMediaError.notReady { return check(0x02, 0x3A) }
+            catch { return check(0x03, 0x11) }
         case 0x1A, 0x5A:
             let ten = op == 0x5A
             let page = c[2] & 0x3F
@@ -81,13 +107,16 @@ public final class SCSICDROM: SCSITarget {
             return ([], length, 0)
         case 0x43:
             let msf = c[1] & 0x02 != 0
+            let total = Int(image.size) / 2048
+            // One synthetic data track, not the host audio/session TOC.
+            guard c[2] & 0x0F == 0, c[6] <= 1 || c[6] == 0xAA,
+                  !msf || total + 150 < 256 * 4500 else { return check(0x05, 0x24) }
             func address(_ lba: Int) -> [UInt8] {
                 if msf { let f = lba + 150; return [0, UInt8(f / 4500), UInt8((f / 75) % 60), UInt8(f % 75)] }
                 return [UInt8(lba >> 24), UInt8((lba >> 16) & 0xFF), UInt8((lba >> 8) & 0xFF), UInt8(lba & 0xFF)]
             }
-            let total = Int(image.size) / 2048
-            var toc: [UInt8] = [0, 18, 1, 1]
-            toc += [0, 0x14, 1, 0] + address(0)
+            var toc: [UInt8] = [0, c[6] == 0xAA ? 10 : 18, 1, 1]
+            if c[6] != 0xAA { toc += [0, 0x14, 1, 0] + address(0) }
             toc += [0, 0x14, 0xAA, 0] + address(total)
             return (Array(toc.prefix(be(7, 2))), 0, 0)
         case 0x42: // READ SUB-CHANNEL: no audio playing
@@ -96,6 +125,7 @@ public final class SCSICDROM: SCSITarget {
             return check(0x05, 0x20)
         }
     }
+
 
     public func receive(_ data: [UInt8]) {
         // MODE SELECT: honor the block descriptor's block length (512 or 2048).

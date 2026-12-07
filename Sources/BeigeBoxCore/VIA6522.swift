@@ -132,6 +132,37 @@ public final class VIA6522: MemoryMappedDevice {
         }
     }
 
+    /// Advance the timers by `count` ticks at once, with the same result as calling
+    /// `tick()` that many times. The host rests an idle guest by letting whole frames of
+    /// its time pass (Machine.idle), and stepping a frame's worth one tick at a time —
+    /// 33,000 calls a frame — cost more processor than the emulation it stood in for.
+    public func tick(_ count: Int) {
+        guard count > 0 else { return }
+        if count == 1 { tick(); return }
+        let steps = UInt32(count)
+        if timer1Running {
+            if auxiliary & 0x40 != 0 {
+                // Free-running: counts down to zero, reloads from the latch and raises the
+                // flag on each pass; the period is latch + 1 ticks.
+                let value = UInt32(timer1), period = UInt32(timer1Latch) + 1
+                if steps <= value {
+                    timer1 = UInt16(value - steps)
+                } else {
+                    if timer1Armed { interruptFlags |= 0x40 }
+                    timer1 = UInt16(UInt32(timer1Latch) - (steps - value - 1) % period)
+                }
+            } else {
+                // One-shot: raises once as it passes zero, then keeps counting down.
+                if timer1Armed && steps > UInt32(timer1) { interruptFlags |= 0x40; timer1Armed = false }
+                timer1 = timer1 &- UInt16(truncatingIfNeeded: steps)
+            }
+        }
+        if timer2Running {
+            if timer2Armed && steps > UInt32(timer2) { interruptFlags |= 0x20; timer2Armed = false }
+            timer2 = timer2 &- UInt16(truncatingIfNeeded: steps)
+        }
+    }
+
     private func validate(_ offset: UInt32, width: Int, write: Bool) throws {
         guard offset < 16, width == 1 else {
             throw EmulationError.bus(address: offset, width: width, write: write)

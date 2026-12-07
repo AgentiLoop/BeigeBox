@@ -21,6 +21,15 @@ public final class Machine {
     /// Mac OS enables source 22 once its ATI driver has installed the vertical-blank handler.
     public static let videoInterrupt = 22
 
+    /// A fingerprint of the code the processor has run since `forgetPath()`: bit k is set
+    /// when it was in a sixteen-byte stretch whose address ends in k, sampled once per
+    /// slice. A guest doing new work lights new bits; one going round the same waiting
+    /// loop repeats exactly the same fingerprint, which is how the live window tells them
+    /// apart without looking at what the code means.
+    public private(set) var path: UInt64 = 0
+
+    public func forgetPath() { path = 0 }
+
     private var viaPhase = 0
     private var videoBlank = false
     private let instructionsPerVIATick: Int
@@ -122,6 +131,7 @@ public final class Machine {
                 try cpu.step()
             }
             remaining -= slice
+            path |= 1 << UInt64((cpu.pc >> 4) & 63)
             viaPhase += slice
             while viaPhase >= instructionsPerVIATick { viaPhase -= instructionsPerVIATick; heathrow.via.tick() }
             cuda.tick(slice)
@@ -148,7 +158,8 @@ public final class Machine {
         guard count > 0, !poweredOff else { return }
         cpu.skipTime(count)
         viaPhase += count
-        while viaPhase >= instructionsPerVIATick { viaPhase -= instructionsPerVIATick; heathrow.via.tick() }
+        let ticks = viaPhase / instructionsPerVIATick
+        if ticks > 0 { viaPhase -= ticks * instructionsPerVIATick; heathrow.via.tick(ticks) }
         cuda.tick(count)
         for channel in heathrow.ide { channel.tick(count) }
         let blank = video.inVerticalBlank

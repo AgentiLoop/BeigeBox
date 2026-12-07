@@ -36,6 +36,14 @@ public final class MemoryBus {
     public let rom: [UInt8]
     let romPointer: UnsafeMutablePointer<UInt8>
     public private(set) var writeGeneration: UInt64 = 0
+    /// Which parts of memory have been written since `forgetWrittenPages()`: bit k is set
+    /// when a 4 KiB page whose number ends in k has been written. It tells work from
+    /// waiting without counting anything: a guest decompressing a system file or drawing
+    /// writes all over memory and sets most of the bits, while one turning an idle event
+    /// loop over writes its stack and a global or two and sets a handful.
+    public private(set) var writtenPages: UInt64 = 0
+
+    public func forgetWrittenPages() { writtenPages = 0 }
     /// Count of (ignored) processor writes into ROM space.
     public private(set) var romWrites: UInt64 = 0
     /// Opt-in bring-up survey: when non-nil, unmapped accesses are counted here
@@ -176,6 +184,7 @@ public final class MemoryBus {
         if Int(address) + width <= ramSize && (width == 4 || width == 2 || width == 1) {
             Self.store(ramPointer + Int(address), width, value)
             writeGeneration &+= 1
+            writtenPages |= 1 << UInt64((address >> 12) & 63)
             return
         }
         try slowWrite(address, width: width, value: value)
@@ -183,6 +192,7 @@ public final class MemoryBus {
 
     func slowWrite(_ address: UInt32, width: Int, value: UInt32) throws {
         accessHook?(address, width, true, value)
+        writtenPages |= 1 << UInt64((address >> 12) & 63)
         let end = try endAddress(address, width, write: true)
         if address >= Self.romBase { romWrites &+= 1; return } // ROM ignores writes
         if let mapping = mapping(for: address, end: end) {

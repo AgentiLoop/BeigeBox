@@ -296,4 +296,32 @@ final class DeviceTests: XCTestCase {
         try core.step() // invalidation while enabled completes immediately
         XCTAssertEqual(core.l2cr, 0x80200000)
     }
+    /// Machine.idle lets whole frames of guest time pass at once, so the VIA's batched
+    /// tick has to leave exactly the state that ticking one at a time would.
+    func testBatchedVIATickMatchesTickingOneAtATime() throws {
+        for (mode, latch, counts) in [(UInt8(0x40), UInt16(300), [1, 2, 299, 300, 301, 602, 5000]),
+                                      (UInt8(0x00), UInt16(300), [1, 299, 300, 301, 5000]),
+                                      (UInt8(0x40), UInt16(0), [1, 2, 3, 97])] {
+            for count in counts {
+                let one = VIA6522(), many = VIA6522()
+                for via in [one, many] {
+                    try via.write(offset: 11, width: 1, value: UInt32(mode))
+                    try via.write(offset: 6, width: 1, value: UInt32(latch & 0xFF))
+                    try via.write(offset: 5, width: 1, value: UInt32(latch >> 8))   // T1 high: load and run
+                    try via.write(offset: 8, width: 1, value: 0x34)
+                    try via.write(offset: 9, width: 1, value: 0x01)                  // T2 high: load and run
+                }
+                for _ in 0..<count { one.tick() }
+                many.tick(count)
+                let fields = { (via: VIA6522) in
+                    [try! via.read(offset: 4, width: 1), try! via.read(offset: 5, width: 1),
+                     try! via.read(offset: 8, width: 1), try! via.read(offset: 9, width: 1)]
+                }
+                XCTAssertEqual(one.interruptFlags, many.interruptFlags,
+                               "flags differ after \(count) ticks, mode \(mode)")
+                XCTAssertEqual(fields(one), fields(many), "counters differ after \(count) ticks, mode \(mode)")
+            }
+        }
+    }
+
 }

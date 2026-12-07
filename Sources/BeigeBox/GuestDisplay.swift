@@ -24,6 +24,10 @@ final class GuestFrame: @unchecked Sendable {
     /// Counts keys and mouse movements handed to the guest. The emulation thread watches it:
     /// a guest whose user is doing something is never throttled as idle.
     private var inputs: UInt64 = 0
+    /// Signalled when input arrives so that a resting emulation thread wakes at once
+    /// instead of at the end of its sleep: that is what lets it rest in long stretches
+    /// without the guest feeling slow to a click or a key.
+    private let awake = DispatchSemaphore(value: 0)
     /// Set when a published frame differs from the one the window last drew.
     private var changed = true
     /// The window asks to be redrawn through this; set once the view exists.
@@ -43,7 +47,13 @@ final class GuestFrame: @unchecked Sendable {
         lock.lock(); defer { changed = false; lock.unlock() }
         return (state, changed)
     }
-    func noteInput() { lock.lock(); inputs &+= 1; lock.unlock() }
+    func noteInput() { lock.lock(); inputs &+= 1; lock.unlock(); awake.signal() }
+
+    /// Sleep for up to `seconds`, returning as soon as input arrives.
+    func rest(upTo seconds: Double) {
+        guard seconds > 0 else { return }
+        _ = awake.wait(timeout: .now() + seconds)
+    }
     var inputCount: UInt64 { lock.lock(); defer { lock.unlock() }; return inputs }
 }
 

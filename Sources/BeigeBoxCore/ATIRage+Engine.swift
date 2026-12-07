@@ -1,3 +1,5 @@
+import Darwin
+
 /// mach64 drawing engine: the rectangle, line and colour-expansion operations of the register
 /// block at 0x100–0x3FF.
 ///
@@ -214,10 +216,65 @@ extension ATIRage {
         rectangleCount += 1
         guard op.width > 0, op.height > 0 else { return }
         if op.usesHost { hostTransfer = op; return }
+        if fastRectangle(op) { finish(op); return }
         for row in 0..<op.height {
             for column in 0..<op.width { plot(op, column: column, row: row, host: 0) }
         }
         finish(op)
+    }
+
+    /// Full-mask fills and copies; unusual clipping/bounds/overlap cases keep pixel ordering.
+    private func fastRectangle(_ op: Rectangle) -> Bool {
+        let mask = UInt32.max >> (32 - op.bytes * 8)
+        guard op.monoPattern == nil, !op.monoBlit, op.compareFunction == 0,
+              op.foregroundMix == 7, op.writeMask & mask == mask,
+              op.foregroundSource <= 1 || (op.foregroundSource == 3 && !op.tiled) else { return false }
+        let firstColumn = max(0, op.xStep > 0 ? op.left - op.x : op.x - op.right)
+        let lastColumn = min(op.width - 1, op.xStep > 0 ? op.right - op.x : op.x - op.left)
+        let firstRow = max(0, op.yStep > 0 ? op.top - op.y : op.y - op.bottom)
+        let lastRow = min(op.height - 1, op.yStep > 0 ? op.bottom - op.y : op.y - op.top)
+        guard firstColumn <= lastColumn, firstRow <= lastRow else { return true }
+        let leftColumn = op.xStep > 0 ? firstColumn : lastColumn
+        let x = op.x + leftColumn * op.xStep
+        let count = (lastColumn - firstColumn + 1) * op.bytes
+        let copying = op.foregroundSource == 3
+        // Validate every row before writing, so fallback never repeats a partially completed copy.
+        for row in firstRow...lastRow {
+            let y = op.y + row * op.yStep
+            let destination = op.destination + (y * op.destinationPitch + x) * op.bytes
+            guard destination >= 0, destination + count <= Self.vramSize else { return false }
+            if copying {
+                let source = op.source + ((op.sourceY + row * op.yStep) * op.sourcePitch
+                    + op.sourceX + leftColumn * op.xStep) * op.bytes
+                guard source >= 0, source + count <= Self.vramSize else { return false }
+                // A copy in the unsafe direction intentionally propagates overwritten pixels.
+                if destination < source + count && source < destination + count && destination != source {
+                    guard op.xStep > 0 ? destination < source : destination > source else { return false }
+                }
+            }
+        }
+        let color = op.foregroundSource == 0 ? op.backgroundColor : op.foregroundColor
+        for row in firstRow...lastRow {
+            let y = op.y + row * op.yStep
+            let destination = op.destination + (y * op.destinationPitch + x) * op.bytes
+            let pointer = vram + destination
+            if copying {
+                let source = op.source + ((op.sourceY + row * op.yStep) * op.sourcePitch
+                    + op.sourceX + leftColumn * op.xStep) * op.bytes
+                memmove(pointer, vram + source, count)
+            } else if op.bytes == 1 {
+                pointer.update(repeating: UInt8(truncatingIfNeeded: color), count: count)
+            } else {
+                for offset in stride(from: 0, to: count, by: op.bytes) {
+                    if op.bytes == 2 {
+                        UnsafeMutableRawPointer(pointer + offset).storeBytes(of: UInt16(truncatingIfNeeded: color).littleEndian, as: UInt16.self)
+                    } else {
+                        UnsafeMutableRawPointer(pointer + offset).storeBytes(of: color.littleEndian, as: UInt32.self)
+                    }
+                }
+            }
+        }
+        return true
     }
 
     /// Bresenham line draw, started by DST_BRES_LNTH (0x120) unless its bit 31 is set. DST_X/

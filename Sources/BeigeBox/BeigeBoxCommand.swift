@@ -27,6 +27,9 @@ struct BeigeBoxCommand {
               --trace N    print first N attempted instructions, default 0 (0...10000)
               --cdrom PATH CD image (2048-byte sectors) on IDE channel 1 master (--cdrom-channel N)
               --scsi-cdrom PATH CD image as a SCSI CD-ROM (ID 3) on the MESH bus
+              --physical-cdrom DEVICE physical data CD/DVD, read-only, at SCSI ID 3
+                           use a path from --list-optical; cannot combine with --scsi-cdrom
+              --list-optical list inserted data CD/DVD media (standalone; no ROM needed)
               --disk PATH  hard-disk image on IDE channel 0 master (writable)
               --new-disk-mib N  with --disk: if PATH does not exist, create a blank N MiB image
                            there first (16...8192); an existing image is never overwritten
@@ -52,6 +55,15 @@ struct BeigeBoxCommand {
             """)
             return
         }
+        if args.contains("--list-optical") {
+            guard args == ["--list-optical"] else {
+                throw EmulationError.configuration("--list-optical is a standalone option")
+            }
+            let discs = try PhysicalOpticalMedia.availableDiscs()
+            if discs.isEmpty { print("No readable data CD/DVD media found. Insert a disc and try again.") }
+            for disc in discs { print("\(disc.path)\t\(disc.size / 2048) sectors\tread-only data CD/DVD") }
+            return
+        }
         let videoModes = ["--video-test", "--video-self-test", "--video-smoke-test"]
         if args.contains(where: { videoModes.contains($0) }) {
             guard args.count == 1, videoModes.contains(args[0]) else {
@@ -73,14 +85,18 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--ethernet"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
             options[key] = pairs[index + 1]
             index += 2
         }
+        guard options["--physical-cdrom"] == nil || options["--scsi-cdrom"] == nil else {
+            throw EmulationError.configuration("--physical-cdrom and --scsi-cdrom both use SCSI ID 3; choose one")
+        }
         guard let path = options["--rom"] else { throw EmulationError.configuration("--rom PATH is required") }
+        let optical = try options["--physical-cdrom"].map { try PhysicalOpticalMedia(path: $0) }
         func number(_ key: String, default fallback: Int, range: ClosedRange<Int>) throws -> Int {
             guard let text = options[key] else { return fallback }
             guard let value = Int(text), range.contains(value) else {
@@ -110,6 +126,10 @@ struct BeigeBoxCommand {
             print("IDE0 master: disk \(disk)")
         } else if options["--new-disk-mib"] != nil {
             throw EmulationError.configuration("--new-disk-mib requires --disk PATH")
+        }
+        if let optical {
+            machine.heathrow.mesh.targets[3] = SCSICDROM(media: optical)
+            print("SCSI ID 3: physical data CD/DVD \(optical.path), read-only, \(optical.size / 2048) sectors")
         }
         if let cd = options["--scsi-cdrom"] {
             try machine.attachSCSICDROM(image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath))

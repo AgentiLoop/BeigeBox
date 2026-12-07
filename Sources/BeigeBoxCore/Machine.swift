@@ -140,10 +140,10 @@ public final class Machine {
     }
 
     /// Let the time of `count` instructions pass without running the processor: the time
-    /// base, decrementer, VIA, CUDA, the drives' completion delays and the raster all move
-    /// on as they would have. The live window uses this when the guest is only polling, so
-    /// that executing less of its idle loop does not slow the guest's clock. Transfers in
-    /// progress are deliberately not advanced; a machine with one running is not idle.
+    /// base, decrementer, VIA, CUDA, the drives' completion delays, transfers in progress
+    /// and the raster all move on as they would have. The live window uses this when the
+    /// guest is only polling, so that executing less of its idle loop neither slows the
+    /// guest's clock nor holds up a transfer it is waiting for.
     public func idle(_ count: Int) {
         guard count > 0, !poweredOff else { return }
         cpu.skipTime(count)
@@ -154,6 +154,17 @@ public final class Machine {
         let blank = video.inVerticalBlank
         if blank && !videoBlank { video.verticalBlank() }
         videoBlank = blank
+        // A running channel is given the same number of chances to move bytes as it would
+        // have had: one for each 64-instruction slice `run` would have executed.
+        for (index, channel) in heathrow.dbdma.enumerated() where channel.status & 0x0400 != 0 {
+            channel.accrue(count)
+            channel.run(bus: bus, budget: max(1, count / 64))
+            if channel.interruptRaised {
+                channel.interruptRaised = false
+                heathrow.setInterrupt(index, true, edge: true)
+                heathrow.setInterrupt(index, false)
+            }
+        }
         updateInterrupts()
     }
 

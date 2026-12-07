@@ -102,10 +102,32 @@ public final class MemoryBus {
     }
 
     private func endAddress(_ address: UInt32, _ width: Int, write: Bool) throws -> UInt64 {
-        guard [1, 2, 4].contains(width), UInt64(address) + UInt64(width) <= 0x1_0000_0000 else {
+        guard width == 1 || width == 2 || width == 4, UInt64(address) + UInt64(width) <= 0x1_0000_0000 else {
             throw EmulationError.bus(address: address, width: width, write: write)
         }
         return UInt64(address) + UInt64(width)
+    }
+
+    /// The mapping the last device access went to. A guest polling a drive's status or a
+    /// card's registers comes back to the same device thousands of times in a row, and
+    /// searching the list for each one was a large part of the cost of disk transfers.
+    private var recent = 0
+
+    /// The mapping that claims `address` for `width` bytes, or nil.
+    @inline(__always)
+    private func mapping(for address: UInt32, end: UInt64) -> Mapping? {
+        if recent < devices.count {
+            let candidate = devices[recent]
+            if address >= candidate.base && end <= UInt64(candidate.base) + UInt64(candidate.size) { return candidate }
+        }
+        for index in devices.indices {
+            let candidate = devices[index]
+            if address >= candidate.base && end <= UInt64(candidate.base) + UInt64(candidate.size) {
+                recent = index
+                return candidate
+            }
+        }
+        return nil
     }
 
     @inline(__always)
@@ -131,9 +153,7 @@ public final class MemoryBus {
         if address >= Self.romBase {
             return Self.load(romPointer + Int(address - Self.romBase), width)
         }
-        if let mapping = devices.first(where: {
-            address >= $0.base && end <= UInt64($0.base) + UInt64($0.size)
-        }) {
+        if let mapping = mapping(for: address, end: end) {
             if width > 1 && address & UInt32(width - 1) != 0 {
                 // Misaligned device access: the processor bus splits it; model as bytes.
                 var value: UInt32 = 0
@@ -165,9 +185,7 @@ public final class MemoryBus {
         accessHook?(address, width, true, value)
         let end = try endAddress(address, width, write: true)
         if address >= Self.romBase { romWrites &+= 1; return } // ROM ignores writes
-        if let mapping = devices.first(where: {
-            address >= $0.base && end <= UInt64($0.base) + UInt64($0.size)
-        }) {
+        if let mapping = mapping(for: address, end: end) {
             if width > 1 && address & UInt32(width - 1) != 0 {
                 for k in 0..<width {
                     try mapping.device.write(offset: address - mapping.base + UInt32(k), width: 1,

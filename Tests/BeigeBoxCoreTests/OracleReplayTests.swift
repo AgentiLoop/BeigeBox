@@ -19,9 +19,9 @@ final class OracleReplayTests: XCTestCase {
             for k in 0..<(states.count - 1) {
                 let s = states[k], n = states[k + 1]
                 cpu.msr = 0x3040
-                cpu.pc = UInt32(s[0]); cpu.gpr = s[1...32].map { UInt32($0) }
+                cpu.pc = UInt32(s[0]); cpu.gpr.replace(with: s[1...32].map { UInt32($0) })
                 cpu.cr = UInt32(s[33]); cpu.xer = UInt32(s[34]); cpu.lr = UInt32(s[35]); cpu.ctr = UInt32(s[36])
-                cpu.fpr = Array(s[37...68]); cpu.fpscr = UInt32(s[69])
+                cpu.fpr.replace(with: s[37...68]); cpu.fpscr = UInt32(s[69])
                 let i = try cpu.step()
                 tested += 1
                 var diffs: [String] = []

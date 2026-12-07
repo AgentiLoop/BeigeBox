@@ -20,8 +20,8 @@ public final class PowerPC750 {
     public static let msrME: UInt32 = 0x1000, msrIP: UInt32 = 0x40, msrIR: UInt32 = 0x20
     public static let msrDR: UInt32 = 0x10, msrRI: UInt32 = 0x2, msrLE: UInt32 = 0x1
 
-    public var gpr = [UInt32](repeating: 0, count: 32)
-    public var fpr = [UInt64](repeating: 0, count: 32)
+    public let gpr = RegisterFile<UInt32>(count: 32)
+    public let fpr = RegisterFile<UInt64>(count: 32)
     public var pc: UInt32 = 0xFFF0_0100
     public var cr: UInt32 = 0
     public var xer: UInt32 = 0
@@ -58,6 +58,12 @@ public final class PowerPC750 {
     public var segments = [UInt32](repeating: 0, count: 16) { didSet { flushTLB() } }
     public var pvr: UInt32 = 0x0008_0202 // MPC750 (selected model; not a measured part)
 
+    deinit {
+        gpr.deallocate(); fpr.deallocate()
+        iTag.deallocate(); iPhys.deallocate(); rTag.deallocate(); rPhys.deallocate()
+        wTag.deallocate(); wPhys.deallocate()
+    }
+
     /// External interrupt input (driven by the machine's interrupt controller).
     public var externalInterrupt = false
     public internal(set) var decrementerPending = false
@@ -79,9 +85,9 @@ public final class PowerPC750 {
 
     // Software TLB: direct-mapped, tag = page | PR<<20 | valid<<21.
     static let tlbSize = 1024
-    var iTag = [UInt32](repeating: 0, count: tlbSize), iPhys = [UInt32](repeating: 0, count: tlbSize)
-    var rTag = [UInt32](repeating: 0, count: tlbSize), rPhys = [UInt32](repeating: 0, count: tlbSize)
-    var wTag = [UInt32](repeating: 0, count: tlbSize), wPhys = [UInt32](repeating: 0, count: tlbSize)
+    let iTag = RegisterFile<UInt32>(count: tlbSize), iPhys = RegisterFile<UInt32>(count: tlbSize)
+    let rTag = RegisterFile<UInt32>(count: tlbSize), rPhys = RegisterFile<UInt32>(count: tlbSize)
+    let wTag = RegisterFile<UInt32>(count: tlbSize), wPhys = RegisterFile<UInt32>(count: tlbSize)
 
     static let carry: UInt32 = 0x2000_0000
     static let overflow: UInt32 = 0x4000_0000
@@ -91,8 +97,8 @@ public final class PowerPC750 {
     /// Hard reset: registers return to their power-on values and execution restarts at the
     /// 0xFFF00100 vector. `retired` and the diagnostic counters keep counting.
     public func reset() {
-        gpr = [UInt32](repeating: 0, count: 32)
-        fpr = [UInt64](repeating: 0, count: 32)
+        gpr.clear()
+        fpr.clear()
         pc = 0xFFF0_0100
         cr = 0; xer = 0; lr = 0; ctr = 0; fpscr = 0
         msr = Self.msrIP

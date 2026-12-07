@@ -11,7 +11,9 @@ import BeigeBoxCore
 /// video memory as a Metal buffer, and the fragment shader does the colour-table lookup,
 /// the 15/16/24/32-bit unpacking and the hardware cursor for each pixel it draws. The
 /// emulation thread only publishes `DisplayState` — where the picture is and what the
-/// palette and cursor registers say — once a guest frame.
+/// palette and cursor registers say — once a guest frame, and says whether anything was
+/// drawn. The window is not animated: it redraws only when that says the picture moved,
+/// so a guest sitting at an idle desktop costs the main thread nothing at all.
 final class GuestFrame: @unchecked Sendable {
     private let lock = NSLock()
     private var state: DisplayState?
@@ -22,8 +24,25 @@ final class GuestFrame: @unchecked Sendable {
     /// Counts keys and mouse movements handed to the guest. The emulation thread watches it:
     /// a guest whose user is doing something is never throttled as idle.
     private var inputs: UInt64 = 0
-    func publish(_ s: DisplayState?) { lock.lock(); state = s; lock.unlock() }
-    func latest() -> DisplayState? { lock.lock(); defer { lock.unlock() }; return state }
+    /// Set when a published frame differs from the one the window last drew.
+    private var changed = true
+    /// The window asks to be redrawn through this; set once the view exists.
+    var needsDisplay: (() -> Void)?
+
+    func publish(_ s: DisplayState?, drew: Bool) {
+        lock.lock()
+        let moved = drew || s != state
+        state = s
+        if moved { changed = true }
+        lock.unlock()
+        if moved { needsDisplay?() }
+    }
+
+    /// The state to draw, and false when nothing has moved since the last call.
+    func take() -> (state: DisplayState?, changed: Bool) {
+        lock.lock(); defer { changed = false; lock.unlock() }
+        return (state, changed)
+    }
     func noteInput() { lock.lock(); inputs &+= 1; lock.unlock() }
     var inputCount: UInt64 { lock.lock(); defer { lock.unlock() }; return inputs }
 }
@@ -143,7 +162,11 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         view.onMouse = { [weak self] dx, dy, button in self?.shared.noteInput(); self?.input?.mouse(dx: dx, dy: dy, button: button) }
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        view.preferredFramesPerSecond = 60
+        // Not animated: the emulation asks for a redraw when the guest's picture has moved,
+        // and a guest that is drawing nothing costs the main thread nothing. At most one
+        // redraw is outstanding, so a busy guest still draws at the display's own rate.
+        view.isPaused = true
+        view.enableSetNeedsDisplay = true
         view.delegate = self
         view.autoresizingMask = [.width, .height]
         window.contentView = view
@@ -154,8 +177,29 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         window.makeFirstResponder(view)
         self.window = window
         self.view = view
+        shared.needsDisplay = { [weak view] in
+            DispatchQueue.main.async { view?.needsDisplay = true }
+        }
+        // The guest's shut-down and the status in the title still have to be noticed while
+        // nothing is being drawn; four times a second is enough for both.
+        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
         app.activate(ignoringOtherApps: true)
         app.run()
+    }
+
+    /// Off the drawing path: quit when the guest switched the machine off, and keep the
+    /// window's title up to date with what the emulation thread reports.
+    private func tick() {
+        if shared.poweredOff {
+            view?.releaseInput()
+            NSApplication.shared.terminate(nil)
+            return
+        }
+        let hint = view?.captured == true ? "Esc releases the mouse" : "click to capture mouse"
+        let title = "BeigeBox — Power Macintosh G3 — \(shared.status) — \(hint)"
+        if title != self.title { self.title = title; window?.title = title }
     }
 
     func windowDidResignKey(_ notification: Notification) { view?.releaseInput() }
@@ -166,20 +210,12 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         NSApplication.shared.terminate(nil)
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { view.needsDisplay = true }
 
     /// Draw one host frame: hand the GPU the card's video memory, the CRTC registers and
     /// the colour table. The processor touches no pixels here.
     func draw(in view: MTKView) {
-        if shared.poweredOff { // the guest's Shut Down switches the machine off: nothing left to show
-            self.view?.releaseInput()
-            NSApplication.shared.terminate(nil)
-            return
-        }
-        let hint = self.view?.captured == true ? "Esc releases the mouse" : "click to capture mouse"
-        let title = "BeigeBox — Power Macintosh G3 — \(shared.status) — \(hint)"
-        if title != self.title { self.title = title; window?.title = title }
-        guard let state = shared.latest(), state.width > 0,
+        guard let state = shared.take().state, state.width > 0,
               let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
               let command = queue.makeCommandBuffer() else { return }
         let size = CGSize(width: state.width, height: state.height)

@@ -12,14 +12,28 @@ public final class PCIMemorySpace: MemoryMappedDevice {
     public static let base: UInt32 = 0x8000_0000
     public static let size: UInt32 = 0x7D00_0000
     private var targets: [any PCIMemoryTarget] = []
+    /// The function that claimed the last cycle, tried first: a guest moving a sector or
+    /// drawing goes back to the same card for thousands of cycles in a row.
+    private var recent = 0
 
     public init() {}
 
     public func attach(_ target: any PCIMemoryTarget) { targets.append(target) }
 
+    /// The function that claims `address`, or nil if none does.
+    @inline(__always)
+    private func target(for address: UInt32) -> (any PCIMemoryTarget)? {
+        if recent < targets.count, targets[recent].decodes(address) { return targets[recent] }
+        for index in targets.indices where targets[index].decodes(address) {
+            recent = index
+            return targets[index]
+        }
+        return nil
+    }
+
     public func read(offset: UInt32, width: Int) throws -> UInt32 {
         let address = Self.base &+ offset
-        guard let target = targets.first(where: { $0.decodes(address) }) else {
+        guard let target = target(for: address) else {
             throw EmulationError.bus(address: address, width: width, write: false)
         }
         return try target.memoryRead(address, width: width)
@@ -27,7 +41,7 @@ public final class PCIMemorySpace: MemoryMappedDevice {
 
     public func write(offset: UInt32, width: Int, value: UInt32) throws {
         let address = Self.base &+ offset
-        guard let target = targets.first(where: { $0.decodes(address) }) else {
+        guard let target = target(for: address) else {
             throw EmulationError.bus(address: address, width: width, write: true)
         }
         try target.memoryWrite(address, width: width, value: value)

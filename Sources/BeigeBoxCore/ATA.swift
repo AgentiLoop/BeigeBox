@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Backing store for a disk or CD image (read/write file, or read-only).
 public final class BlockImage {
@@ -26,17 +27,31 @@ public final class BlockImage {
     }
 
     public func read(_ offset: UInt64, _ count: Int) -> [UInt8] {
-        guard offset < size else { return [UInt8](repeating: 0, count: count) }
-        try? handle.seek(toOffset: offset)
-        var bytes = [UInt8]((try? handle.read(upToCount: count)) ?? Data())
-        if bytes.count < count { bytes += [UInt8](repeating: 0, count: count - bytes.count) }
+        var bytes = [UInt8](repeating: 0, count: count)
+        guard offset < size, count > 0 else { return bytes }
+        bytes.withUnsafeMutableBytes { buffer in
+            var done = 0
+            while done < count {
+                let n = pread(handle.fileDescriptor, buffer.baseAddress! + done, count - done, off_t(offset) + off_t(done))
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { break }
+                done += n
+            }
+        }
         return bytes
     }
 
     public func write(_ offset: UInt64, _ bytes: [UInt8]) {
-        guard !readOnly, offset + UInt64(bytes.count) <= size else { return }
-        try? handle.seek(toOffset: offset)
-        try? handle.write(contentsOf: Data(bytes))
+        guard !readOnly, offset <= size, UInt64(bytes.count) <= size - offset else { return }
+        bytes.withUnsafeBytes { buffer in
+            var done = 0
+            while done < bytes.count {
+                let n = pwrite(handle.fileDescriptor, buffer.baseAddress! + done, bytes.count - done, off_t(offset) + off_t(done))
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { break }
+                done += n
+            }
+        }
     }
 }
 

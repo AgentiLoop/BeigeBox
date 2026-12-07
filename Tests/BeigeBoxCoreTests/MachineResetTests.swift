@@ -86,4 +86,16 @@ final class MachineResetTests: XCTestCase {
         for _ in 0..<200 where machine.resetCount == 1 { try machine.run(64) }
         XCTAssertEqual(machine.resetCount, 2)
     }
+
+    /// Shut Down: Mac OS asks CUDA to switch the power off (packet 01 0A). Ignoring that request
+    /// left the guest running on into unmapped memory, which stopped the emulator (2026-12-06).
+    func testCudaPowerDownCommandSwitchesTheMachineOff() throws {
+        XCTAssertFalse(machine.poweredOff)
+        try send([1, 0x0A])
+        for _ in 0..<200 where !machine.poweredOff { try machine.run(64) }
+        XCTAssertTrue(machine.poweredOff, "CUDA power-down command did not switch the machine off")
+        let retired = machine.cpu.retired
+        try machine.run(10_000)
+        XCTAssertEqual(machine.cpu.retired, retired, "a machine that is off executed instructions")
+    }
 }

@@ -45,6 +45,7 @@ public final class Machine {
         video.clock = { [unowned self] in self.cpu.retired }
         video.instructionsPerFrame = UInt64(cuda.instructionsPerSecond / 60)
         cuda.onReset = { [unowned self] in self.resetRequested = true }
+        cuda.onPowerDown = { [unowned self] in self.poweredOff = true }
         // Sound output/input DMA (channels 8/9) stream 16-bit stereo frames at the codec's sample rate.
         let sound = heathrow.sound, instructionsPerSecond = Double(cuda.instructionsPerSecond)
         sound.onRateChange = { [unowned heathrow] rate in
@@ -95,6 +96,9 @@ public final class Machine {
     public var resetRequested = false
     /// System resets performed since power-on.
     public private(set) var resetCount = 0
+    /// Set when the guest asks CUDA to switch the power off (Shut Down). `run` executes
+    /// nothing more from then on: the machine is off.
+    public private(set) var poweredOff = false
 
     /// System reset, as when CUDA pulses the reset line: processor, bridge, Heathrow and its
     /// cells, video and the CUDA transaction return to their power-on state. RAM contents,
@@ -111,7 +115,7 @@ public final class Machine {
     /// Run up to `count` instructions; throws on emulator-level stops.
     public func run(_ count: Int, perInstruction: ((PowerPC750) -> Void)? = nil) throws {
         var remaining = count
-        while remaining > 0 {
+        while remaining > 0 && !poweredOff {
             let slice = min(remaining, 64)
             for _ in 0..<slice {
                 perInstruction?(cpu)

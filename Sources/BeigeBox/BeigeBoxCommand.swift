@@ -40,7 +40,8 @@ struct BeigeBoxCommand {
               --video-smoke-test  verify pixels, then show three frames and close automatically
             Sound: the live window plays the guest's sound output on the default output device and
             runs in real time while a sound plays. No sound input. ROMs are read-only.
-            Exit: 0 = budget exhausted (not boot success), 1 = input error, 2 = emulation stopped.
+            Shut Down in the guest switches the machine off: emulation ends and the live window quits.
+            Exit: 0 = budget exhausted (not boot success) or guest shut down, 1 = input error, 2 = emulation stopped.
             Video diagnostics: 0 = completed, 1 = unavailable GPU or diagnostic failure.
             """)
             return
@@ -137,6 +138,11 @@ struct BeigeBoxCommand {
                     do { try m.run(1_000_000) } catch {
                         shared.status = "STOP: \(error)"
                         log("STOP: \(error)\n\(m.diagnostics())\nDIAG \(m.cpu.m68kState)")
+                        break
+                    }
+                    if m.poweredOff {
+                        log("SHUTDOWN: guest switched the machine off (CUDA power-down command) after \(m.cpu.retired / 1_000_000)M instructions; quitting")
+                        shared.poweredOff = true
                         break
                     }
                     done += 1_000_000
@@ -377,11 +383,12 @@ struct BeigeBoxCommand {
             }
             if fast {
                 var done = 0
-                while done < steps { try machine.run(399_999); try machine.run(1, perInstruction: body); done += 400_000 }
+                while done < steps && !machine.poweredOff { try machine.run(399_999); try machine.run(1, perInstruction: body); done += 400_000 }
             } else {
                 try machine.run(steps, perInstruction: body)
             }
-            print("Instruction budget exhausted; this is not a successful OS boot.")
+            print(machine.poweredOff ? "SHUTDOWN: guest switched the machine off (CUDA power-down command) after \(cpu.retired) instructions."
+                  : "Instruction budget exhausted; this is not a successful OS boot.")
         } catch {
             print("STOP: \(error)")
             dumpRing()

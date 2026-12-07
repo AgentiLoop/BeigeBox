@@ -11,6 +11,8 @@ final class GuestFrame: @unchecked Sendable {
     private var frame: (width: Int, height: Int, pixels: [UInt8])?
     var status = "starting"
     var stop = false
+    /// Set by the emulation thread when the guest switched the machine off; the window then quits.
+    var poweredOff = false
     func publish(_ f: (width: Int, height: Int, pixels: [UInt8])?) { lock.lock(); frame = f; lock.unlock() }
     func latest() -> (width: Int, height: Int, pixels: [UInt8])? { lock.lock(); defer { lock.unlock() }; return frame }
 }
@@ -94,6 +96,11 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
+        if shared.poweredOff { // the guest's Shut Down switches the machine off: nothing left to show
+            self.view?.releaseInput()
+            NSApplication.shared.terminate(nil)
+            return
+        }
         let hint = self.view?.captured == true ? "Esc releases the mouse" : "click to capture mouse"
         window?.title = "BeigeBox — Power Macintosh G3 — \(shared.status) — \(hint)"
         guard let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,

@@ -2,6 +2,26 @@ import XCTest
 @testable import BeigeBoxCore
 
 final class BlockImageIOTests: XCTestCase {
+    func testReusedBufferClearsUnreadTailAndResizes() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data([1, 2, 3, 4, 5, 6, 7, 8]).write(to: url)
+        let image = try BlockImage(url: url, readOnly: true)
+        var buffer = [UInt8](repeating: 0xFF, count: 8)
+        image.read(0, 8, into: &buffer)
+        XCTAssertEqual(buffer, [1, 2, 3, 4, 5, 6, 7, 8])
+        image.read(6, 8, into: &buffer)
+        XCTAssertEqual(buffer, [7, 8, 0, 0, 0, 0, 0, 0])
+        image.read(UInt64.max, 8, into: &buffer)
+        XCTAssertEqual(buffer, [UInt8](repeating: 0, count: 8))
+        image.read(1, 3, into: &buffer)
+        XCTAssertEqual(buffer, [2, 3, 4])
+        image.read(0, 0, into: &buffer)
+        XCTAssertEqual(buffer, [])
+        image.read(7, 9, into: &buffer)
+        XCTAssertEqual(buffer, [8, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+
     func testPositionalReadsWritesAndZeroPadding() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -35,5 +55,15 @@ final class BlockImageIOTests: XCTestCase {
         let read = DispatchTime.now().uptimeNanoseconds
         XCTAssertEqual(checksum, 900000)
         print("Disk 10k sector writes: \(Double(written - start) / 1e6) ms; reads: \(Double(read - written) / 1e6) ms")
+        var buffer: [UInt8] = []
+        var reusedChecksum = 0
+        let reuseStart = DispatchTime.now().uptimeNanoseconds
+        for n in 0..<10000 {
+            image.read(UInt64(n % 2048 * 512), 512, into: &buffer)
+            reusedChecksum += Int(buffer[0])
+        }
+        let reuseEnd = DispatchTime.now().uptimeNanoseconds
+        XCTAssertEqual(reusedChecksum, checksum)
+        print("Disk 10k reused-buffer sector reads: \(Double(reuseEnd - reuseStart) / 1e6) ms")
     }
 }

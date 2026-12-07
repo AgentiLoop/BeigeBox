@@ -69,11 +69,10 @@ public final class Machine {
         mesh.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(12, asserted) }
         heathrow.dbdma[0].input = { [unowned mesh] n in mesh.dmaInput(n) }
         heathrow.dbdma[0].output = { [unowned mesh] bytes, _ in mesh.dmaOutput(bytes) }
-        // Ethernet: transmit on DBDMA channel 2, receive on channel 3, which raise
-        // Heathrow interrupts 2 and 3 through the channels' descriptor interrupts.
-        // The controller's own (STATUS) interrupt source number is not identified
-        // yet, so BMAC.onInterrupt is left unconnected rather than guessed.
+        // Heathrow Ethernet DMA channels 2/3 use interrupt sources 32/33;
+        // the controller's STATUS interrupt is source 42.
         let ethernet = heathrow.ethernet
+        ethernet.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(42, asserted) }
         heathrow.dbdma[2].output = { [unowned ethernet] bytes, last in ethernet.dmaOutput(bytes, last: last) }
         heathrow.dbdma[3].input = { [unowned ethernet] n in ethernet.dmaInput(n) }
         // BMacEnet::_resetChip selects S6 for receive branch/interrupt on end-of-frame.
@@ -152,7 +151,12 @@ public final class Machine {
             for (index, channel) in heathrow.dbdma.enumerated() where channel.status & 0x0400 != 0 {
                 channel.accrue(slice)
                 channel.run(bus: bus, budget: 1)
-                if channel.interruptRaised { channel.interruptRaised = false; heathrow.setInterrupt(index, true, edge: true); heathrow.setInterrupt(index, false) }
+                if channel.interruptRaised {
+                    channel.interruptRaised = false
+                    let source = index == 2 || index == 3 ? index + 30 : index
+                    heathrow.setInterrupt(source, true, edge: true)
+                    heathrow.setInterrupt(source, false)
+                }
             }
             updateInterrupts()
             if resetRequested { reset() }
@@ -183,8 +187,9 @@ public final class Machine {
             channel.run(bus: bus, budget: max(1, count / 64))
             if channel.interruptRaised {
                 channel.interruptRaised = false
-                heathrow.setInterrupt(index, true, edge: true)
-                heathrow.setInterrupt(index, false)
+                let source = index == 2 || index == 3 ? index + 30 : index
+                heathrow.setInterrupt(source, true, edge: true)
+                heathrow.setInterrupt(source, false)
             }
         }
         updateInterrupts()

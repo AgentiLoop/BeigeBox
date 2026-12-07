@@ -94,11 +94,8 @@ extension Heathrow: PCIMemoryTarget {
             }
             return value.byteSwapped
         case 0x14000..<0x14100 where width == 4 && offset & 0xF == 0:
-            // Sound codec (AWACS-family) block. Status: ready (bit 22) and
-            // codec revision in bits 15–12, as polled by the ROM at 0xFFF042DC.
-            // Codec control's busy bit (24) always reads clear: commands complete at once.
-            if offset == 0x14020 { return (0x0040_0000 | Self.codecRevision << 12).byteSwapped }
-            return soundRegisters[Int(offset - 0x14000) >> 4].byteSwapped & (offset == 0x14010 ? ~0x0000_0001 : ~0)
+            // Sound cell (SoundCodec.swift). The ROM polls its status at 0xFFF042DC.
+            return sound.read(slot: Int(offset - 0x14000) >> 4).byteSwapped
         case 0x16000..<0x18000 where width == 1 && offset & 0x1FF == 0:
             return try via.read(offset: (offset - 0x16000) >> 9, width: 1)
         case 0x13000..<0x13040 where width == 1 && offset & 0xF == 0:
@@ -179,7 +176,7 @@ extension Heathrow: PCIMemoryTarget {
             default: break // CommandPtrHi and data2ptr are unused on 32-bit Heathrow
             }
         case 0x14000..<0x14100 where width == 4 && offset & 0xF == 0:
-            soundRegisters[Int(offset - 0x14000) >> 4] = value.byteSwapped & (offset == 0x14010 ? ~0x0100_0000 : ~0)
+            sound.write(slot: Int(offset - 0x14000) >> 4, value.byteSwapped)
         case 0x16000..<0x18000 where width == 1 && offset & 0x1FF == 0:
             try via.write(offset: (offset - 0x16000) >> 9, width: 1, value: value)
         case 0x13000..<0x13040 where width == 1 && offset & 0xF == 0:

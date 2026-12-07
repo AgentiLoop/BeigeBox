@@ -45,8 +45,13 @@ public final class Machine {
         video.clock = { [unowned self] in self.cpu.retired }
         video.instructionsPerFrame = UInt64(cuda.instructionsPerSecond / 60)
         cuda.onReset = { [unowned self] in self.resetRequested = true }
-        // Sound output/input DMA (channels 8/9) stream at 44.1 kHz, 16-bit stereo.
-        for k in [8, 9] { heathrow.dbdma[k].bytesPerInstruction = 176_400 / Double(cuda.instructionsPerSecond) }
+        // Sound output/input DMA (channels 8/9) stream 16-bit stereo frames at the codec's sample rate.
+        let sound = heathrow.sound, instructionsPerSecond = Double(cuda.instructionsPerSecond)
+        sound.onRateChange = { [unowned heathrow] rate in
+            for k in [8, 9] { heathrow.dbdma[k].bytesPerInstruction = Double(rate * 4) / instructionsPerSecond }
+        }
+        sound.onRateChange?(sound.sampleRate)
+        heathrow.dbdma[8].output = { [unowned sound] bytes in sound.dmaOutput(bytes) }
         // Serial receive DMA (channels 5 and 7): nothing is connected to the ports, so no byte arrives.
         for k in [5, 7] { heathrow.dbdma[k].input = { _ in nil } }
         let mesh = heathrow.mesh

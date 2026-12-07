@@ -26,15 +26,14 @@ public final class Heathrow: MemoryMappedDevice {
     /// IDE channels at +0x20000 and +0x21000 (Heathrow interrupts 13 and 14).
     public let ide = [ATAChannel(), ATAChannel()]
     public internal(set) var nvram = [UInt8](repeating: 0, count: 8192)
-    var soundRegisters = [UInt32](repeating: 0, count: 16)
+    /// Sound cell and codec at +0x14000; its output stream is DBDMA channel 8.
+    public let sound = SoundCodec()
     public let scc = SCC85C30()
     public let mesh = MESH()
     var scratch: [UInt32: UInt32] = [:]
     /// Accesses to not-yet-modeled sub-devices, keyed by 4 KiB block offset.
     public internal(set) var unmodeledAccesses: [UInt32: Int] = [:]
     var unmodeledDetail: [UInt32: Int] = [:]
-    /// Sound codec revision reported in the status register (model choice).
-    static let codecRevision: UInt32 = 3
 
 
     /// Hard reset: PCI configuration, the interrupt controller, feature control and every
@@ -47,7 +46,7 @@ public final class Heathrow: MemoryMappedDevice {
         interruptEvents = [0, 0]; interruptEnables = [0, 0]; interruptLevels = [0, 0]
         outputLatch = false; previousActive = [0, 0]
         featureControl = [0, 0, 0, 0]
-        soundRegisters = [UInt32](repeating: 0, count: 16)
+        sound.reset()
         scratch = [:]
     }
 

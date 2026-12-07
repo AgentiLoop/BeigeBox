@@ -38,7 +38,8 @@ struct BeigeBoxCommand {
               --video-test        open labeled Metal test pattern; close window or Command-Q to exit
               --video-self-test   verify GPU-rendered pixels without opening a window
               --video-smoke-test  verify pixels, then show three frames and close automatically
-            No Mac OS boot, disk, guest display, or audio support yet. ROMs are read-only.
+            Sound: the live window plays the guest's sound output on the default output device and
+            runs in real time while a sound plays. No sound input. ROMs are read-only.
             Exit: 0 = budget exhausted (not boot success), 1 = input error, 2 = emulation stopped.
             Video diagnostics: 0 = completed, 1 = unavailable GPU or diagnostic failure.
             """)
@@ -120,22 +121,25 @@ struct BeigeBoxCommand {
             let shared = GuestFrame()
             let box = MachineBox(machine)
             let budget = steps
+            let audio = AudioOutput()
+            machine.heathrow.sound.output = { samples, rate in audio.play(samples, rate: rate) }
             Thread.detachNewThread {
                 let m = box.machine
                 var done = 0
                 // Health log: one line per 100M instructions. A guest whose 60 Hz Ticks stopped, or
                 // whose sampled PC never left one 256-byte page, is flagged "LOOP?" with diagnostics.
                 var lastTicks: UInt32 = 0, pages: [UInt32: Int] = [:], flagged = false, resets = 0
-                var reportedFailures = 0
+                var reportedFailures = 0, reportedFrames = 0
                 func log(_ text: String) { print("[\(Date())] \(text)"); fflush(stdout) }
+                audio.log = { log($0) }
                 log("START live display, budget \(budget) instructions")
                 while done < budget && !shared.stop {
-                    do { try m.run(2_000_000) } catch {
+                    do { try m.run(1_000_000) } catch {
                         shared.status = "STOP: \(error)"
                         log("STOP: \(error)\n\(m.diagnostics())\nDIAG \(m.cpu.m68kState)")
                         break
                     }
-                    done += 2_000_000
+                    done += 1_000_000
                     if m.resetCount != resets { resets = m.resetCount; lastTicks = 0; log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far") }
                     shared.publish(m.video.snapshot())
                     shared.status = "\(m.cpu.retired / 1_000_000)M instructions"
@@ -145,6 +149,10 @@ struct BeigeBoxCommand {
                         let failures = m.heathrow.mesh.failedCommands
                         for failure in failures[reportedFailures...] { log("SCSI command failed (the guest sees a drive error): \(failure)") }
                         reportedFailures = failures.count
+                        if m.heathrow.sound.framesPlayed != reportedFrames {
+                            reportedFrames = m.heathrow.sound.framesPlayed
+                            log("SOUND: guest played \(reportedFrames) frames so far at \(m.heathrow.sound.sampleRate) Hz; \(audio.report)")
+                        }
                         let ticks = (try? m.bus.read(0x16A)) ?? 0
                         let top = pages.sorted { $0.value > $1.value }.prefix(3).map { "\(hex($0.key)):\($0.value)" }.joined(separator: " ")
                         let ide = m.heathrow.ide[0].commandCounts.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " ")
@@ -226,6 +234,22 @@ struct BeigeBoxCommand {
                 if pendingLines.utf8.count > 60_000 { atiLog.write(Data(pendingLines.utf8)); pendingLines = "" }
             }
         }
+        // BEIGEBOX_SOUND_WAV=PATH: what the guest plays, as a 16-bit stereo WAV file.
+        // BEIGEBOX_SOUND_LOG=1: print sound register writes and every block of frames played.
+        // BEIGEBOX_SOUND_PLAY=1: play it on the host as the live window does (which holds emulation
+        // to real time while a sound runs) and report what reached the host mixer.
+        let soundFile = ProcessInfo.processInfo.environment["BEIGEBOX_SOUND_WAV"].flatMap { WAVFile(path: $0) }
+        let soundLog = ProcessInfo.processInfo.environment["BEIGEBOX_SOUND_LOG"] != nil
+        let soundPlay = ProcessInfo.processInfo.environment["BEIGEBOX_SOUND_PLAY"] != nil ? AudioOutput() : nil
+        soundPlay?.measureMixer()
+        if soundLog { machine.heathrow.sound.trace = { print("SOUND[\(cpu.retired)] \($0)") } }
+        if soundFile != nil || soundLog || soundPlay != nil {
+            machine.heathrow.sound.output = { samples, rate in
+                if soundLog { print("SOUND[\(cpu.retired)] \(samples.count / 2) frames at \(rate) Hz, peak \(samples.map { abs(Int($0)) }.max() ?? 0)") }
+                soundFile?.append(samples, rate: rate)
+                soundPlay?.play(samples, rate: rate)
+            }
+        }
         let sampleFrom = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SAMPLE_FROM"] ?? "") ?? .max
         let scriptAt = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT_AT"] ?? "") ?? .max // TEMP-SCRIPT
         let script = ((try? String(contentsOfFile: ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT"] ?? "", encoding: .utf8)) ?? "").split(separator: "\n").map { $0.split(separator: " ").map(String.init) }.filter { !$0.isEmpty }
@@ -244,6 +268,8 @@ struct BeigeBoxCommand {
             }
         }
         let dumpDiag = {
+            soundFile?.close()
+            if let soundPlay { usleep(400_000); print("DIAG " + soundPlay.report) }
             print(machine.diagnostics())
             print("DIAG " + cpu.m68kState)
             if let spec = ProcessInfo.processInfo.environment["BEIGEBOX_DUMP"] {

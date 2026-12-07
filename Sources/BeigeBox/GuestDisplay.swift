@@ -146,13 +146,23 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     /// Draw one host frame: hand the GPU the card's video memory, the CRTC registers and
     /// the colour table. The processor touches no pixels here.
     func draw(in view: MTKView) {
-        guard let state = shared.take().state, state.width > 0,
-              let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
+        let state = shared.take().state
+        guard let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
               let command = scanout.queue.makeCommandBuffer() else { return }
-        let size = CGSize(width: state.width, height: state.height)
-        if size != shownSize { shownSize = size; self.view?.guestSize = size; takeShape(of: size) }
-        scanout.encode(state, pass: pass, command: command,
-                       width: drawable.texture.width, height: drawable.texture.height)
+        if let state, state.width > 0 {
+            let size = CGSize(width: state.width, height: state.height)
+            if size != shownSize { shownSize = size; self.view?.guestSize = size; takeShape(of: size) }
+            scanout.encode(state, pass: pass, command: command,
+                           width: drawable.texture.width, height: drawable.texture.height)
+        } else {
+            // A disabled CRTC still needs a presented frame: returning here retains the
+            // previous desktop throughout reset, until the ROM enables video again.
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            pass.colorAttachments[0].clearColor = view.clearColor
+            guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+            encoder.endEncoding()
+        }
         command.present(drawable)
         command.commit()
     }

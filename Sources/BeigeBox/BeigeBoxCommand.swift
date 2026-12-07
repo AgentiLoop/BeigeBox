@@ -211,13 +211,13 @@ struct BeigeBoxCommand {
                 var reportedFailures = 0, reportedFrames = 0, hdScanned = 0
                 func log(_ text: String) { print("[\(Date())] \(text)"); fflush(stdout) }
                 audio.log = { log($0) }
-                // Idle frames can skip polling work; active frames use a bounded duty budget.
-                // Disk transfers get a larger budget and cannot be mistaken for idle merely
-                // because their PIO loop writes only a small set of memory pages.
+                // Disk transfers cannot be mistaken for idle merely because their PIO
+                // loop writes only a small set of memory pages. All work, including idle
+                // device advancement, is paced before input can wake a resting frame.
                 // BEIGEBOX_IDLE=1...60 sets the deepest resting divisor (1 disables deep
                 // rest); BEIGEBOX_TURBO=1 disables both deep rest and the active duty budget.
                 let frame = m.cuda.instructionsPerSecond / 60
-                let turbo = ProcessInfo.processInfo.environment["BEIGEBOX_TURBO"] != nil
+                let turbo = ProcessInfo.processInfo.environment["BEIGEBOX_TURBO"] == "1"
                 let deepest = max(1, min(60, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE"] ?? "") ?? 48))
                 // The running Mac OS 8.5 event loop touches 19–22 write buckets per part.
                 let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
@@ -229,7 +229,7 @@ struct BeigeBoxCommand {
                 // Calibrate execution throughput before sleeping; rest advances device time
                 // at that rate. Active pacing itself never skips guest instructions.
                 var speed = Double(m.cuda.instructionsPerSecond), measured = ProcessInfo.processInfo.systemUptime
-                log("START live display, budget \(budget) instructions, \(turbo ? "full speed" : "50% active / 75% disk host duty budgets")"
+                log("START live display, budget \(budget) instructions, \(turbo ? "full speed" : "25% active / 35% disk host duty budgets")"
                     + (turbo || deepest == 1 ? ", no deep rest" : ", resting to 1/\(deepest) speed while it waits"))
                 while done < budget && !shared.stop {
                     let started = ProcessInfo.processInfo.systemUptime
@@ -271,6 +271,14 @@ struct BeigeBoxCommand {
                             m.bus.forgetWrittenPages()
                             m.forgetPath()
                             try m.run(instructions / 8 + (part == 0 ? instructions % 8 : 0))
+                            if m.resetCount != resets {
+                                resets = m.resetCount
+                                lastTicks = 0
+                                idleFrames = 0
+                                diskActiveUntil = 0
+                                shared.publish(m.video.displayState(), drew: true)
+                                log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far")
+                            }
                             narrowest = min(narrowest, m.bus.writtenPages.nonzeroBitCount)
                             paths.insert(m.path)
                             if m.cpu.pc & ~0xFFF != page { page = m.cpu.pc & ~0xFFF; pageChanges += 1 }
@@ -288,28 +296,32 @@ struct BeigeBoxCommand {
                         || m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
                             &+ UInt64(m.heathrow.mesh.cdbCount) != commands
                         || m.heathrow.ide.contains { $0.read(register: 22, width: 1) & 0x88 != 0 }
-                    if share > 1 && !diskWorking {
-                        m.idle(step - instructions)
-                        // Deep rest wakes twelve times a second, or immediately on input.
+                    let resting = share > 1 && !diskWorking
+                    if resting { m.idle(step - instructions) }
+                    else if share == 1 {
+                        let elapsed = uptime - started
+                        if elapsed > 0.001 {
+                            speed = max(min(500_000_000, Double(instructions) / elapsed), speed * 0.999)
+                            calibrated = true
+                        }
+                    }
+                    // Present reset/video changes before sleeping, not one budget later.
+                    shared.publish(m.video.displayState(), drew: drew)
+                    // Charge both execution and device work. Input can interrupt extra idle
+                    // rest, but never this budget; only explicit turbo bypasses the limit.
+                    if !turbo {
+                        let elapsed = ProcessInfo.processInfo.systemUptime - started
+                        let duty = diskWorking ? 0.35 : 0.25
+                        let deadline = started + elapsed / duty
+                        let wait = deadline - ProcessInfo.processInfo.systemUptime
+                        if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+                    }
+                    if resting {
                         let period = share >= deepest ? 1.0 / 12 : 1.0 / 60
                         restUntil = max(restUntil, uptime - 0.005) + period
                         let wait = restUntil - ProcessInfo.processInfo.systemUptime
                         if wait > 0.001 { shared.rest(upTo: wait) }
                     } else {
-                        let elapsed = uptime - started
-                        if share == 1 && elapsed > 0.001 {
-                            speed = max(min(500_000_000, Double(instructions) / elapsed), speed * 0.999)
-                            calibrated = true
-                        }
-                        // Like MacXT's deadline pacing, subtract time already spent on work
-                        // before sleeping. Disk work gets 75% duty, other active work 50%.
-                        // Recheck after execution so a new command never incurs deep sleep.
-                        if !turbo {
-                            let duty = diskWorking ? 0.75 : 0.5
-                            let deadline = started + elapsed / duty
-                            let wait = deadline - ProcessInfo.processInfo.systemUptime
-                            if wait > 0 { Thread.sleep(forTimeInterval: wait) }
-                        }
                         restUntil = ProcessInfo.processInfo.systemUptime
                     }
                     if m.poweredOff {
@@ -322,8 +334,7 @@ struct BeigeBoxCommand {
                         hdScanned = done
                         for line in DisplayModePatch.patch(ram: m.bus.ramPointer, size: m.bus.ramSize) { log("HD MODE \(line)") }
                     }
-                    if m.resetCount != resets { resets = m.resetCount; lastTicks = 0; log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far") }
-                    shared.publish(m.video.displayState(), drew: drew)
+
                     shared.status = "\(m.cpu.retired / 1_000_000)M instructions"
                     let c = m.cpu
                     pages[(c.pc >> 24 == 0x68 ? c.gpr[24] : c.pc) & ~0xFF, default: 0] += 1

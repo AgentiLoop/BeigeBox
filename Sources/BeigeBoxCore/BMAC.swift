@@ -33,7 +33,7 @@ public final class BMAC {
     static let rxMACEnable: UInt32 = 0x0001, rxPromiscEnable: UInt32 = 0x0040
     static let rxGroupPromisc: UInt32 = 0x0400, rxRejectOwnPackets: UInt32 = 0x0200
     static let frameReceived: UInt32 = 0x0000_0001, frameSent: UInt32 = 0x0000_0100
-    /// XCVRIF bit 8: a transceiver reports a live link. Apple's OS X driver reads it
+    /// XCVRIF bit 8 is active-low: zero reports a live link. Apple's OS X driver reads it
     /// here when there is no MII PHY to ask (AppleBMacEthernet BMacEnet.cpp:921).
     static let linkStatus: UInt32 = 0x0100
     /// CHIPID of the controller in a Heathrow machine. Apple's driver names the
@@ -128,7 +128,7 @@ public final class BMAC {
             contents = (contents & ~0x4) | (eepromOut ? 0x4 : 0)
         case Self.xcvrif:
             // A link is live exactly while a host link is attached.
-            contents = (contents & ~Self.linkStatus) | (link == nil ? 0 : Self.linkStatus)
+            contents = (contents & ~Self.linkStatus) | (link == nil ? Self.linkStatus : 0)
         default: break
         }
         var value: UInt32 = 0
@@ -218,6 +218,7 @@ public final class BMAC {
         // The transmitter pads a short frame to the 60-byte minimum and appends
         // the frame check sequence; the host link carries frames without it.
         if frame.count < 60 { frame += [UInt8](repeating: 0, count: 60 - frame.count) }
+        trace?("TX \(frame.count) " + frame.map { String(format: "%02x", $0) }.joined())
         link?.send(frame)
         framesSent += 1
         events |= Self.frameSent
@@ -231,6 +232,7 @@ public final class BMAC {
     public func poll() {
         guard let link else { return }
         while let frame = link.receive() {
+            trace?("RX \(frame.count) " + frame.map { String(format: "%02x", $0) }.joined())
             guard accepts(frame) else { framesFiltered += 1; continue }
             receiveQueue.append(frame)
             if receiveQueue.count > Self.receiveQueueLimit {

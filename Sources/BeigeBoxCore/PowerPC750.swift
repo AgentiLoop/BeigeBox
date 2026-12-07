@@ -29,8 +29,14 @@ public final class PowerPC750 {
     public var ctr: UInt32 = 0
     public var fpscr: UInt32 = 0
     public var msr: UInt32 = 0x40 {
-        didSet { if (oldValue ^ msr) & (Self.msrPR | Self.msrIR | Self.msrDR) != 0 { flushTLB() } }
+        didSet {
+            if (oldValue ^ msr) & (Self.msrPR | Self.msrIR | Self.msrDR) != 0 { flushTLB() }
+            if msr & Self.msrPOW != 0 && oldValue & Self.msrPOW == 0 { dozeCount &+= 1 }
+        }
     }
+    /// Times the guest has set MSR[POW] to stop the processor until the next interrupt
+    /// (MPCFPE32B 2.3.1). A guest that does this while idle is telling the host it may rest.
+    public private(set) var dozeCount: UInt64 = 0
     public var timeBase: UInt64 = 0
     public var decrementer: UInt32 = 0xFFFF_FFFF
     public internal(set) var retired: UInt64 = 0
@@ -156,6 +162,23 @@ public final class PowerPC750 {
         let before = decrementer
         decrementer &-= 1
         if before & 0x8000_0000 == 0 && decrementer & 0x8000_0000 != 0 { decrementerPending = true }
+    }
+
+    /// Let the time of `count` instructions pass without executing any: the time base and
+    /// the decrementer advance as they would have (MPCFPE32B 2.2.1 — they count time, not
+    /// work). The live window uses this while the guest is only polling, so that running
+    /// fewer instructions does not slow the guest's clock.
+    public func skipTime(_ count: Int) {
+        guard count > 0 else { return }
+        retired &+= UInt64(count)
+        let phase = UInt64(tbPhase) + UInt64(count), divider = UInt64(timeBaseDivider)
+        let ticks = phase / divider
+        tbPhase = UInt32(phase % divider)
+        guard ticks > 0 else { return }
+        timeBase &+= ticks
+        let before = decrementer, after = before &- UInt32(truncatingIfNeeded: ticks)
+        if before & 0x8000_0000 == 0 && (ticks > UInt64(before) || after & 0x8000_0000 != 0) { decrementerPending = true }
+        decrementer = after
     }
 
     /// MPCFPE32B section 6.4: save state, enter supervisor real mode at the vector.

@@ -85,3 +85,25 @@ extension ATIRage {
         return e
     }
 }
+
+/// What the CRTC is showing: where the picture is in video memory, how its pixels are
+/// stored, the colour table and the hardware cursor. It is everything a renderer needs
+/// besides video memory itself, so the live window can hand video memory to the GPU and
+/// convert nothing on the processor (ATIRage.displayState(), GuestDisplay.swift).
+public struct DisplayState: Sendable, Equatable {
+    public var width = 0, height = 0
+    /// CRTC_GEN_CNTL's pixel format: 1 = 4, 2 = 8, 3 = 15, 4 = 16, 5 = 24, 6 = 32 bits a pixel.
+    public var depth = 0
+    /// First byte of the picture, and the distance between rows, in bytes.
+    public var start = 0, pitch = 0
+    public var dacMask: UInt8 = 0xFF
+    /// False while the DAC holds six-bit colour values, which are scaled to eight.
+    public var eightBitDAC = true
+    public var palette = [UInt8](repeating: 0, count: 768)
+    public var cursorVisible = false
+    public var cursorBase = 0, cursorLeft = 0, cursorTop = 0, cursorSkipX = 0, cursorSkipY = 0
+    /// CUR_CLR0/CUR_CLR1: red in bits 31–24, green in 23–16, blue in 15–8.
+    public var cursorColor0: UInt32 = 0, cursorColor1: UInt32 = 0
+
+    public init() {}
+}

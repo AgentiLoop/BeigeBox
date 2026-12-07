@@ -6,15 +6,26 @@ import BeigeBoxCore
 /// Live guest display: runs the Machine on a background thread and presents
 /// the emulated ATI Rage CRTC image in a Metal window (nearest-neighbour,
 /// aspect-preserving). Closing the window or Command-Q stops emulation.
+///
+/// Nothing about the picture is computed on the processor: the window maps the card's
+/// video memory as a Metal buffer, and the fragment shader does the colour-table lookup,
+/// the 15/16/24/32-bit unpacking and the hardware cursor for each pixel it draws. The
+/// emulation thread only publishes `DisplayState` — where the picture is and what the
+/// palette and cursor registers say — once a guest frame.
 final class GuestFrame: @unchecked Sendable {
     private let lock = NSLock()
-    private var frame: (width: Int, height: Int, pixels: [UInt8])?
+    private var state: DisplayState?
     var status = "starting"
     var stop = false
     /// Set by the emulation thread when the guest switched the machine off; the window then quits.
     var poweredOff = false
-    func publish(_ f: (width: Int, height: Int, pixels: [UInt8])?) { lock.lock(); frame = f; lock.unlock() }
-    func latest() -> (width: Int, height: Int, pixels: [UInt8])? { lock.lock(); defer { lock.unlock() }; return frame }
+    /// Counts keys and mouse movements handed to the guest. The emulation thread watches it:
+    /// a guest whose user is doing something is never throttled as idle.
+    private var inputs: UInt64 = 0
+    func publish(_ s: DisplayState?) { lock.lock(); state = s; lock.unlock() }
+    func latest() -> DisplayState? { lock.lock(); defer { lock.unlock() }; return state }
+    func noteInput() { lock.lock(); inputs &+= 1; lock.unlock() }
+    var inputCount: UInt64 { lock.lock(); defer { lock.unlock() }; return inputs }
 }
 
 @MainActor
@@ -22,31 +33,93 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
-    private var texture: MTLTexture?
+    /// The card's video memory, as the GPU sees it: one buffer over the emulation's own
+    /// pages, so a frame costs no copy. The guest may write while the GPU reads, which is
+    /// what a real card's display does too.
+    private let vram: MTLBuffer
     private let shared: GuestFrame
     private var window: NSWindow?
     private var view: GuestView?
+    private var shownSize = CGSize.zero
+    private var title = ""
     /// Receives host keyboard and mouse input (the machine's CUDA/ADB controller).
     var input: Cuda?
 
-    init(device: MTLDevice, shared: GuestFrame) throws {
+    init(device: MTLDevice, shared: GuestFrame, video: ATIRage) throws {
         self.device = device
         self.shared = shared
         guard let queue = device.makeCommandQueue() else { throw EmulationError.configuration("No Metal command queue") }
         self.queue = queue
+        guard let vram = device.makeBuffer(bytesNoCopy: UnsafeMutableRawPointer(video.vram), length: ATIRage.vramSize,
+                                           options: .storageModeShared, deallocator: nil) else {
+            throw EmulationError.configuration("No Metal buffer over the card's video memory")
+        }
+        self.vram = vram
         let source = """
         #include <metal_stdlib>
         using namespace metal;
         struct V { float4 position [[position]]; float2 uv; };
+        // The CRTC and cursor registers the emulation publishes once a frame.
+        struct Screen {
+            uint width, height, depth, start, pitch, dacMask, eightBitDAC;
+            uint cursorVisible, cursorBase, cursorLeft, cursorTop, cursorSkipX, cursorSkipY;
+            uint cursorColor0, cursorColor1;
+        };
         vertex V guestVertex(uint id [[vertex_id]]) {
             float2 p[4] = { float2(-1,-1), float2(1,-1), float2(-1,1), float2(1,1) };
             V v; v.position = float4(p[id], 0, 1); v.uv = float2((p[id].x + 1) / 2, (1 - p[id].y) / 2); return v;
         }
-        fragment float4 guestFragment(V in [[stage_in]], texture2d<float> image [[texture(0)]]) {
-            constexpr sampler s(filter::nearest, address::clamp_to_edge);
-            return image.sample(s, in.uv);
+        static inline uint load(const device uchar *vram, uint address) {
+            return vram[min(address, uint(VRAMSIZE) - 1)];
         }
-        """
+        // Six bits of colour per gun sit in the top of each byte of the table unless the
+        // DAC is in eight-bit mode (DAC_CNTL bit 8).
+        static inline float3 colour(uchar r, uchar g, uchar b, uint eightBit) {
+            float3 c = float3(r, g, b) / 255.0;
+            return eightBit != 0 ? c : min(float3(1.0), c * (255.0 / 63.0));
+        }
+        fragment float4 guestFragment(V in [[stage_in]],
+                                      const device uchar *vram [[buffer(0)]],
+                                      constant Screen &s [[buffer(1)]],
+                                      constant uchar *palette [[buffer(2)]]) {
+            uint x = min(uint(in.uv.x * float(s.width)), s.width - 1);
+            uint y = min(uint(in.uv.y * float(s.height)), s.height - 1);
+            uint row = s.start + y * s.pitch;
+            float3 c = float3(0.0);
+            if (s.depth == 1) {                       // 4 bits a pixel, high nibble first
+                uint byte = load(vram, row + x / 2);
+                uint index = ((x & 1) == 0 ? byte >> 4 : byte & 15) * 3;
+                c = colour(palette[index], palette[index + 1], palette[index + 2], s.eightBitDAC);
+            } else if (s.depth == 2) {                // 8 bits a pixel through the colour table
+                uint index = (load(vram, row + x) & s.dacMask) * 3;
+                c = colour(palette[index], palette[index + 1], palette[index + 2], s.eightBitDAC);
+            } else if (s.depth == 3 || s.depth == 4) { // 5-5-5 and 5-6-5, little-endian
+                uint p = load(vram, row + x * 2) | (load(vram, row + x * 2 + 1) << 8);
+                if (s.depth == 3) c = float3((p >> 10) & 31, (p >> 5) & 31, p & 31) / 31.0;
+                else c = float3((p >> 11) & 31, ((p >> 5) & 63) / 2.0, p & 31) / 31.0;
+            } else if (s.depth == 5) {                // 24 bits a pixel, blue first
+                uint a = row + x * 3;
+                c = float3(load(vram, a + 2), load(vram, a + 1), load(vram, a)) / 255.0;
+            } else {                                  // 32 bits a pixel, blue first
+                uint a = row + x * 4;
+                c = float3(load(vram, a + 2), load(vram, a + 1), load(vram, a)) / 255.0;
+            }
+            // The 64 × 64 cursor: two bits a pixel, 16 bytes a row, leftmost pixel in the
+            // low bits. 0 and 1 are its two colours, 2 is transparent, 3 inverts the screen.
+            if (s.cursorVisible != 0 && x >= s.cursorLeft && y >= s.cursorTop) {
+                uint column = x - s.cursorLeft + s.cursorSkipX, line = y - s.cursorTop + s.cursorSkipY;
+                if (column < 64 && line < 64) {
+                    uint code = (load(vram, s.cursorBase + line * 16 + column / 4) >> ((column & 3) * 2)) & 3;
+                    if (code == 3) c = float3(1.0) - c;
+                    else if (code != 2) {
+                        uint k = code == 0 ? s.cursorColor0 : s.cursorColor1;
+                        c = float3((k >> 24) & 255, (k >> 16) & 255, (k >> 8) & 255) / 255.0;
+                    }
+                }
+            }
+            return float4(c, 1.0);
+        }
+        """.replacingOccurrences(of: "VRAMSIZE", with: "\(ATIRage.vramSize)")
         let library = try device.makeLibrary(source: source, options: nil)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "guestVertex")
@@ -66,11 +139,11 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         window.title = "BeigeBox — Power Macintosh G3"
         window.contentAspectRatio = NSSize(width: 4, height: 3)
         let view = GuestView(frame: window.contentView!.bounds, device: device)
-        view.onKey = { [weak self] code, down in self?.input?.key(code, down: down) }
-        view.onMouse = { [weak self] dx, dy, button in self?.input?.mouse(dx: dx, dy: dy, button: button) }
+        view.onKey = { [weak self] code, down in self?.shared.noteInput(); self?.input?.key(code, down: down) }
+        view.onMouse = { [weak self] dx, dy, button in self?.shared.noteInput(); self?.input?.mouse(dx: dx, dy: dy, button: button) }
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        view.preferredFramesPerSecond = 30
+        view.preferredFramesPerSecond = 60
         view.delegate = self
         view.autoresizingMask = [.width, .height]
         window.contentView = view
@@ -95,6 +168,8 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
+    /// Draw one host frame: hand the GPU the card's video memory, the CRTC registers and
+    /// the colour table. The processor touches no pixels here.
     func draw(in view: MTKView) {
         if shared.poweredOff { // the guest's Shut Down switches the machine off: nothing left to show
             self.view?.releaseInput()
@@ -102,28 +177,24 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
             return
         }
         let hint = self.view?.captured == true ? "Esc releases the mouse" : "click to capture mouse"
-        window?.title = "BeigeBox — Power Macintosh G3 — \(shared.status) — \(hint)"
-        guard let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
+        let title = "BeigeBox — Power Macintosh G3 — \(shared.status) — \(hint)"
+        if title != self.title { self.title = title; window?.title = title }
+        guard let state = shared.latest(), state.width > 0,
+              let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
               let command = queue.makeCommandBuffer() else { return }
-        if let frame = shared.latest() {
-            self.view?.guestSize = CGSize(width: frame.width, height: frame.height)
-            if texture?.width != frame.width || texture?.height != frame.height {
-                let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: frame.width,
-                                                                 height: frame.height, mipmapped: false)
-                texture = device.makeTexture(descriptor: d)
-                takeShape(of: frame)
-            }
-            frame.pixels.withUnsafeBytes {
-                texture?.replace(region: MTLRegionMake2D(0, 0, frame.width, frame.height), mipmapLevel: 0,
-                                 withBytes: $0.baseAddress!, bytesPerRow: frame.width * 4)
-            }
-        }
+        let size = CGSize(width: state.width, height: state.height)
+        if size != shownSize { shownSize = size; self.view?.guestSize = size; takeShape(of: size) }
+        var screen = [UInt32(state.width), UInt32(state.height), UInt32(state.depth), UInt32(state.start),
+                      UInt32(state.pitch), UInt32(state.dacMask), state.eightBitDAC ? 1 : 0,
+                      state.cursorVisible ? 1 : 0, UInt32(state.cursorBase), UInt32(state.cursorLeft),
+                      UInt32(state.cursorTop), UInt32(state.cursorSkipX), UInt32(state.cursorSkipY),
+                      state.cursorColor0, state.cursorColor1]
         if let encoder = command.makeRenderCommandEncoder(descriptor: pass) {
-            if let texture {
-                encoder.setRenderPipelineState(pipeline)
-                encoder.setFragmentTexture(texture, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            }
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setFragmentBuffer(vram, offset: 0, index: 0)
+            encoder.setFragmentBytes(&screen, length: screen.count * 4, index: 1)
+            encoder.setFragmentBytes(state.palette, length: state.palette.count, index: 2)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             encoder.endEncoding()
         }
         command.present(drawable)
@@ -133,9 +204,8 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     /// Give the window the shape of a guest screen the picture is stretched over: its
     /// aspect ratio (640×480 and 1600×1200 are 4:3, 1280×1024 is 5:4) and a size that
     /// still fits on the host screen, so that a change to 1600×1200 is not shown squashed.
-    private func takeShape(of frame: (width: Int, height: Int, pixels: [UInt8])) {
+    private func takeShape(of guest: CGSize) {
         guard let window else { return }
-        let guest = NSSize(width: frame.width, height: frame.height)
         window.contentAspectRatio = guest
         let room = window.screen?.visibleFrame.size ?? guest
         let scale = min(1, min(room.width / guest.width, room.height / guest.height))

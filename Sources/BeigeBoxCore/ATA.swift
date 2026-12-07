@@ -111,6 +111,9 @@ public final class ATAChannel {
     public var timing: UInt32 = 0
     /// Commands received, by opcode (diagnostics only).
     public private(set) var commandCounts: [UInt8: Int] = [:]
+    /// Commands accepted, in all. The live window watches it: a guest reading or writing a
+    /// drive is working, however little it is drawing.
+    public private(set) var commandTotal: UInt64 = 0
 
     public init() {}
 
@@ -237,6 +240,7 @@ public final class ATAChannel {
     private func command(_ op: UInt8) {
         guard let d = device else { return }
         commandCounts[op, default: 0] += 1
+        commandTotal &+= 1
         completing = nil
         error = 0
         if d.kind == .cdrom && ![0xA0, 0xA1, 0x08, 0x90, 0xEF, 0xE5, 0x00].contains(op) {

@@ -20,6 +20,9 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     /// 7.9 MiB. The last 2 KiB are hidden behind the register blocks. The firmware sizes the
     /// memory by testing it (MEM_CNTL settles at 0xBB here, at 0xB7 with 4 MiB: trace of 2026-12-07).
     public static let vramSize = 8 * 1024 * 1024
+    /// Page-aligned, so that Metal can map it as a buffer the GPU reads the picture from
+    /// without the processor copying or converting anything (GuestDisplay.swift).
+    public static let vramAlignment = 16 * 1024
     public let vram: UnsafeMutablePointer<UInt8>
     var registers = [UInt32](repeating: 0, count: 256)
     var pll = [UInt8](repeating: 0, count: 64)
@@ -90,12 +93,16 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     var hostTransfer: Rectangle?
     public internal(set) var rectangleCount = 0
     public internal(set) var unsupportedDraws: [String: Int] = [:]
+    /// Writes into video memory from the processor. With `rectangleCount` it tells a guest
+    /// that is drawing from one that is only polling, which is what the live window throttles.
+    public internal(set) var drawCount: UInt64 = 0
     /// Instruction counter supplied by the machine for raster timing.
     public var clock: () -> UInt64 = { 0 }
     public var instructionsPerFrame: UInt64 = 2_000_000
 
     public init() {
-        vram = .allocate(capacity: Self.vramSize)
+        vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: Self.vramAlignment)
+            .bindMemory(to: UInt8.self, capacity: Self.vramSize)
         vram.initialize(repeating: 0, count: Self.vramSize)
         reset()
     }
@@ -219,6 +226,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             return
         }
         let swap = bigEndian ? frameBufferSwap : 0
+        drawCount &+= 1
         for k in 0..<width {
             let byteAddress = (local + k) ^ swap
             if byteAddress < Self.vramSize { vram[byteAddress] = UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF) }
@@ -363,15 +371,39 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     public var displayHeight: Int { Int((registers[2] >> 16) & 0x7FF) + 1 }
     public var bitsPerPixel: Int { [0, 4, 8, 16, 16, 24, 32, 0][Int((generalControl >> 8) & 7)] }
 
-    /// Render the current CRTC image as BGRA8. Returns nil when the CRTC is off.
-    public func snapshot() -> (width: Int, height: Int, pixels: [UInt8])? {
+    /// What the CRTC is showing, for a renderer that reads video memory itself
+    /// (ATIRage+Display.swift). Returns nil when the CRTC is off or not set up.
+    public func displayState() -> DisplayState? {
         guard displayEnabled else { return nil }
-        let width = displayWidth, height = displayHeight, depth = Int((generalControl >> 8) & 7)
+        let width = displayWidth, height = displayHeight
         guard (64...2048).contains(width), (64...2048).contains(height), bitsPerPixel != 0 else { return nil }
-        let offPitch = registers[0x14 / 4]
-        let start = Int(offPitch & 0xF_FFFF) * 8
-        let pitchBytes = Int(offPitch >> 22) * 8 * bitsPerPixel / 8
-        let eightBit = registers[0xC4 / 4] & 0x100 != 0
+        let offPitch = registers[0x14 / 4], position = registers[0x6C / 4], offset = registers[0x70 / 4]
+        var state = DisplayState()
+        state.width = width
+        state.height = height
+        state.depth = Int((generalControl >> 8) & 7)
+        state.start = Int(offPitch & 0xF_FFFF) * 8
+        state.pitch = Int(offPitch >> 22) * 8 * bitsPerPixel / 8
+        state.dacMask = dacMask
+        state.eightBitDAC = registers[0xC4 / 4] & 0x100 != 0
+        state.palette = palette
+        state.cursorVisible = registers[0xD0 / 4] & 0x80 != 0
+        state.cursorBase = Int(registers[0x68 / 4] & 0xF_FFFF) * 8
+        state.cursorLeft = Int(position & 0x7FF)
+        state.cursorTop = Int((position >> 16) & 0x7FF)
+        state.cursorSkipX = Int(offset & 0x3F)
+        state.cursorSkipY = Int((offset >> 16) & 0x3F)
+        state.cursorColor0 = registers[0x60 / 4]
+        state.cursorColor1 = registers[0x64 / 4]
+        return state
+    }
+
+    /// Render the current CRTC image as BGRA8 on the processor, for `--screenshot` and the
+    /// tests. The live window does the same work on the GPU instead (GuestDisplay.swift).
+    public func snapshot() -> (width: Int, height: Int, pixels: [UInt8])? {
+        guard let state = displayState() else { return nil }
+        let width = state.width, height = state.height, depth = state.depth
+        let start = state.start, pitchBytes = state.pitch, eightBit = state.eightBitDAC
         func dac(_ v: UInt8) -> UInt8 { eightBit ? v : UInt8(min(255, Int(v) * 255 / 63)) }
         var out = [UInt8](repeating: 0, count: width * height * 4)
         for y in 0..<height {

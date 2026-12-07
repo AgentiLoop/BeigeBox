@@ -145,25 +145,103 @@ struct BeigeBoxCommand {
                 var reportedFailures = 0, reportedFrames = 0
                 func log(_ text: String) { print("[\(Date())] \(text)"); fflush(stdout) }
                 audio.log = { log($0) }
-                log("START live display, budget \(budget) instructions")
+                // Speed and rest. A guest with work to do runs as fast as this Mac can carry
+                // it — nothing is paced away, so a boot takes as long as it takes to execute,
+                // measured at 67 M instructions a second. A guest that is only turning its
+                // event loop over is rested instead: a share of each 1/60 s frame is executed,
+                // the rest goes to Machine.idle(), which moves its clocks on as if it had run,
+                // and the thread sleeps out the frame. That is where the idle processor load
+                // went — a whole core spinning through Mac OS's event loop, 104 % of one.
+                //
+                // Resting needs both of these, so that no part of a boot is ever slowed:
+                //  - Mac OS's own 60 Hz tick count (low memory 0x16A) is turning, which it is
+                //    only once the system is up and interrupt-driven, not during the ROM's
+                //    power-on test, Open Firmware or the first part of the system's start-up;
+                //  - nothing has been drawn (by the processor or the engine), no drive command
+                //    issued, no sound played and no key or mouse movement given, for a second.
+                // The rest then deepens the longer that lasts, so a quiet moment in the middle
+                // of work costs little and a desktop left alone costs almost nothing. Any
+                // activity at all wakes it on the next frame.
+                //
+                // The guest never says it is idle: it has no halt instruction, and Mac OS 8.5
+                // was measured never to set MSR[POW] on this machine (doze 0 in the health log
+                // through a boot to the desktop), so this is a host-side judgement, not a
+                // hardware signal. BEIGEBOX_IDLE=1...60 sets the deepest share executed while
+                // resting (60 = never rest, run flat out); BEIGEBOX_TURBO=1 also never rests.
+                let frame = m.cuda.instructionsPerSecond / 60
+                let turbo = ProcessInfo.processInfo.environment["BEIGEBOX_TURBO"] != nil
+                let deepest = max(1, min(60, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE"] ?? "") ?? 12))
+                var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0), tick: UInt32 = 0
+                var busyness = 0.0
+                var restUntil = ProcessInfo.processInfo.systemUptime, logged = 0
+                // How many instructions a second this Mac carries the guest while it is working,
+                // averaged over the frames that run flat out. A rest advances the guest's clock
+                // by that much, so resting does not change how fast the guest's own time passes:
+                // a start-up that waits two seconds for a drive waits exactly as long as before.
+                var speed = Double(m.cuda.instructionsPerSecond), measured = ProcessInfo.processInfo.systemUptime
+                log("START live display, budget \(budget) instructions, full speed while the guest works"
+                    + (turbo || deepest == 1 ? ", never resting" : ", resting to 1/\(deepest) speed when it idles"))
                 while done < budget && !shared.stop {
-                    do { try m.run(1_000_000) } catch {
+                    let work = m.video.drawCount &+ UInt64(m.video.rectangleCount)
+                        &+ m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
+                        &+ UInt64(m.heathrow.mesh.cdbCount) &+ UInt64(m.heathrow.sound.framesPlayed)
+                    let now = (try? m.bus.read(0x16A)) ?? 0
+                    let running = now &- tick >= 1 && now &- tick <= 8   // Mac OS's clock is turning
+                    // A channel with its RUN bit set is in the middle of a transfer the guest
+                    // is waiting for, and Machine.idle() deliberately does not advance those.
+                    let transferring = m.heathrow.dbdma.contains { $0.status & 0x0400 != 0 }
+                    // Work done since the last frame, smoothed. Anything the user would see —
+                    // a window moving, a menu dropping, a file being read — is thousands of
+                    // units a frame; a desktop left alone still polls its drives for a disc
+                    // every second or so, which is a unit or two and must not count as work.
+                    busyness += (Double(work &- activity) - busyness) / 8
+                    let busy = busyness > 4 || shared.inputCount != inputs || !running || transferring
+                    activity = work
+                    inputs = shared.inputCount
+                    tick = now
+                    idleFrames = busy || turbo || deepest == 1 ? 0 : idleFrames + 1
+                    // 1 second awake, then 1/2 speed, 1/4 after three seconds, the deepest
+                    // share after ten. The divisors never exceed what BEIGEBOX_IDLE allows.
+                    let share = idleFrames < 60 ? 1 : min(deepest, idleFrames < 180 ? 2 : idleFrames < 600 ? 4 : deepest)
+                    let step = share == 1 ? frame : max(frame, Int(speed / 60))
+                    let instructions = max(1, step / share)
+                    do { try m.run(instructions) } catch {
                         shared.status = "STOP: \(error)"
                         log("STOP: \(error)\n\(m.diagnostics())\nDIAG \(m.cpu.m68kState)")
                         break
                     }
+                    let uptime = ProcessInfo.processInfo.systemUptime
+                    if share > 1 {
+                        // The guest's clocks move on through the part that was not executed, and
+                        // the host processor is given back the rest of the frame.
+                        m.idle(step - instructions)
+                        restUntil = max(restUntil, uptime - 0.005) + 1.0 / 60
+                        let wait = restUntil - ProcessInfo.processInfo.systemUptime
+                        if wait > 0.001 { Thread.sleep(forTimeInterval: wait) }
+                    } else {
+                        // Full speed: remember the best this Mac manages, for the rests to keep
+                        // the guest's clock at. The best, not the average, so that a frame that
+                        // lost the processor to the host does not make guest time run slow.
+                        let elapsed = uptime - measured
+                        if elapsed > 0.001 {
+                            speed = max(min(500_000_000, Double(instructions) / elapsed), speed * 0.999)
+                        }
+                        restUntil = uptime
+                    }
+                    measured = ProcessInfo.processInfo.systemUptime
                     if m.poweredOff {
                         log("SHUTDOWN: guest switched the machine off (CUDA power-down command) after \(m.cpu.retired / 1_000_000)M instructions; quitting")
                         shared.poweredOff = true
                         break
                     }
-                    done += 1_000_000
+                    done += instructions
                     if m.resetCount != resets { resets = m.resetCount; lastTicks = 0; log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far") }
-                    shared.publish(m.video.snapshot())
+                    shared.publish(m.video.displayState())
                     shared.status = "\(m.cpu.retired / 1_000_000)M instructions"
                     let c = m.cpu
                     pages[(c.pc >> 24 == 0x68 ? c.gpr[24] : c.pc) & ~0xFF, default: 0] += 1
-                    if done % 100_000_000 == 0 {
+                    if done - logged >= 100_000_000 {
+                        logged = done
                         let failures = m.heathrow.mesh.failedCommands
                         for failure in failures[reportedFailures...] { log("SCSI command failed (the guest sees a drive error): \(failure)") }
                         reportedFailures = failures.count
@@ -175,7 +253,7 @@ struct BeigeBoxCommand {
                         let top = pages.sorted { $0.value > $1.value }.prefix(3).map { "\(hex($0.key)):\($0.value)" }.joined(separator: " ")
                         let ide = m.heathrow.ide[0].commandCounts.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " ")
                         let reason = ticks != 0 && ticks == lastTicks ? "guest Ticks stopped" : pages.count == 1 ? "PC never left one page" : ""
-                        log("HEALTH \(done / 1_000_000)M pc \(hex(c.pc)) 68k \(hex(c.gpr[24])) ticks \(ticks) (+\(ticks &- lastTicks)) ide0 [\(ide)] cdbs \(m.heathrow.mesh.cdbCount) cuda \(m.cuda.packetCount) pages \(pages.count) top \(top)" + (reason.isEmpty ? "" : " LOOP? \(reason)"))
+                        log("HEALTH \(done / 1_000_000)M pc \(hex(c.pc)) 68k \(hex(c.gpr[24])) ticks \(ticks) (+\(ticks &- lastTicks)) ide0 [\(ide)] cdbs \(m.heathrow.mesh.cdbCount) cuda \(m.cuda.packetCount) doze \(c.dozeCount) speed \(Int(speed / 1_000_000))M step \(step) idleFrames \(idleFrames) pages \(pages.count) top \(top)" + (reason.isEmpty ? "" : " LOOP? \(reason)"))
                         if !reason.isEmpty && !flagged { log("LOOP? diagnostics:\n\(m.diagnostics())\nDIAG \(c.m68kState)") }
                         flagged = !reason.isEmpty
                         lastTicks = ticks
@@ -187,7 +265,7 @@ struct BeigeBoxCommand {
                     log("STOP: instruction budget \(budget) exhausted; emulation halted (not a crash)")
                 }
             }
-            let display = try GuestDisplay(device: device, shared: shared)
+            let display = try GuestDisplay(device: device, shared: shared, video: machine.video)
             display.input = machine.cuda
             display.run()
             return

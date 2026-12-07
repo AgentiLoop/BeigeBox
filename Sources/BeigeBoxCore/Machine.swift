@@ -139,6 +139,24 @@ public final class Machine {
         }
     }
 
+    /// Let the time of `count` instructions pass without running the processor: the time
+    /// base, decrementer, VIA, CUDA, the drives' completion delays and the raster all move
+    /// on as they would have. The live window uses this when the guest is only polling, so
+    /// that executing less of its idle loop does not slow the guest's clock. Transfers in
+    /// progress are deliberately not advanced; a machine with one running is not idle.
+    public func idle(_ count: Int) {
+        guard count > 0, !poweredOff else { return }
+        cpu.skipTime(count)
+        viaPhase += count
+        while viaPhase >= instructionsPerVIATick { viaPhase -= instructionsPerVIATick; heathrow.via.tick() }
+        cuda.tick(count)
+        for channel in heathrow.ide { channel.tick(count) }
+        let blank = video.inVerticalBlank
+        if blank && !videoBlank { video.verticalBlank() }
+        videoBlank = blank
+        updateInterrupts()
+    }
+
     public func updateInterrupts() {
         heathrow.setInterrupt(Self.viaInterrupt, heathrow.via.irq)
         heathrow.setInterrupt(Self.videoInterrupt, video.interruptAsserted)

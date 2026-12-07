@@ -500,7 +500,11 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
 
     /// Overlay the 64×64 hardware cursor: 2 bits per pixel, 16 bytes per row, leftmost pixel
     /// in the low bits of each byte. Codes: 0 = CUR_CLR0, 1 = CUR_CLR1, 2 = transparent,
-    /// 3 = complement of the screen pixel. The OFF register skips leading columns/rows.
+    /// 3 = complement of the screen pixel. The OFF register skips leading columns and rows of
+    /// the image, so the first row shown is `skipY` and the first column `skipX` — the GPU's
+    /// scanout (MetalScanout.swift) addresses it the same way, and the two are compared pixel
+    /// for pixel in MetalScanoutTests. (Until 2026-12-07 this skipped rows off the bottom
+    /// instead of the top; Mac OS leaves CUR_HORZ_VERT_OFF zero, so nothing had shown it.)
     private func drawCursor(into out: inout [UInt8], width: Int, height: Int) {
         guard registers[0xD0 / 4] & 0x80 != 0 else { return }
         let base = Int(registers[0x68 / 4] & 0xF_FFFF) * 8
@@ -508,14 +512,14 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         let left = Int(position & 0x7FF), top = Int((position >> 16) & 0x7FF)
         let skipX = Int(offset & 0x3F), skipY = Int((offset >> 16) & 0x3F)
         let colors = [registers[0x60 / 4], registers[0x64 / 4]]
-        for row in 0..<(64 - skipY) where top + row < height {
+        for row in skipY..<64 where top + row - skipY < height {
             for column in skipX..<64 {
                 let x = left + column - skipX
                 guard x < width else { break }
                 let a = base + row * 16 + column / 4
                 guard a < Self.vramSize else { return }
                 let code = Int(vram[a] >> UInt8((column & 3) * 2)) & 3
-                let o = ((top + row) * width + x) * 4
+                let o = ((top + row - skipY) * width + x) * 4
                 switch code {
                 case 2: continue
                 case 3: out[o] = ~out[o]; out[o + 1] = ~out[o + 1]; out[o + 2] = ~out[o + 2]

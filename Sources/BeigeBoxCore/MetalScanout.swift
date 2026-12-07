@@ -1,0 +1,179 @@
+import Metal
+
+/// The card's scanout on the GPU. Video memory is handed to Metal as it stands and the
+/// fragment shader does the colour-table lookup, the 4/8/15/16/24/32-bit unpacking and the
+/// hardware cursor for every pixel it draws, so a picture reaches the screen without the
+/// processor touching one.
+///
+/// One pipeline serves both ways of looking at the guest's screen: the live window
+/// (`GuestDisplay`) encodes into its drawable, and `render(...)` draws into an offscreen
+/// texture and reads it back — a GPU path that needs no window, which `--screenshot` uses and
+/// which the tests compare against `ATIRage.snapshot()`, the processor's version of the same
+/// scanout. Two implementations of one picture are only safe while something checks that they
+/// agree, which is what those tests are for.
+public final class MetalScanout {
+    public let device: MTLDevice
+    public let queue: MTLCommandQueue
+    private let pipeline: MTLRenderPipelineState
+    /// Video memory as the GPU sees it: one buffer over the emulation's own pages, so a frame
+    /// costs no copy (`ATIRage.vramAlignment` is what makes the pages mappable). The guest may
+    /// write while the GPU reads, which is what a real card's display does too.
+    private let vram: MTLBuffer
+    private let vramSize: Int
+
+    public init(device: MTLDevice, vram pointer: UnsafeMutablePointer<UInt8>, size: Int) throws {
+        self.device = device
+        self.vramSize = size
+        guard let queue = device.makeCommandQueue() else {
+            throw EmulationError.configuration("No Metal command queue")
+        }
+        self.queue = queue
+        guard let vram = device.makeBuffer(bytesNoCopy: UnsafeMutableRawPointer(pointer), length: size,
+                                           options: .storageModeShared, deallocator: nil) else {
+            throw EmulationError.configuration("No Metal buffer over the card's video memory")
+        }
+        self.vram = vram
+        let library = try device.makeLibrary(source: Self.shader(vramSize: size), options: nil)
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "guestVertex")
+        descriptor.fragmentFunction = library.makeFunction(name: "guestFragment")
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// The scanout of a card, over that card's own video memory.
+    public convenience init(device: MTLDevice, video: ATIRage) throws {
+        try self.init(device: device, vram: video.vram, size: ATIRage.vramSize)
+    }
+
+    /// Draw the guest's screen into `pass`, centred in a target of `width` × `height` points
+    /// at the largest whole multiple-free scale that keeps its shape (a window whose aspect
+    /// ratio already matches gets the whole drawable; a mode change the window has not caught
+    /// up with is letterboxed rather than stretched).
+    public func encode(_ state: DisplayState, pass: MTLRenderPassDescriptor,
+                       command: MTLCommandBuffer, width: Int, height: Int) {
+        guard state.width > 0, state.height > 0, width > 0, height > 0,
+              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+        let scale = min(Double(width) / Double(state.width), Double(height) / Double(state.height))
+        let shown = (width: (Double(state.width) * scale).rounded(), height: (Double(state.height) * scale).rounded())
+        encoder.setViewport(MTLViewport(originX: ((Double(width) - shown.width) / 2).rounded(.down),
+                                        originY: ((Double(height) - shown.height) / 2).rounded(.down),
+                                        width: shown.width, height: shown.height, znear: 0, zfar: 1))
+        var screen = Self.parameters(state)
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentBuffer(vram, offset: 0, index: 0)
+        encoder.setFragmentBytes(&screen, length: screen.count * 4, index: 1)
+        encoder.setFragmentBytes(state.palette, length: state.palette.count, index: 2)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+    }
+
+    /// The guest's screen as BGRA8 bytes, drawn by the GPU into an offscreen texture of
+    /// `width` × `height` (the guest's own size by default) and read back. Same pipeline as
+    /// the window, no window needed.
+    public func render(_ state: DisplayState, width: Int? = nil, height: Int? = nil) throws -> (width: Int, height: Int, pixels: [UInt8]) {
+        let w = max(1, width ?? state.width), h = max(1, height ?? state.height)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
+                                                                  width: w, height: h, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .renderTarget
+        guard let texture = device.makeTexture(descriptor: descriptor),
+              let command = queue.makeCommandBuffer() else {
+            throw EmulationError.configuration("No Metal render target")
+        }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+        encode(state, pass: pass, command: command, width: w, height: h)
+        command.commit()
+        command.waitUntilCompleted()
+        if let error = command.error { throw error }
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        pixels.withUnsafeMutableBytes { bytes in
+            texture.getBytes(bytes.baseAddress!, bytesPerRow: w * 4,
+                             from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        }
+        return (w, h, pixels)
+    }
+
+    /// The CRTC and cursor registers the shader reads, in the order of its `Screen` structure.
+    private static func parameters(_ state: DisplayState) -> [UInt32] {
+        [UInt32(state.width), UInt32(state.height), UInt32(state.depth), UInt32(state.start),
+         UInt32(state.pitch), UInt32(state.dacMask), state.eightBitDAC ? 1 : 0,
+         state.cursorVisible ? 1 : 0, UInt32(state.cursorBase), UInt32(state.cursorLeft),
+         UInt32(state.cursorTop), UInt32(state.cursorSkipX), UInt32(state.cursorSkipY),
+         state.cursorColor0, state.cursorColor1]
+    }
+
+    private static func shader(vramSize: Int) -> String {
+        """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct V { float4 position [[position]]; float2 uv; };
+        // The CRTC and cursor registers the emulation publishes once a frame.
+        struct Screen {
+            uint width, height, depth, start, pitch, dacMask, eightBitDAC;
+            uint cursorVisible, cursorBase, cursorLeft, cursorTop, cursorSkipX, cursorSkipY;
+            uint cursorColor0, cursorColor1;
+        };
+        vertex V guestVertex(uint id [[vertex_id]]) {
+            float2 p[4] = { float2(-1,-1), float2(1,-1), float2(-1,1), float2(1,1) };
+            V v; v.position = float4(p[id], 0, 1); v.uv = float2((p[id].x + 1) / 2, (1 - p[id].y) / 2); return v;
+        }
+        static inline uint load(const device uchar *vram, uint address) {
+            return vram[min(address, uint(\(vramSize)) - 1)];
+        }
+        // Six bits of colour per gun sit in the top of each byte of the table unless the
+        // DAC is in eight-bit mode (DAC_CNTL bit 8).
+        static inline float3 colour(uchar r, uchar g, uchar b, uint eightBit) {
+            float3 c = float3(r, g, b) / 255.0;
+            return eightBit != 0 ? c : min(float3(1.0), c * (255.0 / 63.0));
+        }
+        fragment float4 guestFragment(V in [[stage_in]],
+                                      const device uchar *vram [[buffer(0)]],
+                                      constant Screen &s [[buffer(1)]],
+                                      constant uchar *palette [[buffer(2)]]) {
+            uint x = min(uint(in.uv.x * float(s.width)), s.width - 1);
+            uint y = min(uint(in.uv.y * float(s.height)), s.height - 1);
+            uint row = s.start + y * s.pitch;
+            float3 c = float3(0.0);
+            if (s.depth == 1) {                       // 4 bits a pixel, high nibble first
+                uint byte = load(vram, row + x / 2);
+                uint index = ((x & 1) == 0 ? byte >> 4 : byte & 15) * 3;
+                c = colour(palette[index], palette[index + 1], palette[index + 2], s.eightBitDAC);
+            } else if (s.depth == 2) {                // 8 bits a pixel through the colour table
+                uint index = (load(vram, row + x) & s.dacMask) * 3;
+                c = colour(palette[index], palette[index + 1], palette[index + 2], s.eightBitDAC);
+            } else if (s.depth == 3 || s.depth == 4) { // 5-5-5 and 5-6-5, little-endian
+                uint p = load(vram, row + x * 2) | (load(vram, row + x * 2 + 1) << 8);
+                // The missing low bits are zero-filled, as the processor's scanout does it
+                // (ATIRage.snapshot), so that the two draw one picture: 31 is 248, not 255.
+                if (s.depth == 3) c = float3((p >> 10) & 31, (p >> 5) & 31, p & 31) * 8.0 / 255.0;
+                else c = float3(((p >> 11) & 31) * 8, ((p >> 5) & 63) * 4, (p & 31) * 8) / 255.0;
+            } else if (s.depth == 5) {                // 24 bits a pixel, blue first
+                uint a = row + x * 3;
+                c = float3(load(vram, a + 2), load(vram, a + 1), load(vram, a)) / 255.0;
+            } else {                                  // 32 bits a pixel, blue first
+                uint a = row + x * 4;
+                c = float3(load(vram, a + 2), load(vram, a + 1), load(vram, a)) / 255.0;
+            }
+            // The 64 × 64 cursor: two bits a pixel, 16 bytes a row, leftmost pixel in the
+            // low bits. 0 and 1 are its two colours, 2 is transparent, 3 inverts the screen.
+            if (s.cursorVisible != 0 && x >= s.cursorLeft && y >= s.cursorTop) {
+                uint column = x - s.cursorLeft + s.cursorSkipX, line = y - s.cursorTop + s.cursorSkipY;
+                if (column < 64 && line < 64) {
+                    uint code = (load(vram, s.cursorBase + line * 16 + column / 4) >> ((column & 3) * 2)) & 3;
+                    if (code == 3) c = float3(1.0) - c;
+                    else if (code != 2) {
+                        uint k = code == 0 ? s.cursorColor0 : s.cursorColor1;
+                        c = float3((k >> 24) & 255, (k >> 16) & 255, (k >> 8) & 255) / 255.0;
+                    }
+                }
+            }
+            return float4(c, 1.0);
+        }
+        """
+    }
+}

@@ -56,6 +56,18 @@ No DDC traffic reaches the card: in a boot to the desktop with Monitors & Sound 
 
 Verified on Apple M4: debug/release readback tests passed with Metal API validation enabled; the debug window smoke test completed three frames. The release window's warning label, resize and Command-Q close were exercised through accessibility. Non-Apple-Silicon GPUs have not been tested. API references: Apple's `MTKView` and `MTLCommandBuffer.waitUntilCompleted()` documentation.
 
+### Scanout on the GPU
+
+Nothing about the guest's picture is computed on the processor when a GPU is present. `Sources/BeigeBoxCore/MetalScanout.swift` hands Metal the card's video memory as it stands — one `MTLBuffer` over the emulation's own pages, which is why `ATIRage.vramAlignment` is page-aligned — and one fragment shader does the colour-table lookup, the 4/8/15/16/24/32-bit unpacking and the 64 × 64 hardware cursor for every pixel it draws. The emulation thread publishes only `DisplayState`, the CRTC and cursor registers, once a guest frame.
+
+One pipeline is then used three ways, the arrangement `../MacXT` (`MetalDisplay.renderOffscreen`) and `../Macxine` (`MetalFramebufferRenderer` in the core library, with tests that render offscreen) arrived at:
+
+* the live window (`--display`) encodes it into its drawable, and redraws only when the guest's picture moved, so an idle desktop costs the main thread nothing;
+* `--screenshot` draws the same shader into an offscreen texture and reads it back — no window and no desktop needed. The line it prints ends in `drawn by the GPU`, or `drawn by the processor` on a host with no Metal device, where `ATIRage.snapshot()` stands in;
+* `Tests/BeigeBoxCoreTests/MetalScanoutTests.swift` renders offscreen and compares the result with `ATIRage.snapshot()` pixel for pixel at every depth, with a screen offset, a pitch wider than the screen, the DAC mask, and the cursor at four offsets.
+
+Two implementations of one picture only stay in step while something checks them, and that comparison immediately found two places where they did not: the shader expanded 15/16-bit colour to the full range (31 → 255) where the processor zero-fills the missing low bits (31 → 248), and `snapshot()` clipped the cursor's skipped rows off the bottom of its image instead of the top (`CUR_HORZ_VERT_OFF`, which Mac OS leaves at zero, so nothing had shown it). Both now agree bit for bit; the single difference left is the six-bit colour table, where the GPU rounds the 255/63 scale and the processor truncates it — at most one step apart, which the test allows and names.
+
 ### 2D drawing engine and the register apertures
 
 The mach64 draw engine (`Sources/BeigeBoxCore/ATIRage+Engine.swift`) carries out rectangle fills and blits, Bresenham lines (`DST_BRES_LNTH`/`ERR`/`INC`/`DEC` with the major axis, direction and last-pixel bits of `DST_CNTL`), monochrome expansion from the pattern registers, from host data and from a bitmap in video memory, the sixteen logical mixes, the write mask, the scissors and colour compare (`CLR_CMP_CLR`/`MSK`/`CNTL`), at 8, 15/16 and 32 bits per pixel. Operations still missing — polygons, colour patterns, the averaging mix, 1/4/24-bit destinations, a blit or host source for a line — draw nothing and are counted per kind in the `DIAG ATI engine:` line, so a drawing fault names itself instead of appearing as corruption.

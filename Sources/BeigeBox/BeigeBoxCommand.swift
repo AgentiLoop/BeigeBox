@@ -126,6 +126,7 @@ struct BeigeBoxCommand {
                 // Health log: one line per 100M instructions. A guest whose 60 Hz Ticks stopped, or
                 // whose sampled PC never left one 256-byte page, is flagged "LOOP?" with diagnostics.
                 var lastTicks: UInt32 = 0, pages: [UInt32: Int] = [:], flagged = false, resets = 0
+                var reportedFailures = 0
                 func log(_ text: String) { print("[\(Date())] \(text)"); fflush(stdout) }
                 log("START live display, budget \(budget) instructions")
                 while done < budget && !shared.stop {
@@ -141,6 +142,9 @@ struct BeigeBoxCommand {
                     let c = m.cpu
                     pages[(c.pc >> 24 == 0x68 ? c.gpr[24] : c.pc) & ~0xFF, default: 0] += 1
                     if done % 100_000_000 == 0 {
+                        let failures = m.heathrow.mesh.failedCommands
+                        for failure in failures[reportedFailures...] { log("SCSI command failed (the guest sees a drive error): \(failure)") }
+                        reportedFailures = failures.count
                         let ticks = (try? m.bus.read(0x16A)) ?? 0
                         let top = pages.sorted { $0.value > $1.value }.prefix(3).map { "\(hex($0.key)):\($0.value)" }.joined(separator: " ")
                         let ide = m.heathrow.ide[0].commandCounts.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " ")
@@ -252,6 +256,24 @@ struct BeigeBoxCommand {
             }
             if !ring.lines.isEmpty { print("CUDA trace tail:"); for line in ring.lines.suffix(60) { print("  " + line) } }
         }
+        // BEIGEBOX_RING=N: keep PC, LR, CTR, CR, XER, MSR, the instruction and r0-r31 for the last N
+        // instructions (from instruction BEIGEBOX_RING_FROM on) and write them, and guest RAM (.ram),
+        // to BEIGEBOX_RING_FILE (default /tmp/beigebox-ring.bin) at a stop.
+        let ringSize = Int(ProcessInfo.processInfo.environment["BEIGEBOX_RING"] ?? "") ?? 0
+        let ringFrom = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_RING_FROM"] ?? "") ?? 0
+        let ringStore = UnsafeMutablePointer<UInt32>.allocate(capacity: max(1, ringSize) * 40)
+        var ringCount = 0
+        let dumpRing = {
+            guard ringSize > 0 else { return }
+            var data = Data()
+            for k in max(0, ringCount - ringSize)..<ringCount {
+                data.append(UnsafeBufferPointer(start: ringStore + (k % ringSize) * 40, count: 40))
+            }
+            let path = ProcessInfo.processInfo.environment["BEIGEBOX_RING_FILE"] ?? "/tmp/beigebox-ring.bin"
+            try? data.write(to: URL(fileURLWithPath: path))
+            print("Ring: \(data.count / 160) instructions written to \(path)")
+            try? Data(bytes: bus.ramPointer, count: bus.ramSize).write(to: URL(fileURLWithPath: path + ".ram"))
+        }
         let breakpoints = Set((ProcessInfo.processInfo.environment["BEIGEBOX_BREAK"] ?? "")
             .split(separator: ",").compactMap { UInt32($0.replacingOccurrences(of: "0x", with: ""), radix: 16) })
         var recent = [(UInt32, UInt32)](repeating: (0, 0), count: 32)
@@ -264,7 +286,10 @@ struct BeigeBoxCommand {
             if traceAtPC != nil { traceFrom = .max }
             let slow = trace > 0 || !breakpoints.isEmpty
             let snapEvery = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SNAP_EVERY"] ?? "0") ?? 0
-            try machine.run(steps) { cpu in
+            // BEIGEBOX_FAST=1: run in 400,000-instruction chunks and call the per-instruction hooks only once
+            // per chunk (scripts and snapshots keep working; traces, samples and the ring see one in 400,000).
+            let fast = ProcessInfo.processInfo.environment["BEIGEBOX_FAST"] != nil
+            let body: (PowerPC750) -> Void = { cpu in
                 if snapEvery > 0 && cpu.retired % snapEvery == 0 && cpu.retired > 0 {
                     screenshot(machine, "/tmp/snap-\(cpu.retired / 1_000_000_000)B.png")
                     print("MESH CDBs so far: \(machine.heathrow.mesh.log.count)"); fflush(stdout)
@@ -272,7 +297,7 @@ struct BeigeBoxCommand {
                 if diagEvery > 0 && cpu.retired % diagEvery == 0 {
                     print("PROGRESS \(cpu.retired / 1_000_000)M sccB_R0 \(machine.heathrow.scc.stats["B R0", default: 0]) CDBs \(machine.heathrow.mesh.cdbCount) cudaPackets \(machine.cuda.packetCount) ticks \((try? bus.read(0x16A)) ?? 0) irq500 \(cpu.exceptionCounts[0x500, default: 0]) pc \(hex(cpu.pc))")
                 }
-                if cpu.retired >= scriptAt && cpu.retired % 400_000 == 0 && scriptPC < script.count && cpu.retired >= scriptWait { // TEMP-SCRIPT
+                if cpu.retired >= scriptAt && (fast || cpu.retired % 400_000 == 0) && scriptPC < script.count && cpu.retired >= scriptWait { // TEMP-SCRIPT
                     let c = script[scriptPC]
                     switch c[0] {
                     case "wait": scriptWait = cpu.retired + (UInt64(c[1]) ?? 1) * 1_000_000; scriptPC += 1
@@ -299,6 +324,14 @@ struct BeigeBoxCommand {
                 if cpu.retired >= sampleFrom && cpu.retired & 1023 == 0 {
                     if cpu.pc >> 24 == 0x68 { samples[cpu.gpr[24], default: 0] += 1 } else { ppcSamples[cpu.pc & ~0xFF, default: 0] += 1 }
                 }
+                if ringSize > 0 && cpu.retired >= ringFrom {
+                    if ringCount > 0 { ringStore[((ringCount - 1) % ringSize) * 40 + 6] = cpu.lastInstruction }
+                    let entry = ringStore + (ringCount % ringSize) * 40
+                    entry[0] = cpu.pc; entry[1] = cpu.lr; entry[2] = cpu.ctr; entry[3] = cpu.cr; entry[4] = cpu.xer; entry[5] = cpu.msr
+                    entry[6] = 0; entry[7] = UInt32(truncatingIfNeeded: cpu.retired)
+                    cpu.gpr.withUnsafeBufferPointer { (entry + 8).update(from: $0.baseAddress!, count: 32) }
+                    ringCount += 1
+                }
                 recent[cursor] = (cpu.pc, 0)
                 cursor = (cursor + 1) & 31
                 guard slow else { return }
@@ -306,9 +339,16 @@ struct BeigeBoxCommand {
                 if breakpoints.contains(cpu.pc) { print("BREAK at \(hex(cpu.pc))"); dump(cpu) }
                 if cpu.retired >= traceFrom && executed < trace { executed += 1; print("\(hex(cpu.pc)): \(hex((try? cpu.fetchInstruction()) ?? 0))") }
             }
+            if fast {
+                var done = 0
+                while done < steps { try machine.run(399_999); try machine.run(1, perInstruction: body); done += 400_000 }
+            } else {
+                try machine.run(steps, perInstruction: body)
+            }
             print("Instruction budget exhausted; this is not a successful OS boot.")
         } catch {
             print("STOP: \(error)")
+            dumpRing()
             print("Recent attempted instructions:")
             for k in 0..<32 {
                 let pc = recent[(cursor + k) & 31].0

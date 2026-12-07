@@ -121,6 +121,8 @@ public final class MESH {
     public var dma: DBDMAChannel?
     public var log: [String] = []
     public var cdbCount = 0
+    /// Commands a target ended with a status other than GOOD (diagnostics only).
+    public private(set) var failedCommands: [String] = []
 
     var count = 0
     var fifo: [UInt8] = []
@@ -355,6 +357,7 @@ public final class MESH {
         dataOutRemaining = result.dataOutLength; dataOutBuffer = []
         log.append("CDB " + cdb.map { String(format: "%02X", $0) }.joined(separator: " ") + " -> \(result.dataIn.count) bytes, status \(result.status)")
         trace?(log[log.count - 1])
+        if result.status != 0 && failedCommands.count < 1000 { failedCommands.append(log[log.count - 1]) }
         if !dataIn.isEmpty { phase = .dataIn }
         else if dataOutRemaining > 0 { phase = .dataOut }
         else { phase = .status }

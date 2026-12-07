@@ -81,6 +81,46 @@ final class ATADiskTests: XCTestCase {
         XCTAssertEqual(c.read(register: 7, width: 1), 0x50)
     }
 
+    /// A drive that answers in the very instruction that issued the command interrupts the
+    /// Mac OS ATA manager inside its own request-start code. With virtual memory on, that
+    /// left the VM system locked and the first page fault ended in a "bus error" system
+    /// error at "Welcome to Mac OS" (2026-12-06).
+    func testCompletionIsReportedAfterTheBusyDelay() throws {
+        let c = try channel()
+        c.completionDelay = 200
+        var interrupts = 0
+        c.onInterrupt = { if $0 { interrupts += 1 } }
+        start(c, 0x20, lba: 0, sectors: 2)
+        for _ in 0..<3 { c.tick(64) }
+        XCTAssertEqual(c.read(register: 22, width: 1), 0x80) // BSY
+        XCTAssertEqual(interrupts, 0)
+        c.tick(64)
+        XCTAssertEqual(interrupts, 1)
+        XCTAssertEqual(c.read(register: 7, width: 1), 0x58)
+        for _ in 0..<256 { _ = c.readDataWord() }
+        XCTAssertEqual(c.read(register: 22, width: 1), 0x80) // busy with the second sector
+        c.tick(200)
+        XCTAssertEqual(interrupts, 2)
+        XCTAssertEqual(c.read(register: 7, width: 1), 0x58)
+        for _ in 0..<256 { _ = c.readDataWord() }
+        XCTAssertEqual(c.read(register: 22, width: 1), 0x50)
+        XCTAssertEqual(interrupts, 2)
+    }
+
+    /// The machine's drives must not interrupt within the instructions that follow the
+    /// command: 64 instructions reproduced the system error, 668 did not.
+    func testMachineDriveInterruptsAfterTheRequestHasBeenIssued() throws {
+        try BlockImage.createBlank(url: url, mebibytes: 16)
+        let rom = (0..<(MemoryBus.romSize / 4)).flatMap { _ in [UInt8]([0x48, 0, 0, 0]) } // scaffolding: branch to self
+        let machine = try Machine(rom: rom, ramSize: 1 << 20)
+        try machine.attach(.disk, image: url, channel: 0)
+        start(machine.heathrow.ide[0], 0x20, lba: 0, sectors: 1)
+        try machine.run(1024)
+        XCTAssertEqual(machine.heathrow.interruptLevels[0] & (1 << 13), 0, "IDE interrupt raised inside the request-start window")
+        try machine.run(100_000)
+        XCTAssertNotEqual(machine.heathrow.interruptLevels[0] & (1 << 13), 0)
+    }
+
     func testAccessBeyondEndFails() throws {
         let c = try channel()
         start(c, 0x20, lba: 16 << 11, sectors: 1)

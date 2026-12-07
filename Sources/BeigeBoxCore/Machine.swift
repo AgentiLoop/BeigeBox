@@ -54,6 +54,7 @@ public final class Machine {
         heathrow.dbdma[0].output = { [unowned mesh] bytes in mesh.dmaOutput(bytes) }
         for (k, channel) in heathrow.ide.enumerated() {
             channel.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(13 + k, asserted) }
+            channel.completionDelay = cuda.instructionsPerSecond / 5000 // 200 µs: a model choice, not a measured drive
             channel.reset()
         }
         // Describe RAM as up to three SDRAM DIMMs (SPD at I²C 0xA0, 0xA2, 0xA4).
@@ -113,6 +114,7 @@ public final class Machine {
             viaPhase += slice
             while viaPhase >= instructionsPerVIATick { viaPhase -= instructionsPerVIATick; heathrow.via.tick() }
             cuda.tick(slice)
+            for channel in heathrow.ide { channel.tick(slice) }
             let blank = video.inVerticalBlank
             if blank && !videoBlank { video.verticalBlank() }
             videoBlank = blank

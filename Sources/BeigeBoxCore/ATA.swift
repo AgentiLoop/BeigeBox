@@ -122,8 +122,31 @@ public final class ATAChannel {
         if d?.kind == .cdrom { cylinderLow = 0x14; cylinderHigh = 0xEB } else { cylinderLow = 0; cylinderHigh = 0 }
     }
 
+    /// Instructions a drive stays busy between accepting a command or a data block and
+    /// reporting the outcome (0 = at once). A drive that answers within the very instruction
+    /// that wrote the command interrupts the host inside its own request-start code: the
+    /// Mac OS ATA manager is then re-entered on every read and, with virtual memory on,
+    /// never releases its hold on the VM system (the "bus error" at "Welcome to Mac OS").
+    public var completionDelay = 0
+    private var completing: (unit: Int, status: UInt8, remaining: Int)? = nil
+
+    /// The outcome just placed in the status register is reported: at once, or after
+    /// `completionDelay` instructions during which the drive shows BSY.
     func raise() {
+        guard completionDelay > 0 else { interrupt(); return }
+        completing = (selected, status[selected], completionDelay)
+        status[selected] = 0x80
+    }
+
+    private func interrupt() {
         if control & 0x02 == 0 { interruptPending = true; onInterrupt?(true) }
+    }
+
+    public func tick(_ instructions: Int) {
+        guard var c = completing else { return }
+        c.remaining -= instructions
+        completing = c.remaining > 0 ? c : nil
+        if completing == nil { status[c.unit] = c.status; interrupt() }
     }
 
     func reset() {
@@ -132,6 +155,7 @@ public final class ATAChannel {
         deviceHead = 0xA0
         setSignature(devices[0])
         buffer = []; bufferIndex = 0; pendingRead = nil; pendingWrite = nil; packetPhase = false
+        completing = nil
     }
 
     /// Hardware reset line: besides `reset()`, clears the remaining task-file state, the
@@ -213,6 +237,7 @@ public final class ATAChannel {
     private func command(_ op: UInt8) {
         guard let d = device else { return }
         commandCounts[op, default: 0] += 1
+        completing = nil
         error = 0
         if d.kind == .cdrom && ![0xA0, 0xA1, 0x08, 0x90, 0xEF, 0xE5, 0x00].contains(op) {
             if op == 0xEC { setSignature(d); fail(0x04); return } // ATAPI aborts IDENTIFY DEVICE

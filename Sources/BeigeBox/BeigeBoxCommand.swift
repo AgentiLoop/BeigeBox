@@ -527,11 +527,18 @@ struct BeigeBoxCommand {
                 if breakpoints.contains(cpu.pc) { print("BREAK at \(hex(cpu.pc))"); dump(cpu) }
                 if cpu.retired >= traceFrom && executed < trace { executed += 1; print("\(hex(cpu.pc)): \(hex((try? cpu.fetchInstruction()) ?? 0))") }
             }
+            let instrumented = slow || snapEvery > 0 || diagEvery > 0 || sampleFrom != .max ||
+                ringSize > 0 || exceptionLog != nil || (!script.isEmpty && scriptAt != .max)
             if fast {
                 var done = 0
-                while done < steps && !machine.poweredOff { try machine.run(399_999); try machine.run(1, perInstruction: body); done += 400_000 }
+                while done < steps && !machine.poweredOff {
+                    let count = min(400_000, steps - done)
+                    try machine.run(count - 1)
+                    try machine.run(1, perInstruction: body)
+                    done += count
+                }
             } else {
-                try machine.run(steps, perInstruction: body)
+                try machine.run(steps, perInstruction: instrumented ? body : nil)
             }
             print(machine.poweredOff ? "SHUTDOWN: guest switched the machine off (CUDA power-down command) after \(cpu.retired) instructions."
                   : "Instruction budget exhausted; this is not a successful OS boot.")

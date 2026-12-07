@@ -89,8 +89,7 @@ public final class DBDMAChannel {
             switch command {
             case 0, 1: // OUTPUT_MORE / OUTPUT_LAST
                 guard key == 0 else { status |= 0x0800; status &= ~0x0400; return }
-                var bytes = [UInt8](); bytes.reserveCapacity(count)
-                for k in 0..<count { bytes.append(UInt8((try? bus.read(address &+ UInt32(k), width: 1)) ?? 0)) }
+                let bytes = bus.readDMA(address, count: count)
                 output?(bytes)
             case 2, 3: // INPUT_MORE / INPUT_LAST
                 guard key == 0 else { status |= 0x0800; status &= ~0x0400; return }
@@ -99,7 +98,7 @@ public final class DBDMAChannel {
                 let supplied: [UInt8]? = input == nil ? [UInt8](repeating: 0, count: count) : input?(count)
                 guard let bytes = supplied else { return }
                 trace?("INPUT cmd \(command) req \(count) got \(bytes.count) at \(String(address, radix: 16)) descriptor \(String(p, radix: 16))")
-                for (k, byte) in bytes.prefix(count).enumerated() { try? bus.write(address &+ UInt32(k), width: 1, value: UInt32(byte)) }
+                bus.writeDMA(address, bytes: bytes.prefix(count))
                 residual = max(0, count - bytes.count)
             case 4: // STORE_QUAD: store cmdDep (1, 2 or 4 bytes) at address
                 let width = count & 7 == 4 ? 4 : (count & 7 == 2 ? 2 : 1)

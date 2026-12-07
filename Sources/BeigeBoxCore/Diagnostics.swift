@@ -36,9 +36,10 @@ extension Machine {
 }
 
 extension PowerPC750 {
-    /// Diagnostic read of guest logical memory (no exceptions, nil if unmapped).
+    /// Diagnostic read of guest logical memory (no exceptions, nil if unmapped). Leaves the
+    /// guest untouched: no referenced bit is set and the software TLB is not filled.
     public func peek(_ ea: UInt32, width: Int = 1) -> UInt32? {
-        guard let physical = try? translate(ea, kind: .read) else { return nil }
+        guard let physical = msr & Self.msrDR == 0 ? ea : try? walk(ea, kind: .read, update: false) else { return nil }
         return try? bus.read(physical, width: width)
     }
     /// 68k emulator register view (Apple's ROM 68k emulator keeps D0–D7 in r8–r15,

@@ -113,6 +113,8 @@ struct BeigeBoxCommand {
             print("IDE\(channel) master: CD-ROM \(cd)")
         }
         let bus = machine.bus, cpu = machine.cpu
+        // BEIGEBOX_CLOCK=<unix seconds>: deterministic guest clock (see Cuda.fixedClock).
+        machine.cuda.fixedClock = Int64(ProcessInfo.processInfo.environment["BEIGEBOX_CLOCK"] ?? "")
         if live {
             guard let device = MTLCreateSystemDefaultDevice() else { throw EmulationError.configuration("No Metal device available") }
             let shared = GuestFrame()

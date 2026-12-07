@@ -77,7 +77,8 @@ extension PowerPC750 {
         kind == .fetch ? .isi(bits) : .dsi(dar: ea, dsisr: bits | (kind == .write ? 0x0200_0000 : 0))
     }
 
-    private func walk(_ ea: UInt32, kind: AccessKind) throws -> UInt32 {
+    /// `update: false` (diagnostics) leaves the referenced/changed bits alone.
+    func walk(_ ea: UInt32, kind: AccessKind, update: Bool = true) throws -> UInt32 {
         let user = msr & Self.msrPR != 0
         let write = kind == .write
         let bats = kind == .fetch ? ibat : dbat
@@ -117,7 +118,7 @@ extension PowerPC750 {
                 guard allowed else { throw fault(ea, kind, 0x0800_0000) }
                 if kind == .fetch && low & 0x8 != 0 { throw fault(ea, kind, 0x1000_0000) } // guarded
                 let updated = low | 0x100 | (write ? 0x80 : 0)
-                if updated != low { low = updated; try bus.write(address + 4, value: low) }
+                if update && updated != low { low = updated; try bus.write(address + 4, value: low) }
                 return (low & 0xFFFF_F000) | (ea & 0xFFF)
             }
         }

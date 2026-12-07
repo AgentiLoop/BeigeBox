@@ -19,6 +19,10 @@ public final class Cuda {
     public var i2c: [UInt8: [UInt8]] = [:]
     /// Seconds since 1904-01-01 00:00 local; follows host time by default.
     public var clockOffset: Int64 = 0
+    /// Diagnostics: when set, the clock starts at this Unix time and advances with guest
+    /// instructions instead of host time, so runs are reproducible.
+    public var fixedClock: Int64?
+    private var ticked = 0
     public private(set) var log: [String] = []
     public var onReset: (() -> Void)?
     public var onPowerDown: (() -> Void)?
@@ -76,6 +80,7 @@ public final class Cuda {
     private var settle: (pending: Int, quiet: Int)? = nil
 
     public func tick(_ instructions: Int) {
+        ticked += instructions
         if state == .receiving { settle = nil } // the reply to a host command is offered promptly
         if !events.isEmpty {
             let wasSending = state == .sending || state == .sendingTail
@@ -244,7 +249,7 @@ public final class Cuda {
     }
 
     private var now: UInt32 {
-        let unix = Int64(Date().timeIntervalSince1970) + Int64(TimeZone.current.secondsFromGMT())
+        let unix = fixedClock.map { $0 + Int64(ticked / instructionsPerSecond) } ?? Int64(Date().timeIntervalSince1970) + Int64(TimeZone.current.secondsFromGMT())
         return UInt32(truncatingIfNeeded: unix + 2_082_844_800 + clockOffset)
     }
 

@@ -170,7 +170,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
 
     /// Big-endian aperture byte swap for frame-buffer data: by pixel size, so
     /// 8 bpp is unswapped, 16 bpp swaps within halfwords, 32 bpp within words.
-    /// (Register blocks always swap within 32-bit registers.)
+    /// (Register blocks swap within 32-bit registers, except HOST_DATA.)
     var frameBufferSwap: Int {
         switch bitsPerPixel { case 16: return 1; case 32: return 3; default: return 0 }
     }
@@ -189,10 +189,12 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             return
         }
         if local >= 0x7F_FC00 {
-            // Register writes: gather into whole-register updates.
+            // Register writes: gather into whole-register updates. HOST_DATA (0x200–0x23C) is a
+            // byte stream and keeps bus byte order in both apertures (see ATIRage+Engine.swift).
+            let hostData = (0x7F_FE00..<0x7F_FE40).contains(local)
             for k in 0..<width {
                 var byteAddress = local + k
-                if bigEndian { byteAddress ^= 3 }
+                if bigEndian && !hostData { byteAddress ^= 3 }
                 writeRegisterByte(byteAddress - 0x7F_FC00, UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF))
             }
             let first = (local - 0x7F_FC00) & ~3

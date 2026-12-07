@@ -70,34 +70,55 @@ final class ATIEngineTests: XCTestCase {
         XCTAssertEqual((8..<12).map { pixel($0, 9) }, [0xFF, 0, 0xFF, 0])
     }
 
+    /// HOST_DATA word 0 as the processor stores it: the same bytes through either aperture.
+    private func host(_ word: UInt32, bigEndianAperture: Bool = false) throws {
+        try video.memoryWrite(bigEndianAperture ? 0x81FF_FE00 : 0x817F_FE00, width: 4, value: word)
+    }
+
     func testBigEndianHostDataIsClippedAndExcessIsDiscarded() throws {
         try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x200); try set(0x330, 3)
         try set(0x240, 2); try set(0x2A8, 0x0025_0022) // scissors: columns 34...37
         try set(0x10C, 32 << 16 | 20); try set(0x118, 8 << 16 | 2)
-        for word: UInt32 in [0x0102_0304, 0x0506_0708, 0x1112_1314, 0x1516_1718, 0x7777_7777] { try set(0x200, word) }
+        for word: UInt32 in [0x0102_0304, 0x0506_0708, 0x1112_1314, 0x1516_1718, 0x7777_7777] { try host(word) }
         XCTAssertEqual((32..<40).map { pixel($0, 20) }, [0, 0, 3, 4, 5, 6, 0, 0])
         XCTAssertEqual((32..<40).map { pixel($0, 21) }, [0, 0, 0x13, 0x14, 0x15, 0x16, 0, 0])
         XCTAssertEqual(pixel(34, 22), 0)
         XCTAssertTrue(video.unsupportedDraws.isEmpty)
     }
 
+    /// Mac OS draws the menu bar as host data through the big-endian aperture's register block
+    /// (0x81FFFE00) until the colour depth is changed in Monitors & Sound and through the
+    /// little-endian one (0x817FFE00) afterwards, storing the same bytes (trace of 2026-12-07).
+    /// When the two apertures gave opposite orders, the menu bar's text was mirrored four pixels
+    /// at a time in 256 colours and its grey was yellow in millions after a depth change.
+    func testHostDataIsTheSameThroughEitherAperture() throws {
+        try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x200); try set(0x330, 3); try set(0x240, 2)
+        try set(0x10C, 0); try set(0x118, 8 << 16 | 1)
+        try host(0xFFFB_F8F6, bigEndianAperture: true); try host(0xFFFB_F8F6)
+        XCTAssertEqual((0..<8).map { pixel($0, 0) }, [0xFF, 0xFB, 0xF8, 0xF6, 0xFF, 0xFB, 0xF8, 0xF6])
+        try set(0x100, 0x1400_0180); try set(0x2D0, 0x0006_0606) // screen at 0xC00, 32 bits per pixel
+        try set(0x10C, 0); try set(0x118, 2 << 16 | 1)
+        try host(0x00DD_DDDD, bigEndianAperture: true); try host(0x00DD_DDDD)
+        XCTAssertEqual((0..<8).map { video.vram[0xC00 + $0] }, [0xDD, 0xDD, 0xDD, 0, 0xDD, 0xDD, 0xDD, 0]) // blue, green, red, unused
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
     /// Thousands and millions of colours: Mac OS puts back the pixels under a closed menu as
     /// big-endian host data (32-bit values from the trace of 2026-12-06; refused before, so
-    /// menus and menu-title highlights stayed on screen). At 16 bits the driver sends
-    /// each pixel with its bytes exchanged (grey 0x6F7B as 0x7B6F), first pixel in the low half.
+    /// menus and menu-title highlights stayed on screen).
     func testBigEndianHostDataAtSixteenAndThirtyTwoBits() throws {
         try set(0x100, 0x1400_0180); try set(0x2D0, 0x0006_0606) // screen at 0xC00, 32 bits per pixel
         try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x200); try set(0x330, 3); try set(0x240, 2)
         try set(0x10C, 9 << 16 | 19); try set(0x118, 2 << 16 | 1)
-        for word: UInt32 in [0x0033_3399, 0x00DD_DDDD, 0x7777_7777] { try set(0x200, word) }
+        for word: UInt32 in [0x0033_3399, 0x00DD_DDDD, 0x7777_7777] { try host(word) }
         func bytes(_ x: Int, _ y: Int, _ count: Int) -> [UInt8] { (0..<count).map { video.vram[0xC00 + (y * 640 + x) * (count == 2 ? 2 : 4) + $0] } }
-        XCTAssertEqual(bytes(9, 19, 4), [0x99, 0x33, 0x33, 0x00]) // blue, green, red: the value as written
+        XCTAssertEqual(bytes(9, 19, 4), [0x99, 0x33, 0x33, 0x00]) // blue, green, red
         XCTAssertEqual(bytes(10, 19, 4), [0xDD, 0xDD, 0xDD, 0x00])
         XCTAssertEqual(bytes(11, 19, 4), [0, 0, 0, 0])
         try set(0x2D0, 0x0003_0303) // 16 bits per pixel (555)
         try set(0x10C, 4 << 16 | 2); try set(0x118, 2 << 16 | 1)
-        try set(0x200, 0x7B6F_0821)
-        XCTAssertEqual(bytes(4, 2, 2), [0x08, 0x21]) // first pixel from the low half: 0x2108
+        try host(0x2108_6F7B)
+        XCTAssertEqual(bytes(4, 2, 2), [0x08, 0x21]) // 0x2108, in the chip's little-endian video memory
         XCTAssertEqual(bytes(5, 2, 2), [0x7B, 0x6F]) // grey 0x6F7B
         XCTAssertTrue(video.unsupportedDraws.isEmpty)
     }

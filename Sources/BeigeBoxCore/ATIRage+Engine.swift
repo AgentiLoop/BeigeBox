@@ -10,11 +10,14 @@
 /// destinations) draws nothing and is counted in `unsupportedDraws`.
 ///
 /// Not in VGADOC, and inferred from what Mac OS 8.5's ATI driver does:
-/// - HOST_CNTL bit 1 (set for all its host data) means something different at each pixel size.
-///   8 bits: four pixels, the first in the most significant byte. 16 bits: two pixels, the
-///   first in the low half, each with its two bytes exchanged (grey 0x6F7B arrives as 0x7B6F).
-///   32 bits: one pixel exactly as written. Each was settled against the screen: only these
-///   put back what was under a closed menu unchanged.
+/// - HOST_CNTL bit 1 (set for all its host data): the bytes of HOST_DATA, in the order the
+///   processor stored them, are a stream of big-endian pixels (clear: little-endian pixels).
+///   The driver stores the same pixels through the big-endian aperture's register block
+///   (0x81FFFE00, seen before a change of colour depth) and through the little-endian one
+///   (0x817FFE00, seen after a change in Monitors & Sound) with identical engine settings, so
+///   HOST_DATA keeps bus byte order in both apertures. When the big-endian aperture reversed
+///   it like the other registers, a depth change left the menu bar yellow in millions of
+///   colours and mirrored four pixels at a time in 256.
 /// - SRC_CNTL bit 6 (set for its solid fills only) has no effect on the result.
 /// - The monochrome pattern is anchored at the destination origin, row 0 in the low byte of
 ///   PAT_REG0: the driver always sends QuickDraw's 50 % grey unrotated, low byte first.
@@ -142,14 +145,12 @@ extension ATIRage {
     /// (the Mac OS driver pads a transfer to a multiple of sixteen words).
     private func hostData(_ value: UInt32) {
         guard var op = hostTransfer else { return }
-        var word = value
+        var word = value // the first byte stored is the low byte
         let total = op.width * op.height, bits = UInt32(op.bytes * 8)
         for _ in 0..<(4 / op.bytes) where op.placed < total {
-            let pixel: UInt32
-            if op.bytes == 4 { pixel = word }
-            else if op.hostBigEndian && op.bytes == 1 { pixel = word >> 24; word <<= 8 }
-            else if op.hostBigEndian { pixel = (word >> 8) & 0xFF | (word & 0xFF) << 8; word >>= 16 }
-            else { pixel = word & ((1 << bits) - 1); word >>= bits }
+            var pixel = word
+            if op.bytes < 4 { pixel &= (1 << bits) - 1; word >>= bits }
+            if op.hostBigEndian { pixel = pixel.byteSwapped >> (32 - bits) }
             plot(op, column: op.placed % op.width, row: op.placed / op.width, host: pixel)
             op.placed += 1
         }

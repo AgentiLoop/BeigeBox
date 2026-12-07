@@ -83,8 +83,8 @@ final class ATIEngineTests: XCTestCase {
 
     /// Thousands and millions of colours: Mac OS puts back the pixels under a closed menu as
     /// big-endian host data (32-bit values from the trace of 2026-12-06; refused before, so
-    /// menus and menu-title highlights stayed on screen). The 16-bit case follows the same rule
-    /// and is not from a trace.
+    /// menus and menu-title highlights stayed on screen). At 16 bits the driver sends
+    /// each pixel with its bytes exchanged (grey 0x6F7B as 0x7B6F), first pixel in the low half.
     func testBigEndianHostDataAtSixteenAndThirtyTwoBits() throws {
         try set(0x100, 0x1400_0180); try set(0x2D0, 0x0006_0606) // screen at 0xC00, 32 bits per pixel
         try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x200); try set(0x330, 3); try set(0x240, 2)
@@ -94,11 +94,11 @@ final class ATIEngineTests: XCTestCase {
         XCTAssertEqual(bytes(9, 19, 4), [0x99, 0x33, 0x33, 0x00]) // blue, green, red: the value as written
         XCTAssertEqual(bytes(10, 19, 4), [0xDD, 0xDD, 0xDD, 0x00])
         XCTAssertEqual(bytes(11, 19, 4), [0, 0, 0, 0])
-        try set(0x2D0, 0x0004_0404) // 16 bits per pixel
+        try set(0x2D0, 0x0003_0303) // 16 bits per pixel (555)
         try set(0x10C, 4 << 16 | 2); try set(0x118, 2 << 16 | 1)
-        try set(0x200, 0x1234_ABCD)
-        XCTAssertEqual(bytes(4, 2, 2), [0x34, 0x12]) // first pixel from the top half
-        XCTAssertEqual(bytes(5, 2, 2), [0xCD, 0xAB])
+        try set(0x200, 0x7B6F_0821)
+        XCTAssertEqual(bytes(4, 2, 2), [0x08, 0x21]) // first pixel from the low half: 0x2108
+        XCTAssertEqual(bytes(5, 2, 2), [0x7B, 0x6F]) // grey 0x6F7B
         XCTAssertTrue(video.unsupportedDraws.isEmpty)
     }
 

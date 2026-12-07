@@ -10,10 +10,11 @@
 /// destinations) draws nothing and is counted in `unsupportedDraws`.
 ///
 /// Not in VGADOC, and inferred from what Mac OS 8.5's ATI driver does:
-/// - HOST_CNTL bit 1 (set for all its host data): the first pixel of each word is at the most
-///   significant end, and pixel values are not byte-swapped. So an 8-bit word holds four
-///   pixels starting with the top byte, a 16-bit word two starting with the top half, and
-///   a 32-bit word is one pixel as written (seen at 8 and 32 bits; 16 follows the same rule).
+/// - HOST_CNTL bit 1 (set for all its host data) means something different at each pixel size.
+///   8 bits: four pixels, the first in the most significant byte. 16 bits: two pixels, the
+///   first in the low half, each with its two bytes exchanged (grey 0x6F7B arrives as 0x7B6F).
+///   32 bits: one pixel exactly as written. Each was settled against the screen: only these
+///   put back what was under a closed menu unchanged.
 /// - SRC_CNTL bit 6 (set for its solid fills only) has no effect on the result.
 /// - The monochrome pattern is anchored at the destination origin, row 0 in the low byte of
 ///   PAT_REG0: the driver always sends QuickDraw's 50 % grey unrotated, low byte first.
@@ -146,7 +147,8 @@ extension ATIRage {
         for _ in 0..<(4 / op.bytes) where op.placed < total {
             let pixel: UInt32
             if op.bytes == 4 { pixel = word }
-            else if op.hostBigEndian { pixel = word >> (32 - bits); word <<= bits }
+            else if op.hostBigEndian && op.bytes == 1 { pixel = word >> 24; word <<= 8 }
+            else if op.hostBigEndian { pixel = (word >> 8) & 0xFF | (word & 0xFF) << 8; word >>= 16 }
             else { pixel = word & ((1 << bits) - 1); word >>= bits }
             plot(op, column: op.placed % op.width, row: op.placed / op.width, host: pixel)
             op.placed += 1

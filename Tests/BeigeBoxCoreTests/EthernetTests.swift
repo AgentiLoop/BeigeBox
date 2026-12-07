@@ -117,6 +117,8 @@ final class EthernetTests: XCTestCase {
         for k in 0..<(mine.count + 6) { written.append(UInt8(try m.bus.read(0x3000 + UInt32(k), width: 1))) }
         XCTAssertEqual(Array(written.prefix(mine.count)), mine)
         XCTAssertEqual(Array(written.dropFirst(mine.count).prefix(4)), BMAC.frameCheckSequence(mine))
+        XCTAssertEqual(try m.bus.read(0x3000 + UInt32(mine.count + 4), width: 2), UInt32(mine.count),
+                       "Receive trailer contains the big-endian frame length")
         // The driver computes the frame length as requested - residual - 2 - 4.
         let residual = try m.bus.read(0x100C).byteSwapped & 0xFFFF
         XCTAssertEqual(1520 - Int(residual) - 2 - 4, mine.count)

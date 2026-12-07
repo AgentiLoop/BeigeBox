@@ -1,0 +1,127 @@
+import XCTest
+@testable import BeigeBoxCore
+
+/// mach64 drawing engine. Register values are those Mac OS 8.5's ATI driver writes at
+/// 640×480, 8 bits per pixel (trace of 2026-12-06): without the engine, window backgrounds
+/// were never painted and text piled up on the Setup Assistant screen.
+final class ATIEngineTests: XCTestCase {
+    private var video: ATIRage!
+    private let screen = 0x480 // DST_OFF_PITCH 0x14000090: offset 0x90 × 8 bytes, pitch 80 × 8 pixels
+
+    override func setUpWithError() throws {
+        video = ATIRage()
+        try video.write(offset: 0x10, width: 4, value: UInt32(0x8100_0000).byteSwapped)
+        try video.write(offset: 0x04, width: 2, value: 0x0200) // memory space
+        try set(0x100, 0x1400_0090); try set(0x180, 0x1400_0090)
+        try set(0x2A8, 0x027F_0000); try set(0x2B4, 0x1996_0000) // scissors 0...639, 0...6550
+        try set(0x2C8, 0xFFFF_FFFF); try set(0x2D0, 0x0002_0202); try set(0x308, 0)
+    }
+
+    /// A 32-bit register write through the little-endian aperture.
+    private func set(_ register: UInt32, _ value: UInt32) throws {
+        try video.memoryWrite(0x817F_FC00 + register, width: 4, value: value.byteSwapped)
+    }
+    private func pixel(_ x: Int, _ y: Int) -> UInt8 { video.vram[screen + y * 640 + x] }
+    private func put(_ x: Int, _ y: Int, _ value: UInt8) { video.vram[screen + y * 640 + x] = value }
+
+    private func solidFill(x: UInt32, y: UInt32, width: UInt32, height: UInt32, color: UInt32) throws {
+        try set(0x2C0, 0); try set(0x2C4, color)
+        try set(0x1B4, 0x40); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x100); try set(0x330, 3)
+        try set(0x10C, x << 16 | y); try set(0x118, width << 16 | height)
+    }
+
+    func testSolidFillStaysInsideRectangleAndScissors() throws {
+        try solidFill(x: 240, y: 338, width: 160, height: 2, color: 0xFFFF_FFFF)
+        for (x, y, expected) in [(240, 338, 0xFF), (399, 339, 0xFF), (239, 338, 0), (400, 338, 0), (240, 337, 0), (240, 340, 0)] {
+            XCTAssertEqual(pixel(x, y), UInt8(expected), "pixel \(x),\(y)")
+        }
+        try set(0x2A8, 0x0012_0011) // scissors: columns 17...18 only
+        try solidFill(x: 16, y: 10, width: 8, height: 1, color: 0x2B2B_2B2B)
+        XCTAssertEqual((16..<24).map { pixel($0, 10) }, [0, 0x2B, 0x2B, 0, 0, 0, 0, 0])
+        XCTAssertEqual(video.rectangleCount, 2)
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
+    func testWidthAloneStartsARectangleWithTheStoredHeight() throws {
+        try solidFill(x: 0, y: 476, width: 1, height: 1, color: 0xFF)
+        try set(0x10C, 639 << 16 | 477); try set(0x110, 2) // DST_WIDTH: Mac OS draws the rounded screen corners this way
+        XCTAssertEqual([638, 639].map { pixel($0, 477) }, [0, 0xFF]) // 639 and the clipped 640
+        try set(0x10C, 100 << 16 | 100); try set(0x110, 0x8000_0003) // bit 31: do not draw
+        XCTAssertEqual(pixel(100, 100), 0)
+        XCTAssertEqual(video.rectangleCount, 2)
+    }
+
+    func testBackgroundColourAsForegroundSourceAndWriteMask() throws {
+        try set(0x2C0, 0x2B2B_2B2B); try set(0x2C4, 0xFFFF_FFFF)
+        try set(0x2D4, 0x0007_0007); try set(0x2D8, 1); try set(0x330, 3)
+        try set(0x10C, 5 << 16 | 5); try set(0x118, 1 << 16 | 1)
+        XCTAssertEqual(pixel(5, 5), 0x2B)
+        try set(0x2C8, 0x0F); try set(0x2D4, 0x0005_0005) // XOR, low four bits only
+        try set(0x10C, 5 << 16 | 5); try set(0x118, 1 << 16 | 1)
+        XCTAssertEqual(pixel(5, 5), 0x20)
+    }
+
+    /// QuickDraw's 50 % grey as the monochrome selector: foreground mix "leave", background mix "invert".
+    func testMonochromePatternSelectsBetweenTheTwoMixes() throws {
+        try set(0x280, 0x55AA_55AA); try set(0x284, 0x55AA_55AA)
+        try set(0x2D4, 0x0003_0000); try set(0x2D8, 0x0001_0100); try set(0x330, 0x0100_0003)
+        try set(0x10C, 8 << 16 | 8); try set(0x118, 4 << 16 | 2)
+        XCTAssertEqual((8..<12).map { pixel($0, 8) }, [0, 0xFF, 0, 0xFF]) // row 0 of the pattern is 0xAA, leftmost pixel in bit 7
+        XCTAssertEqual((8..<12).map { pixel($0, 9) }, [0xFF, 0, 0xFF, 0])
+    }
+
+    func testBigEndianHostDataIsClippedAndExcessIsDiscarded() throws {
+        try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x200); try set(0x330, 3)
+        try set(0x240, 2); try set(0x2A8, 0x0025_0022) // scissors: columns 34...37
+        try set(0x10C, 32 << 16 | 20); try set(0x118, 8 << 16 | 2)
+        for word: UInt32 in [0x0102_0304, 0x0506_0708, 0x1112_1314, 0x1516_1718, 0x7777_7777] { try set(0x200, word) }
+        XCTAssertEqual((32..<40).map { pixel($0, 20) }, [0, 0, 3, 4, 5, 6, 0, 0])
+        XCTAssertEqual((32..<40).map { pixel($0, 21) }, [0, 0, 0x13, 0x14, 0x15, 0x16, 0, 0])
+        XCTAssertEqual(pixel(34, 22), 0)
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
+    /// The desktop pattern: a tile kept below the visible screen, entered part-way down ("rotated").
+    func testTiledBlitWithRotation() throws {
+        let tile = 0x480 + 640 * 480 // SRC_OFF_PITCH 0x06009690: offset 0x9690 × 8, pitch 24 × 8 = 192 pixels
+        for y in 0..<4 { for x in 0..<4 { video.vram[tile + y * 192 + x] = UInt8(0x10 * (y + 1) + x) } }
+        try set(0x180, 0x0600_9690)
+        try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x300); try set(0x330, 0x0003_0003)
+        try set(0x18C, 1 << 16 | 2)   // start at tile column 1, row 2
+        try set(0x198, 3 << 16 | 2)   // 3 columns and 2 rows remain before the tile repeats
+        try set(0x1A4, 0); try set(0x1B0, 4 << 16 | 4)
+        try set(0x10C, 50 << 16 | 60); try set(0x118, 6 << 16 | 4)
+        XCTAssertEqual((50..<56).map { pixel($0, 60) }, [0x31, 0x32, 0x33, 0x30, 0x31, 0x32])
+        XCTAssertEqual((50..<56).map { pixel($0, 61) }, [0x41, 0x42, 0x43, 0x40, 0x41, 0x42])
+        XCTAssertEqual((50..<56).map { pixel($0, 62) }, [0x11, 0x12, 0x13, 0x10, 0x11, 0x12])
+        XCTAssertEqual((50..<56).map { pixel($0, 63) }, [0x21, 0x22, 0x23, 0x20, 0x21, 0x22])
+    }
+
+    func testOverlappingCopyFollowsTheDirectionBits() throws {
+        for x in 0..<6 { put(200 + x, 300, UInt8(x + 1)) }
+        try set(0x180, 0x1400_0090); try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x300)
+        try set(0x330, 2) // right to left, top to bottom: copy 200...205 to 202...207
+        try set(0x18C, 205 << 16 | 300); try set(0x10C, 207 << 16 | 300); try set(0x118, 6 << 16 | 1)
+        XCTAssertEqual((200..<208).map { pixel($0, 300) }, [1, 2, 1, 2, 3, 4, 5, 6])
+    }
+
+    func testOperationsNotImplementedDrawNothingAndAreCounted() throws {
+        try set(0x2C4, 0xFF); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x100); try set(0x330, 3)
+        try set(0x10C, 0); try set(0x120, 10)                    // Bresenham line
+        try set(0x2D8, 0x0002_0100); try set(0x118, 8 << 16 | 1) // monochrome host data
+        try set(0x2D8, 0x100); try set(0x2D4, 0x0017_0007); try set(0x118, 8 << 16 | 1) // averaging mix
+        XCTAssertEqual(video.unsupportedDraws, ["line": 1, "monochrome host data": 1, "mix 23": 1])
+        XCTAssertEqual((0..<8).map { pixel($0, 0) }, [UInt8](repeating: 0, count: 8))
+        XCTAssertEqual(video.rectangleCount, 0)
+    }
+
+    func testTrajectoryRegisterCombinesFourControlRegisters() throws {
+        try set(0x1B4, 0x40); try set(0x240, 2)
+        try set(0x330, 0x1103_0023)
+        XCTAssertEqual(video.registers[0x130 / 4], 0x23)
+        XCTAssertEqual(video.registers[0x1B4 / 4], 0x43)
+        XCTAssertEqual(video.registers[0x288 / 4], 1)
+        XCTAssertEqual(video.registers[0x240 / 4], 3)
+        XCTAssertEqual(try video.memoryRead(0x817F_FF30, width: 4).byteSwapped, 0x1103_0023)
+    }
+}

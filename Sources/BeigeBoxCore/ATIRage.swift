@@ -12,7 +12,7 @@ import Foundation
 /// CRTC_VLINE_CRNT_VLINE(0x10), CRTC_OFF_PITCH(0x14), CRTC_INT_CNTL(0x18),
 /// CRTC_GEN_CNTL(0x1C), CLOCK_CNTL(0x90), MEM_CNTL(0xB0), DAC_REGS(0xC0),
 /// DAC_CNTL(0xC4), CONFIG_CHIP_ID(0xE0), FIFO_STAT(0x310), GUI_STAT(0x338).
-/// Drawing-engine registers are stored; no acceleration is performed.
+/// The drawing engine (rectangle fills and blits) is in ATIRage+Engine.swift.
 public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     public static let vramSize = 4 * 1024 * 1024
     public let vram: UnsafeMutablePointer<UInt8>
@@ -67,6 +67,13 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         return rom
     }
     var configMisc = [UInt8](repeating: 0, count: 256)
+    /// Diagnostic trace of memory-mapped register writes: register offset and its value afterwards.
+    public var trace: ((Int, UInt32) -> Void)?
+    /// Drawing engine (ATIRage+Engine.swift): a rectangle still waiting for host data, the
+    /// rectangles started, and operations asked for but not implemented, by kind.
+    var hostTransfer: Rectangle?
+    public internal(set) var rectangleCount = 0
+    public internal(set) var unsupportedDraws: [String: Int] = [:]
     /// Instruction counter supplied by the machine for raster timing.
     public var clock: () -> UInt64 = { 0 }
     public var instructionsPerFrame: UInt64 = 2_000_000
@@ -86,6 +93,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         palette = [UInt8](repeating: 0, count: 768)
         dacWriteIndex = 0; dacWriteComponent = 0; dacReadIndex = 0; dacReadComponent = 0; dacMask = 0xFF
         memoryBase = 0; ioBase = 0; command = 0; romBase = 0
+        hostTransfer = nil
         configMisc = [UInt8](repeating: 0, count: 256)
         registers[0xB0 / 4] = 0x0000_0003           // MEM_CNTL: 4 MiB
         registers[0xE0 / 4] = 0x9A00_4755           // CONFIG_CHIP_ID: GT-B rev 0x9A
@@ -187,6 +195,9 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
                 if bigEndian { byteAddress ^= 3 }
                 writeRegisterByte(byteAddress - 0x7F_FC00, UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF))
             }
+            let first = (local - 0x7F_FC00) & ~3
+            if first >= 0x100 && width == 4 && local & 3 == 0 { engineWrite(first) }
+            trace?(first, registers[first >> 2])
             return
         }
         let swap = bigEndian ? frameBufferSwap : 0
@@ -256,6 +267,8 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             default: return UInt8(dacReadIndex)
             }
         case 0x310 / 4, 0x338 / 4: value = 0 // FIFO empty, engine idle
+        case 0x330 / 4: // GUI_TRAJ_CNTL reads back the four registers it combines
+            value = registers[0x130 / 4] & 0xFFF | (registers[0x1B4 / 4] & 0x1F) << 16 | (registers[0x288 / 4] & 7) << 24 | (registers[0x240 / 4] & 1) << 28
         default: break
         }
         return UInt8((value >> shift) & 0xFF)

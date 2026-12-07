@@ -13,11 +13,13 @@ final class AudioOutput: @unchecked Sendable {
         var samples: [Int16] = []   // interleaved stereo
         var head = 0
         var rendered = 0, missing = 0
+        var waiting = false
         /// When the device first found the queue dry, and when frames last arrived (uptime, ns).
         var dryAt: UInt64? = nil, lastArrival: UInt64 = 0
         var frames: Int { (samples.count - head) / 2 }
     }
     private let queue = OSAllocatedUnfairLock(initialState: Queue())
+    private let consumed = DispatchSemaphore(value: 0)
     private let engine = AVAudioEngine()
     private var node: AVAudioSourceNode?
     private var rate = 0
@@ -52,26 +54,29 @@ final class AudioOutput: @unchecked Sendable {
     private func start(_ rate: Int) -> Bool {
         engine.stop()
         if let node { engine.detach(node) }
-        queue.withLock { $0.samples = []; $0.head = 0 }
+        queue.withLock { $0.samples = []; $0.head = 0; $0.waiting = false }
         guard let format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 2) else { return false }
         let queue = self.queue
+        let consumed = self.consumed
         let node = AVAudioSourceNode(format: format) { silence, _, frameCount, list in
             let buffers = UnsafeMutableAudioBufferListPointer(list)
             guard buffers.count == 2, let left = buffers[0].mData?.assumingMemoryBound(to: Float.self),
                   let right = buffers[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
             let wanted = Int(frameCount)
-            let available = queue.withLock { q -> Int in
+            let (available, wake) = queue.withLock { q -> (Int, Bool) in
                 let n = min(wanted, q.frames)
                 for k in 0..<n {
                     left[k] = Float(q.samples[q.head + 2 * k]) / 32768
                     right[k] = Float(q.samples[q.head + 2 * k + 1]) / 32768
                 }
                 q.head += 2 * n
-                if q.head > 65536 { q.samples.removeFirst(q.head); q.head = 0 }
                 q.rendered += n
                 if n < wanted && q.dryAt == nil { q.dryAt = DispatchTime.now().uptimeNanoseconds }
-                return n
+                let wake = q.waiting && n > 0
+                if wake { q.waiting = false }
+                return (n, wake)
             }
+            if wake { consumed.signal() }
             for k in available..<wanted { left[k] = 0; right[k] = 0 }
             silence.pointee = ObjCBool(available == 0)
             return noErr
@@ -99,13 +104,20 @@ final class AudioOutput: @unchecked Sendable {
             // Dry since the previous block of the same sound (blocks less than 250 ms apart): a gap was heard.
             if let dry = q.dryAt, now - q.lastArrival < 250_000_000, now > dry { q.missing += Int(now - dry) * rate / 1_000_000_000 }
             q.dryAt = nil; q.lastArrival = now
+            // Compact only on the producer, never in the host audio callback.
+            if q.head > 65536 { q.samples.removeFirst(q.head); q.head = 0 }
             q.samples.append(contentsOf: samples)
         }
         let limit = samples.count / 2 + rate / 20
-        var waited = 0
-        while queue.withLock({ $0.frames }) > limit && waited < 1000 && engine.isRunning {
-            usleep(1000)
-            waited += 1
+        let deadline = DispatchTime.now() + .seconds(1)
+        while DispatchTime.now() < deadline && engine.isRunning {
+            let waiting = queue.withLock { q in
+                q.waiting = q.frames > limit
+                return q.waiting
+            }
+            if !waiting { break }
+            _ = consumed.wait(timeout: min(deadline, .now() + .milliseconds(50)))
         }
+        queue.withLock { $0.waiting = false }
     }
 }

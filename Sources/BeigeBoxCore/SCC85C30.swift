@@ -14,7 +14,15 @@ public final class SCC85C30 {
     /// Hard reset: write registers, pointers and queued bytes are cleared on both channels.
     public func reset() {
         for c in channels { c.write = [UInt8](repeating: 0, count: 16); c.pointer = 0; c.receive = []; c.transmitted = [] }
+        ltpcStart = [0, 0]
     }
+    /// LocalTalk (LTPC) Start A and Start B, bit 0 each: armed, the LTPC watches the transmit
+    /// line for the marks that end a LocalTalk packet and then sets its bit in Detect AB
+    /// (CHRP I/O Device Reference 9.8.2–9.8.4, offsets per change notice ACR00008).
+    var ltpcStart: [UInt8] = [0, 0] // [A, B]
+    /// LTPC Detect AB: bit 1 = A, bit 0 = B, set until Start is cleared. Bytes leave this
+    /// model's transmitter at once, so an armed LTPC always finds the line already idle.
+    var ltpcDetect: UInt8 { ltpcStart[0] << 1 | ltpcStart[1] }
     let channels = [Channel(), Channel()] // [A, B]
     public var onTransmit: ((Int, UInt8) -> Void)?
     /// Access histogram (diagnostics): "A R0", "B W5", "B data R" …

@@ -103,6 +103,9 @@ extension Heathrow: PCIMemoryTarget {
             return try via.read(offset: (offset - 0x16000) >> 9, width: 1)
         case 0x13000..<0x13040 where width == 1 && offset & 0xF == 0:
             return UInt32(scc.read(offset - 0x13000))
+        case 0x13090 where width == 1: return UInt32(scc.ltpcStart[0])
+        case 0x130A0 where width == 1: return UInt32(scc.ltpcStart[1])
+        case 0x130B0 where width == 1: return UInt32(scc.ltpcDetect)
         case 0x60000..<0x80000 where width == 1 && offset & 0xF == 0:
             return UInt32(nvram[Int(offset - 0x60000) >> 4])
         case 0x10000..<0x10100 where width == 1 && offset & 0xF == 0:
@@ -181,6 +184,9 @@ extension Heathrow: PCIMemoryTarget {
             try via.write(offset: (offset - 0x16000) >> 9, width: 1, value: value)
         case 0x13000..<0x13040 where width == 1 && offset & 0xF == 0:
             scc.write(offset - 0x13000, UInt8(truncatingIfNeeded: value))
+        case 0x13090 where width == 1: scc.ltpcStart[0] = UInt8(value & 1)
+        case 0x130A0 where width == 1: scc.ltpcStart[1] = UInt8(value & 1)
+        case 0x130B0 where width == 1: break // Detect AB is read-only
         case 0x60000..<0x80000 where width == 1 && offset & 0xF == 0:
             nvram[Int(offset - 0x60000) >> 4] = UInt8(truncatingIfNeeded: value)
         case 0x10000..<0x10100 where width == 1 && offset & 0xF == 0:

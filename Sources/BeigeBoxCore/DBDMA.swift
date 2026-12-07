@@ -44,7 +44,7 @@ public final class DBDMAChannel {
         status = (status & ~mask) | value
         if status & 0x8000 != 0 && !wasRunning { status |= 0x0400; status &= ~0x0800 }
         if status & 0x8000 == 0 { status &= ~0x0400 }
-        if status & 0x2000 != 0 { status &= ~0x2000 } // FLUSH completes immediately
+        if status & 0x0400 == 0 { status &= ~0x2000 } // FLUSH: nothing to do unless a command is executing (see run)
     }
 
     private func condition(_ select: UInt32, _ mode: UInt32) -> Bool {
@@ -56,6 +56,15 @@ public final class DBDMAChannel {
     /// Execute up to `budget` descriptors against physical memory.
     public func run(bus: MemoryBus, budget: Int) {
         var remaining = budget
+        if status & 0x2000 != 0 {
+            // FLUSH: a channel executing an INPUT command reports its progress in the descriptor
+            // (xferStatus with the flush bit still set, and resCount), then clears the bit.
+            // An INPUT that is still waiting here has received nothing: resCount = reqCount.
+            if let w0 = try? bus.read(commandPointer).byteSwapped, w0 >> 28 == 2 || w0 >> 28 == 3 {
+                try? bus.write(commandPointer &+ 12, value: (w0 & 0xFFFF | (status & 0xFFFF) << 16).byteSwapped)
+            }
+            status &= ~0x2000
+        }
         if let next = waitingNext {
             if condition(waitSelect, 1) && status & 0x8400 == 0x8400 { return }
             waitingNext = nil

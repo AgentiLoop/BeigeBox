@@ -47,6 +47,8 @@ public final class Machine {
         cuda.onReset = { [unowned self] in self.resetRequested = true }
         // Sound output/input DMA (channels 8/9) stream at 44.1 kHz, 16-bit stereo.
         for k in [8, 9] { heathrow.dbdma[k].bytesPerInstruction = 176_400 / Double(cuda.instructionsPerSecond) }
+        // Serial receive DMA (channels 5 and 7): nothing is connected to the ports, so no byte arrives.
+        for k in [5, 7] { heathrow.dbdma[k].input = { _ in nil } }
         let mesh = heathrow.mesh
         mesh.dma = heathrow.dbdma[0]
         mesh.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(12, asserted) }

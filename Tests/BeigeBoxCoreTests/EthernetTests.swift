@@ -125,6 +125,43 @@ final class EthernetTests: XCTestCase {
         XCTAssertEqual(m.heathrow.interruptEvents[0] & (1 << 3), 1 << 3, "receive DMA interrupt")
     }
 
+    func testReceiveEndOfFrameBranchesAndCompletesEachDescriptor() throws {
+        let m = try machine()
+        let ethernet = m.heathrow.ethernet, link = LoopbackEthernetLink()
+        ethernet.link = link
+        let frames = [590, 60].map { count in
+            ethernet.macAddress + [UInt8](repeating: 0x5A, count: count - 6)
+        }
+        try set(m, BMAC.rxcfg, UInt16(BMAC.rxMACEnable))
+        let dma = m.heathrow.dbdma[3]
+        dma.branchSelect = 0x0040_0040
+        dma.interruptSelect = 0x0040_0040
+        try descriptor(m, 0x1000, [0x2014_0600, 0x3000, 0x1020, 0])
+        try descriptor(m, 0x1010, [0x7000_0000, 0, 0, 0])
+        try descriptor(m, 0x1020, [0x6000_0000, 0, 0, 0])
+        try descriptor(m, 0x1030, [0x2014_0600, 0x4000, 0x1050, 0])
+        try descriptor(m, 0x1040, [0x7000_0000, 0, 0, 0])
+        try descriptor(m, 0x1050, [0x7000_0000, 0, 0, 0])
+        dma.commandPointer = 0x1000
+        dma.writeControl(0x8000_8000)
+        dma.run(bus: m.bus, budget: 8)
+        XCTAssertEqual(dma.commandPointer, 0x1000, "No packet: do not complete or branch")
+        XCTAssertFalse(dma.interruptRaised)
+        link.incoming = frames
+        dma.run(bus: m.bus, budget: 8)
+        XCTAssertEqual(dma.commandPointer, 0x1050)
+        XCTAssertTrue(dma.interruptRaised, "S6 signals receive completion")
+        for (index, frame) in frames.enumerated() {
+            let result = try m.bus.read(index == 0 ? 0x100C : 0x103C).byteSwapped
+            XCTAssertEqual(result & 0xFFFF, UInt32(1536 - frame.count - 6))
+            XCTAssertEqual((result >> 16) & 0x0140, 0x0140, "Current descriptor reports BT and S6")
+            let address: UInt32 = index == 0 ? 0x3000 : 0x4000
+            XCTAssertEqual(try m.bus.read(address + UInt32(frame.count + 4), width: 2), UInt32(frame.count))
+        }
+        XCTAssertEqual((try m.bus.read(0x102C).byteSwapped >> 16) & 0x0100, 0,
+                       "A non-branching command must not inherit the previous BT bit")
+    }
+
     func testStatusEventsReadClearAndDriveTheInterrupt() {
         let ethernet = BMAC()
         var asserted = [Bool]()

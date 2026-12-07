@@ -32,9 +32,10 @@ struct BeigeBoxCommand {
                            there first (16...8192); an existing image is never overwritten
               --display    open a live Metal window showing the emulated ATI display; click it to
                            capture mouse and keyboard, Escape releases the pointer to the host
-              --ethernet IF  bridge the guest's Ethernet port onto host interface IF (e.g. en0)
-                           through BPF: the guest has its own MAC address and takes its own
-                           address from that network. Needs read/write access to /dev/bpf*.
+              --ethernet shared|off|IF  default: shared (NAT through the host, including Wi-Fi).
+                           Shared mode supplies DHCP, router 10.0.2.2 and DNS 10.0.2.3.
+                           off disconnects; IF (e.g. en0) selects the BPF LAN bridge instead,
+                           which needs read/write access to /dev/bpf*.
                            BEIGEBOX_MAC=xx:xx:xx:xx:xx:xx sets the guest's address.
 
               --survey     log unmapped accesses instead of stopping (reads = all ones,
@@ -125,12 +126,19 @@ struct BeigeBoxCommand {
             guard bytes.count == 6 else { throw EmulationError.configuration("BEIGEBOX_MAC must be six hex bytes") }
             machine.heathrow.ethernet.macAddress = bytes
         }
-        if let interface = options["--ethernet"] {
-            let ethernet = machine.heathrow.ethernet
-            ethernet.link = try BPFEthernetLink(interface: interface, macAddress: ethernet.macAddress)
-            print("Ethernet: bridged onto \(interface), guest address "
-                  + ethernet.macAddress.map { String(format: "%02X", $0) }.joined(separator: ":"))
+        let ethernet = machine.heathrow.ethernet
+        let network = options["--ethernet"] ?? "shared"
+        switch network {
+        case "shared":
+            ethernet.link = try SharedEthernetLink()
+            print("Ethernet: shared NAT, DHCP 10.0.2.15, router 10.0.2.2, DNS 10.0.2.3")
+        case "off":
+            print("Ethernet: disconnected (--ethernet off)")
+        default:
+            ethernet.link = try BPFEthernetLink(interface: network, macAddress: ethernet.macAddress)
+            print("Ethernet: bridged onto \(network)")
         }
+        print("Ethernet guest address: " + ethernet.macAddress.map { String(format: "%02X", $0) }.joined(separator: ":"))
         let bus = machine.bus, cpu = machine.cpu
         // BEIGEBOX_CLOCK=<unix seconds>: deterministic guest clock (see Cuda.fixedClock).
         machine.cuda.fixedClock = Int64(ProcessInfo.processInfo.environment["BEIGEBOX_CLOCK"] ?? "")

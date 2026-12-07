@@ -212,6 +212,40 @@ final class ATIEngineTests: XCTestCase {
         }
     }
 
+    func testMonochromeHostRowsArePackedUnlessByteAlignmentIsEnabled() throws {
+        for aligned in [false, true] {
+            for lsbFirst in [false, true] {
+                for width in [5, 8, 16, 33] {
+                    let height = 11
+                    try set(0x2D0, 2 | (lsbFirst ? 0x0100_0000 : 0))
+                    try set(0x2C0, 0x11); try set(0x2C4, 0xAA)
+                    try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x0002_0100)
+                    try set(0x330, 3); try set(0x240, aligned ? 1 : 0)
+                    try set(0x10C, 0); try set(0x118, UInt32(width) << 16 | UInt32(height))
+                    let rowBits = aligned ? (width + 7) / 8 * 8 : width
+                    var data = [UInt8](repeating: 0, count: (rowBits * height + 31) / 32 * 4)
+                    for y in 0..<height { for x in 0..<width {
+                        if (x + y * 3) % 7 < 3 {
+                            let bit = y * rowBits + x
+                            data[bit / 8] |= 1 << UInt8(lsbFirst ? bit % 8 : 7 - bit % 8)
+                        }
+                    } }
+                    for i in stride(from: 0, to: data.count, by: 4) {
+                        let word = data[i..<(i + 4)].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+                        try host(word)
+                    }
+                    XCTAssertNil(video.hostTransfer, "width \(width), aligned \(aligned), LSB \(lsbFirst)")
+                    for y in 0..<height {
+                        XCTAssertEqual((0..<width).map { pixel($0, y) },
+                                       (0..<width).map { UInt8(($0 + y * 3) % 7 < 3 ? 0xAA : 0x11) },
+                                       "row \(y), width \(width), aligned \(aligned), LSB \(lsbFirst)")
+                    }
+                }
+            }
+        }
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
     func testOperationsNotImplementedDrawNothingAndAreCounted() throws {
         try set(0x2C4, 0xFF); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x100); try set(0x330, 3)
         try set(0x10C, 0)

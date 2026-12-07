@@ -321,8 +321,8 @@ extension ATIRage {
         var word = value // the first byte stored is the low byte
         let total = op.width * op.height, bits = UInt32(op.bytes * 8)
         if op.monoHost {
-            // One bit per pixel, bytes in the order stored. A row's unused bits are skipped: to the
-            // next byte with HOST_BYTE_ALIGN, otherwise to the next 32-bit word.
+            // One bit per pixel, bytes in the order stored. HOST_BYTE_ALIGN skips the rest
+            // of a byte at a row boundary; otherwise pixels remain packed across rows.
             scan: for byte in 0..<4 {
                 let data = UInt8(truncatingIfNeeded: word >> UInt32(byte * 8))
                 for bit in 0..<8 {
@@ -331,7 +331,7 @@ extension ATIRage {
                     let on = data >> UInt8(op.firstPixelAtLSB ? bit : 7 - bit) & 1 != 0
                     plot(op, column: column, row: op.placed / op.width, host: 0, select: on)
                     op.placed += 1
-                    if column == op.width - 1 { if op.hostByteAlign { break } else { break scan } }
+                    if column == op.width - 1 && op.hostByteAlign { break }
                 }
             }
             if op.placed == total { hostTransfer = nil; finish(op) } else { hostTransfer = op }

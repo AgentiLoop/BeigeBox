@@ -129,7 +129,7 @@ public final class PowerPC750 {
     /// Executes one instruction or takes one pending interrupt.
     /// Guest-visible exceptions are delivered architecturally; only emulator
     /// limitations (unmapped hardware, unimplemented features) throw.
-    @discardableResult
+    @inline(__always) @discardableResult
     public func step() throws -> UInt32 {
         advanceTime()
         if msr & Self.msrEE != 0 {

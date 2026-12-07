@@ -118,8 +118,11 @@ final class EthernetTests: XCTestCase {
         for k in 0..<(mine.count + 6) { written.append(UInt8(try m.bus.read(0x3000 + UInt32(k), width: 1))) }
         XCTAssertEqual(Array(written.prefix(mine.count)), mine)
         XCTAssertEqual(Array(written.dropFirst(mine.count).prefix(4)), BMAC.frameCheckSequence(mine))
-        XCTAssertEqual(try m.bus.read(0x3000 + UInt32(mine.count + 4), width: 2), UInt32(mine.count),
-                       "Receive trailer contains the big-endian frame length")
+        let receivedLength = try m.bus.read(0x3000 + UInt32(mine.count + 4), width: 2)
+        XCTAssertEqual(receivedLength, UInt32(mine.count + 4),
+                       "Receive trailer length includes the four FCS bytes")
+        XCTAssertEqual(receivedLength - 4, UInt32(mine.count),
+                       "Mac OS subtracts the FCS before delivering the frame")
         // The driver computes the frame length as requested - residual - 2 - 4.
         let residual = try m.bus.read(0x100C).byteSwapped & 0xFFFF
         XCTAssertEqual(1520 - Int(residual) - 2 - 4, mine.count)
@@ -158,7 +161,7 @@ final class EthernetTests: XCTestCase {
             XCTAssertEqual(result & 0xFFFF, UInt32(1536 - frame.count - 6))
             XCTAssertEqual((result >> 16) & 0x0140, 0x0140, "Current descriptor reports BT and S6")
             let address: UInt32 = index == 0 ? 0x3000 : 0x4000
-            XCTAssertEqual(try m.bus.read(address + UInt32(frame.count + 4), width: 2), UInt32(frame.count))
+            XCTAssertEqual(try m.bus.read(address + UInt32(frame.count + 4), width: 2), UInt32(frame.count + 4))
         }
         XCTAssertEqual((try m.bus.read(0x102C).byteSwapped >> 16) & 0x0100, 0,
                        "A non-branching command must not inherit the previous BT bit")

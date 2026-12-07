@@ -34,6 +34,8 @@ public final class DBDMAChannel {
     public var output: (([UInt8], Bool) -> Void)?
     /// Device side: supplies bytes for INPUT commands (nil = device not ready, wait).
     public var input: ((Int) -> [UInt8]?)?
+    /// Device status pins sampled after an INPUT transfer (e.g. Ethernet S6 end-of-frame).
+    public var inputStatus: (() -> UInt8)?
     /// Diagnostic trace of INPUT descriptors.
     public var trace: ((String) -> Void)?
 
@@ -101,6 +103,7 @@ public final class DBDMAChannel {
                 trace?("INPUT cmd \(command) req \(count) got \(bytes.count) at \(String(address, radix: 16)) descriptor \(String(p, radix: 16))")
                 bus.writeDMA(address, bytes: bytes.prefix(count))
                 residual = max(0, count - bytes.count)
+                if let inputStatus { status = (status & ~0xFF) | UInt32(inputStatus()) }
             case 4: // STORE_QUAD: store cmdDep (1, 2 or 4 bytes) at address
                 let width = count & 7 == 4 ? 4 : (count & 7 == 2 ? 2 : 1)
                 let value = width == 4 ? dependency.byteSwapped : (width == 2 ? UInt32(UInt16(truncatingIfNeeded: dependency).byteSwapped) : dependency & 0xFF)
@@ -115,12 +118,12 @@ public final class DBDMAChannel {
             case 7: status &= ~0x0400; return // STOP
             default: status |= 0x0800; status &= ~0x0400; return
             }
-            // Write back residual count and transfer status.
-            try? bus.write(p + 12, value: (UInt32(residual) | (status & 0xFFFF) << 16).byteSwapped)
             if condition(interruptSelect, i) { interruptRaised = true }
             let next: UInt32
             if condition(branchSelect, b) { next = dependency; status |= 0x0100 }
             else { next = p &+ 16; status &= ~0x0100 }
+            // BT describes this command's branch, not the previous command's.
+            try? bus.write(p + 12, value: (UInt32(residual) | (status & 0xFFFF) << 16).byteSwapped)
             if w != 0 && condition(waitSelect, w) { waitingNext = next; return }
             commandPointer = next
         }

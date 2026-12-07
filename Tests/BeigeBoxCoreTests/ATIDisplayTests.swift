@@ -1,0 +1,98 @@
+import XCTest
+@testable import BeigeBoxCore
+
+/// The attached display: the EDID block the card's FCode publishes, and the CRTC at the
+/// resolutions that block adds to the guest's list (measured 2026-12-07 in Monitors &
+/// Sound: with the EDID the Mac OS ROM's Rage Pro driver offers up to 1600×1200 at 75 Hz,
+/// without it only what the monitor sense code describes).
+final class ATIDisplayTests: XCTestCase {
+    private var video: ATIRage!
+
+    override func setUpWithError() throws {
+        video = ATIRage()
+        try video.write(offset: 0x10, width: 4, value: UInt32(0x8100_0000).byteSwapped)
+        try video.write(offset: 0x04, width: 2, value: 0x0200) // memory space
+    }
+
+    private func set(_ register: UInt32, _ value: UInt32) throws {
+        try video.memoryWrite(0x817F_FC00 + register, width: 4, value: value.byteSwapped)
+    }
+
+    /// CRTC_H_TOTAL_DISP, CRTC_V_TOTAL_DISP, CRTC_OFF_PITCH and CRTC_GEN_CNTL for a
+    /// screen that starts at the beginning of video memory, as the Mac OS driver sets them.
+    private func programCRTC(width: Int, height: Int, depthCode: UInt32) throws {
+        try set(0x00, UInt32(width / 8 - 1) << 16)
+        try set(0x08, UInt32(height - 1) << 16)
+        try set(0x14, UInt32(width / 8) << 22)
+        try set(0x1C, 0x0200_0000 | depthCode << 8)
+    }
+
+    func testEDIDBlockDescribesAMultipleScanDisplay() {
+        let edid = ATIRage.displayEDID
+        XCTAssertEqual(edid.count, 128)
+        XCTAssertEqual(Array(edid[0..<8]), [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00])
+        XCTAssertEqual(Array(edid[18..<20]), [1, 3])                       // EDID 1.3
+        XCTAssertEqual(edid.reduce(0) { ($0 + Int($1)) & 0xFF }, 0)        // checksum
+        // Established timings: 640×480 at 60/67/72/75 and 800×600 at 56/60; 800×600 at
+        // 72/75, 832×624 at 75, 1024×768 at 60/70/75 and 1280×1024 at 75; 1152×870 at 75.
+        XCTAssertEqual(Array(edid[35..<38]), [0x3F, 0xEF, 0x80])
+        // Standard timings: 1600×1200 at 60 and 75 Hz are the pair the driver accepts
+        // (horizontal pixels / 8 - 31 = 169, aspect 4:3, refresh - 60).
+        XCTAssertTrue(stride(from: 38, to: 54, by: 2).contains { Array(edid[$0..<$0 + 2]) == [0xA9, 0x40] })
+        XCTAssertTrue(stride(from: 38, to: 54, by: 2).contains { Array(edid[$0..<$0 + 2]) == [0xA9, 0x4F] })
+        // First detailed timing: VESA 1600×1200 at 60 Hz, 162.00 MHz, 2160 × 1250 total.
+        let detailed = Array(edid[54..<72])
+        XCTAssertEqual(Int(detailed[0]) | Int(detailed[1]) << 8, 16200)
+        XCTAssertEqual(Int(detailed[2]) | Int(detailed[4] >> 4) << 8, 1600)
+        XCTAssertEqual(Int(detailed[5]) | Int(detailed[7] >> 4) << 8, 1200)
+        // Fourth descriptor names the display, which Monitors & Sound shows as its title.
+        XCTAssertEqual(Array(edid[108..<113]), [0, 0, 0, 0xFC, 0])
+        XCTAssertTrue(String(decoding: edid[113..<124], as: UTF8.self).hasPrefix("BeigeBox 21"))
+    }
+
+    func testFCodePublishesTheEDIDPropertyAndDropsItWhenThereIsNone() {
+        func contains(_ rom: [UInt8], _ pattern: [UInt8]) -> Bool {
+            pattern.count <= rom.count && (0...(rom.count - pattern.count)).contains { Array(rom[$0..<$0 + pattern.count]) == pattern }
+        }
+        // b(") of the block, encode-bytes, b(") "EDID", property.
+        let name: [UInt8] = [0x12, 4, 0x45, 0x44, 0x49, 0x44, 0x01, 0x10]
+        XCTAssertTrue(contains(video.expansionROM, [0x12, 128] + ATIRage.displayEDID + [0x01, 0x15] + name))
+        let other = [UInt8](repeating: 0x5A, count: 128)
+        video.edid = other
+        XCTAssertTrue(contains(video.expansionROM, [0x12, 128] + other + [0x01, 0x15] + name))
+        video.edid = []
+        XCTAssertFalse(contains(video.expansionROM, name))
+        // The FCode stays valid: its header length and checksum cover what follows.
+        let rom = video.expansionROM
+        let start = 0x40, length = Int(rom[start + 4]) << 24 | Int(rom[start + 5]) << 16 | Int(rom[start + 6]) << 8 | Int(rom[start + 7])
+        let sum = rom[(start + 8)..<(start + length)].reduce(0) { ($0 + Int($1)) & 0xFFFF }
+        XCTAssertEqual(sum, Int(rom[start + 2]) << 8 | Int(rom[start + 3]))
+    }
+
+    func testCRTCRendersSixteenHundredByTwelveHundred() throws {
+        try programCRTC(width: 1600, height: 1200, depthCode: 2) // 8 bits per pixel
+        video.palette[3 * 7] = 0x10; video.palette[3 * 7 + 1] = 0x20; video.palette[3 * 7 + 2] = 0x30
+        video.vram[0] = 7
+        video.vram[1199 * 1600 + 1599] = 7
+        let frame = try XCTUnwrap(video.snapshot())
+        XCTAssertEqual(frame.width, 1600)
+        XCTAssertEqual(frame.height, 1200)
+        XCTAssertEqual(Array(frame.pixels[0..<3]), [0x30, 0x20, 0x10])
+        let last = (1199 * 1600 + 1599) * 4
+        XCTAssertEqual(Array(frame.pixels[last..<(last + 3)]), [0x30, 0x20, 0x10])
+    }
+
+    /// 1600×1200 in millions of colours needs 7.3 MiB and 1920×1080 needs 7.9 MiB: both
+    /// fit in the 8 MiB the card reports, which is why that is its size.
+    func testDeepestModesFitInVideoMemory() throws {
+        for (width, height) in [(1600, 1200), (1920, 1080)] {
+            XCTAssertLessThanOrEqual(width * height * 4, ATIRage.vramSize)
+            try programCRTC(width: width, height: height, depthCode: 6) // 32 bits per pixel
+            let last = (height - 1) * width * 4 + (width - 1) * 4
+            video.vram[last] = 0x44; video.vram[last + 1] = 0x55; video.vram[last + 2] = 0x66
+            let frame = try XCTUnwrap(video.snapshot())
+            XCTAssertEqual([frame.width, frame.height], [width, height])
+            XCTAssertEqual(Array(frame.pixels[last..<(last + 3)]), [0x44, 0x55, 0x66])
+        }
+    }
+}

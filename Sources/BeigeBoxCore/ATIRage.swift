@@ -1,6 +1,7 @@
 import Foundation
 
-/// Onboard ATI 3D Rage II+ (mach64 GT-B, PCI 1002:4755) of the Beige G3.
+/// Onboard ATI 3D Rage Pro (mach64 GT-C, PCI 1002:4750) of the later Beige G3 boards; the
+/// machine ROM carries its Mac OS driver. (The first boards had a Rage II+, 1002:4755.)
 ///
 /// PCI: BAR0 = 16 MiB memory aperture, BAR1 = 256-byte I/O (registers).
 /// Aperture layout (mach64 family): 0–8 MiB little-endian aperture,
@@ -14,7 +15,11 @@ import Foundation
 /// DAC_CNTL(0xC4), CONFIG_CHIP_ID(0xE0), FIFO_STAT(0x310), GUI_STAT(0x338).
 /// The drawing engine (rectangle fills and blits) is in ATIRage+Engine.swift.
 public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
-    public static let vramSize = 4 * 1024 * 1024
+    /// 8 MiB, deliberately more than the board's 6 MiB maximum: it is the most one half of the
+    /// aperture can address, and 1600×1200 and 1920×1080 in millions of colours need 7.3 and
+    /// 7.9 MiB. The last 2 KiB are hidden behind the register blocks. The firmware sizes the
+    /// memory by testing it (MEM_CNTL settles at 0xBB here, at 0xB7 with 4 MiB: trace of 2026-12-07).
+    public static let vramSize = 8 * 1024 * 1024
     public let vram: UnsafeMutablePointer<UInt8>
     var registers = [UInt32](repeating: 0, count: 256)
     var pll = [UInt8](repeating: 0, count: 64)
@@ -30,27 +35,38 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     public private(set) var romBase: UInt32 = 0
     /// Expansion ROM holding an original minimal FCode program (IEEE 1275 PCI
     /// binding: 55AA, pointer to FCode at 02h, PCIR with code type 1) that names
-    /// the node "ATY,mach64_3DU" (the name the Mac OS ROM's ATI NDRV matches),
-    /// sets device_type "display" and publishes reg for config and BAR0 (the NDRV uses the first assigned
-    /// address as its aperture, so the I/O BAR is not published).
-    public let expansionROM: [UInt8] = ATIRage.makeExpansionROM()
+    /// the node "ATY,mach64_3DUPro" (the name the Mac OS ROM's Rage Pro NDRV matches),
+    /// sets device_type "display", publishes reg for config and BAR0 (the NDRV uses the first assigned
+    /// address as its aperture, so the I/O BAR is not published), and publishes the
+    /// attached display's EDID block (ATIRage+Display.swift).
+    public private(set) var expansionROM = ATIRage.makeExpansionROM(edid: ATIRage.displayEDID)
+    /// The attached display's EDID block, published as the node's "EDID" property; empty
+    /// for a display the card cannot read one from, which leaves the resolutions to the
+    /// monitor sense code. Set it before the guest's firmware reads the expansion ROM.
+    public var edid: [UInt8] = ATIRage.displayEDID {
+        didSet { expansionROM = Self.makeExpansionROM(edid: edid) }
+    }
     static let romSize: UInt32 = 0x1_0000
 
-    static func makeExpansionROM() -> [UInt8] {
+    static func makeExpansionROM(edid: [UInt8]) -> [UInt8] {
         var f: [UInt8] = []
         func token(_ t: Int) { if t > 0xFF { f.append(UInt8(t >> 8)) }; f.append(UInt8(t & 0xFF)) }
         func string(_ s: String) { token(0x12); f.append(UInt8(s.utf8.count)); f += Array(s.utf8) }
+        func bytes(_ b: [UInt8]) { token(0x12); f.append(UInt8(b.count)); f += b }
         func literal(_ v: UInt32) { token(0x10); f += [UInt8(v >> 24), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)] }
         let encodeString = 0x114, property = 0x110, encodeInt = 0x111, encodePlus = 0x112, encodePhys = 0x113
+        let encodeBytes = 0x115
         let deviceName = 0x201, deviceType = 0x11A, myAddress = 0x102, mySpace = 0x103, or = 0x24
-        string("ATY,mach64_3DU"); token(deviceName)
+        string("ATY,mach64_3DUPro"); token(deviceName)
         string("display"); token(deviceType)
-        string("ATY,mach64_3DU"); token(encodeString); string("compatible"); token(property)
+        string("ATY,mach64_3DUPro"); token(encodeString); string("compatible"); token(property)
         // reg: config space (size 0), BAR0 32-bit memory 16 MiB, BAR1 I/O 256 bytes.
         token(myAddress); token(mySpace); token(encodePhys); literal(0); token(encodeInt); token(encodePlus); literal(0); token(encodeInt); token(encodePlus)
         token(myAddress); token(mySpace); literal(0x0200_0010); token(or); token(encodePhys); token(encodePlus)
         literal(0); token(encodeInt); token(encodePlus); literal(0x0100_0000); token(encodeInt); token(encodePlus)
         string("reg"); token(property)
+        // EDID of the attached display, as a card's FCode publishes what it read over DDC.
+        if !edid.isEmpty { bytes(edid); token(encodeBytes); string("EDID"); token(property) }
         token(0x00) // end0
         let length = UInt32(f.count + 8)
         let sum = f.reduce(0) { ($0 + Int($1)) & 0xFFFF }
@@ -60,7 +76,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         rom[0] = 0x55; rom[1] = 0xAA
         rom[2] = 0x40; rom[3] = 0x00         // FCode at 0x40
         rom[0x18] = 0x20; rom[0x19] = 0x00   // PCIR at 0x20
-        let pcir: [UInt8] = [0x50, 0x43, 0x49, 0x52, 0x02, 0x10, 0x55, 0x47, 0, 0, 0x18, 0x00, 0x00,
+        let pcir: [UInt8] = [0x50, 0x43, 0x49, 0x52, 0x02, 0x10, 0x50, 0x47, 0, 0, 0x18, 0x00, 0x00,
                              0x00, 0x00, 0x03, 0x80, 0x00, 0x01, 0x00, 0x01, 0x80, 0, 0]
         for (k, b) in pcir.enumerated() { rom[0x20 + k] = b }
         for (k, b) in (header + f).enumerated() { rom[0x40 + k] = b }
@@ -95,9 +111,9 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         memoryBase = 0; ioBase = 0; command = 0; romBase = 0
         hostTransfer = nil
         configMisc = [UInt8](repeating: 0, count: 256)
-        registers[0xB0 / 4] = 0x0000_0003           // MEM_CNTL: 4 MiB
-        registers[0xE0 / 4] = 0x9A00_4755           // CONFIG_CHIP_ID: GT-B rev 0x9A
-        registers[0xE4 / 4] = 0x0000_0207           // CONFIG_STAT0: PCI bus, SGRAM (model choice)
+        registers[0xB0 / 4] = 0x0000_000B           // MEM_CNTL: 8 MiB (size code of the GT-B and later; matches vramSize)
+        registers[0xE0 / 4] = 0x7C00_4750           // CONFIG_CHIP_ID: GT-C (Rage Pro), revision byte 0x7C (model choice)
+        registers[0xE4 / 4] = 0x0000_0205           // CONFIG_STAT0: SGRAM (model choice)
         registers[0xC4 / 4] = 0x0000_0100           // DAC_CNTL: 8-bit DAC
         pll[0x02] = 0x2D                            // PLL_REF_DIV (model choice)
         configMisc[0x3D] = 1                        // interrupt pin A
@@ -110,9 +126,9 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     public func read(offset: UInt32, width: Int) throws -> UInt32 {
         let contents: UInt32
         switch offset & ~3 {
-        case 0x00: contents = 0x4755_1002
+        case 0x00: contents = 0x4750_1002
         case 0x04: contents = UInt32(command) | 0x0280_0000 // medium DEVSEL, fast back-to-back
-        case 0x08: contents = 0x0300_009A                   // VGA-compatible display controller, rev 0x9A
+        case 0x08: contents = 0x0300_005C                   // VGA-compatible display controller, rev 0x5C (model choice)
         case 0x0C: contents = UInt32(configMisc[0x0C]) | UInt32(configMisc[0x0D]) << 8
         case 0x10: contents = memoryBase
         case 0x14: contents = ioBase | 1
@@ -248,6 +264,34 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     /// PCI INTA#: a vertical-blank interrupt is latched and enabled.
     public var interruptAsserted: Bool { registers[0x18 / 4] & 0x06 == 0x06 }
 
+    /// Apple monitor sense code of the attached display: primary code in bits 10–8 (lines A, B, C
+    /// with nothing driven), extended code in bits 5–0 (B C with A pulled low, A C with B low,
+    /// A B with C low).
+    public var monitorSense: UInt16 = 0x623
+
+    /// The three sense lines as GP_IO (0x78) reads them: data bits 13 (A), 12 (B) and 8 (C); a
+    /// line whose direction bit (29, 28, 24) is set reads what the chip drives. Bit assignment
+    /// as the Mac OS ROM's driver uses it (trace of 2026-12-07: it writes 0x3100, then
+    /// 0x20000000, 0x10000000 and 0x01000000, reading after each).
+    private var senseLines: UInt32 {
+        let io = registers[0x78 / 4], sense = UInt32(monitorSense)
+        let data: [UInt32] = [13, 12, 8], direction: [UInt32] = [29, 28, 24]
+        // Level of line `k` (0 = A) while line `low` is pulled down: the extended-code bit.
+        let extended: [[UInt32]] = [[0, 5, 4], [3, 0, 2], [1, 0, 0]]
+        var result: UInt32 = 0
+        for k in 0..<3 {
+            var level: UInt32
+            if io >> direction[k] & 1 != 0 { level = io >> data[k] & 1 } else {
+                level = sense >> UInt32(10 - k) & 1
+                for low in 0..<3 where low != k && io >> direction[low] & 1 != 0 && io >> data[low] & 1 == 0 {
+                    level = sense >> extended[low][k] & 1
+                }
+            }
+            result |= level << data[k]
+        }
+        return result
+    }
+
     func readRegisterByte(_ offset: Int) -> UInt8 {
         let index = offset >> 2, shift = UInt32((offset & 3) * 8)
         var value = registers[index]
@@ -268,7 +312,11 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             case 2: return dacMask
             default: return UInt8(dacReadIndex)
             }
-        case 0x310 / 4, 0x338 / 4: value = 0 // FIFO empty, engine idle
+        case 0x78 / 4: value = (value & ~0x3100) | senseLines
+        case 0x310 / 4: value = 0 // FIFO_STAT: empty
+        // GUI_STAT: engine idle. Bits 16–23 = free FIFO entries: before a mode change the Mac OS
+        // driver loops until enough are free, so 0 here hung it on a grey screen.
+        case 0x338 / 4: value = 64 << 16
         case 0x330 / 4: // GUI_TRAJ_CNTL reads back the four registers it combines
             value = registers[0x130 / 4] & 0xFFF | (registers[0x1B4 / 4] & 0x1F) << 16 | (registers[0x288 / 4] & 7) << 24 | (registers[0x240 / 4] & 1) << 28
         default: break

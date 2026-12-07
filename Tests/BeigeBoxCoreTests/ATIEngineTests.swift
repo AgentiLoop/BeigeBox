@@ -150,9 +150,9 @@ final class ATIEngineTests: XCTestCase {
     func testOperationsNotImplementedDrawNothingAndAreCounted() throws {
         try set(0x2C4, 0xFF); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x100); try set(0x330, 3)
         try set(0x10C, 0); try set(0x120, 10)                    // Bresenham line
-        try set(0x2D8, 0x0002_0100); try set(0x118, 8 << 16 | 1) // monochrome host data
+        try set(0x2D8, 0x0002_0100); try set(0x118, 8 << 16 | 1) // monochrome host data, colour host width
         try set(0x2D8, 0x100); try set(0x2D4, 0x0017_0007); try set(0x118, 8 << 16 | 1) // averaging mix
-        XCTAssertEqual(video.unsupportedDraws, ["line": 1, "monochrome host data": 1, "mix 23": 1])
+        XCTAssertEqual(video.unsupportedDraws, ["line": 1, "monochrome host data with a colour host width": 1, "mix 23": 1])
         XCTAssertEqual((0..<8).map { pixel($0, 0) }, [UInt8](repeating: 0, count: 8))
         XCTAssertEqual(video.rectangleCount, 0)
     }

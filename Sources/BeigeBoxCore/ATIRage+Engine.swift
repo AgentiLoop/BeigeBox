@@ -40,6 +40,8 @@ extension ATIRage {
         var foregroundMix: UInt32 = 0, backgroundMix: UInt32 = 0
         var foregroundColor: UInt32 = 0, backgroundColor: UInt32 = 0
         var usesHost = false, hostBigEndian = false
+        /// Host data is one bit per pixel choosing foreground (1) or background (0).
+        var monoHost = false, hostByteAlign = false
         var source = 0, sourcePitch = 0, sourceX = 0, sourceY = 0
         var tiled = false, rotated = false
         var width1 = 0, height1 = 0, startX = 0, startY = 0, width2 = 0, height2 = 0
@@ -72,6 +74,8 @@ extension ATIRage {
         case 0x1B0: set(0x1AC, v & 0x7FFF); set(0x1A8, (v >> 16) & 0x1FFF)
         case 0x2A8: set(0x2A0, v & 0x1FFF); set(0x2A4, (v >> 16) & 0x1FFF)
         case 0x2B4: set(0x2AC, v & 0x7FFF); set(0x2B0, (v >> 16) & 0x7FFF)
+        case 0x2F8: setGUIEngine2(v)
+        case 0x2FC: unsupported("DP_SET_GUI_ENGINE write")
         case 0x330: // GUI_TRAJ_CNTL: DST_CNTL, SRC_CNTL, PAT_CNTL and HOST_CNTL in one write
             set(0x130, (register(0x130) & ~0xFFF) | v & 0xFFF)
             set(0x1B4, (register(0x1B4) & ~0x1F) | (v >> 16) & 0x1F)
@@ -79,6 +83,32 @@ extension ATIRage {
             set(0x240, (register(0x240) & ~1) | (v >> 28) & 1)
         default: break
         }
+    }
+
+    /// DP_SET_GUI_ENGINE2 (0x2F8, Rage Pro and later): mixes, sources, directions, pixel widths
+    /// and destination pitch in one write, which the Mac OS Rage Pro driver sends before every
+    /// operation. Fields and the registers it clears: ATI, 3D RAGE LT PRO Register Reference
+    /// (1998), page 5-56. Bit positions are the fields in that order at their DP_MIX/DP_SRC
+    /// sizes, which decodes the driver's solid fill 0xA5430877 as mixes 7/7, foreground colour,
+    /// left to right, top to bottom, write mask all ones, 8 bits per pixel, pitch 640, source =
+    /// destination. The driver's tiled desktop blit sets only SRC_PATT_ROT_EN, so that bit is
+    /// taken to enable the source pattern too.
+    private func setGUIEngine2(_ v: UInt32) {
+        func set(_ o: Int, _ value: UInt32) { registers[o >> 2] = value }
+        set(0x2D4, (v >> 4 & 0xF) << 16 | v & 0xF)
+        set(0x2D8, (v >> 14 & 3) << 16 | (v >> 11 & 7) << 8 | v >> 8 & 7)
+        set(0x130, register(0x130) & ~3 | v >> 16 & 3)
+        set(0x288, register(0x288) & ~1 | v >> 18 & 1)
+        set(0x1B4, register(0x1B4) & ~3 | (v >> 19 & 1) * 3)
+        if v >> 22 & 1 != 0 { set(0x2C8, 0xFFFF_FFFF) }
+        let width = v >> 23 & 7
+        set(0x2D0, width | (v >> 26 & 1 != 0 ? width << 8 : 0)) // host width and pixel order cleared
+        let pitches: [UInt32] = [0, 320, 352, 384, 640, 800, 896, 512, 1024, 1152, 1280, 400, 832, 1600, 448, 2048]
+        let code = Int(v >> 27 & 0xF)
+        let pitch = code == 0 ? register(0x2F0) & 0x3FF : pitches[code] / 8 // 0: USR_DST_PITCH
+        set(0x100, register(0x100) & 0xF_FFFF | pitch << 22)
+        set(0x180, v >> 31 != 0 ? register(0x100) : 0)
+        for cleared in [0x104, 0x108, 0x10C, 0x110, 0x114, 0x118, 0x184, 0x188, 0x18C, 0x308] { set(cleared, 0) }
     }
 
     private func drawRectangle() {
@@ -107,7 +137,12 @@ extension ATIRage {
             guard register(0x288) & 1 != 0 else { unsupported("pattern as monochrome source without PAT_MONO_EN"); return }
             op.monoPattern = UInt64(register(0x284)) << 32 | UInt64(register(0x280))
             used.append((op.backgroundSource, op.backgroundMix))
-        case 2: unsupported("monochrome host data"); return
+        case 2:
+            guard (widths >> 16) & 7 == 0 else { unsupported("monochrome host data with a colour host width"); return }
+            guard op.foregroundSource != 2, op.backgroundSource != 2 else { unsupported("host data as colour and monochrome source"); return }
+            op.monoHost = true; op.usesHost = true
+            op.hostByteAlign = register(0x240) & 1 != 0
+            used.append((op.backgroundSource, op.backgroundMix))
         default: unsupported("monochrome blit source"); return
         }
         for (source, mix) in used {
@@ -147,6 +182,23 @@ extension ATIRage {
         guard var op = hostTransfer else { return }
         var word = value // the first byte stored is the low byte
         let total = op.width * op.height, bits = UInt32(op.bytes * 8)
+        if op.monoHost {
+            // One bit per pixel, bytes in the order stored. A row's unused bits are skipped: to the
+            // next byte with HOST_BYTE_ALIGN, otherwise to the next 32-bit word.
+            scan: for byte in 0..<4 {
+                let data = UInt8(truncatingIfNeeded: word >> UInt32(byte * 8))
+                for bit in 0..<8 {
+                    guard op.placed < total else { break scan }
+                    let column = op.placed % op.width
+                    let on = data >> UInt8(op.firstPixelAtLSB ? bit : 7 - bit) & 1 != 0
+                    plot(op, column: column, row: op.placed / op.width, host: 0, select: on)
+                    op.placed += 1
+                    if column == op.width - 1 { if op.hostByteAlign { break } else { break scan } }
+                }
+            }
+            if op.placed == total { hostTransfer = nil; finish(op) } else { hostTransfer = op }
+            return
+        }
         for _ in 0..<(4 / op.bytes) where op.placed < total {
             var pixel = word
             if op.bytes < 4 { pixel &= (1 << bits) - 1; word >>= bits }
@@ -180,12 +232,13 @@ extension ATIRage {
         return value
     }
 
-    private func plot(_ op: Rectangle, column: Int, row: Int, host: UInt32) {
+    /// `select`: the monochrome host bit for this pixel (1 = foreground), when host data is the selector.
+    private func plot(_ op: Rectangle, column: Int, row: Int, host: UInt32, select: Bool? = nil) {
         let x = op.x + column * op.xStep, y = op.y + row * op.yStep
         guard x >= op.left, x <= op.right, y >= op.top, y <= op.bottom else { return }
         let address = op.destination + (y * op.destinationPitch + x) * op.bytes
         guard address >= 0, address + op.bytes <= Self.vramSize else { return }
-        var foreground = true
+        var foreground = select ?? true
         if let pattern = op.monoPattern {
             let bits = UInt8(truncatingIfNeeded: pattern >> UInt64((y & 7) * 8))
             foreground = (bits >> UInt8(op.firstPixelAtLSB ? x & 7 : 7 - (x & 7))) & 1 != 0

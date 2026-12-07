@@ -1,0 +1,87 @@
+import Foundation
+
+/// The display attached to the card, as the Mac OS driver can discover it.
+///
+/// Two independent descriptions reach the guest, and the driver uses whichever it finds:
+///
+/// - The Apple monitor sense code on the three sense lines (`ATIRage.monitorSense`,
+///   read through GP_IO). It names one of Apple's display types, and the Mac OS ROM's
+///   Rage Pro driver then offers that type's fixed list of resolutions: 640×480 to
+///   1024×768 for the VGA code 0x717, 640×480 and 832×624 for the multiple-scan code
+///   0x623 (measured 2026-12-07 in Monitors & Sound).
+/// - An EDID block, published as the node's "EDID" property by the card's FCode, the
+///   way a real card's FCode publishes what it read over DDC from the monitor. Both
+///   Mac OS ROM NDRVs (ATY,mach64_3DU and ATY,mach64_3DUPro) carry the string "EDID"
+///   (v3 ROM 0x298A82 and 0x2AAACF), as do both of the ROM's own mach64 FCode
+///   programs (0x348B4A, 0x34ACCA).
+///
+/// No DDC traffic appears on GP_IO: in a boot to the desktop with Monitors & Sound
+/// opened, the only writes to GP_IO were 261 × 0x3100 and 29 each of 0x20000000,
+/// 0x10000000 and 0x01000000 — the sense-line protocol, nothing resembling I²C
+/// clocking. The driver therefore reads EDID from the property, not from the pins.
+extension ATIRage {
+    /// The EDID 1.3 block the FCode publishes: a multiple-scan display that accepts
+    /// everything from 640×480 to 1920×1200, so that the guest's resolution list is
+    /// not limited to what a sense code describes. Detailed timings (the ones a driver
+    /// is most likely to program) are VESA 1600×1200 at 60 Hz, CTA 1920×1080 at 60 Hz
+    /// and CVT reduced-blanking 1920×1200 at 60 Hz; the established and standard
+    /// timing bytes carry the smaller modes.
+    public static let displayEDID: [UInt8] = makeEDID()
+
+    /// An 18-byte detailed timing descriptor. Sizes are pixels and lines; `clock` is in
+    /// units of 10 kHz. Horizontal and vertical sync are both positive (flags 0x1E).
+    private static func detailedTiming(clock: Int, hActive: Int, hBlank: Int, hFront: Int, hSync: Int,
+                                       vActive: Int, vBlank: Int, vFront: Int, vSync: Int,
+                                       widthMM: Int, heightMM: Int) -> [UInt8] {
+        func low(_ v: Int) -> UInt8 { UInt8(v & 0xFF) }
+        return [low(clock), low(clock >> 8),
+                low(hActive), low(hBlank), UInt8((hActive >> 8) << 4 | (hBlank >> 8) & 0xF),
+                low(vActive), low(vBlank), UInt8((vActive >> 8) << 4 | (vBlank >> 8) & 0xF),
+                low(hFront), low(hSync), UInt8((vFront & 0xF) << 4 | vSync & 0xF),
+                UInt8((hFront >> 8) << 6 | (hSync >> 8) << 4 | (vFront >> 4) << 2 | vSync >> 4),
+                low(widthMM), low(heightMM), UInt8((widthMM >> 8) << 4 | (heightMM >> 8) & 0xF),
+                0, 0, 0x1E]
+    }
+
+    /// A monitor descriptor holding text, such as the display's name (tag 0xFC).
+    private static func textDescriptor(tag: UInt8, _ text: String) -> [UInt8] {
+        var block: [UInt8] = [0, 0, 0, tag, 0] + Array(text.utf8.prefix(13))
+        if block.count < 18 { block.append(0x0A) }
+        return block + [UInt8](repeating: 0x20, count: 18 - block.count)
+    }
+
+    static func makeEDID() -> [UInt8] {
+        var e: [UInt8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]
+        // Manufacturer "BBX" (five bits a letter), product 1, no serial number, week 1 of 1998.
+        let id = (2 << 10) | (2 << 5) | 24
+        e += [UInt8(id >> 8), UInt8(id & 0xFF), 0x01, 0x00, 0, 0, 0, 0, 1, 8]
+        // EDID 1.3; analogue input, 0.700 V, separate and composite sync; 48 × 30 cm; gamma 2.2;
+        // RGB colour display with a preferred timing and GTF support.
+        e += [0x01, 0x03, 0x0F, 48, 30, 0x78, 0x0B]
+        // Chromaticity of the sRGB primaries and white point.
+        e += [0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54]
+        // Established timings: 640×480 at 60/67/72/75, 800×600 at 56/60/72/75, 832×624 at 75,
+        // 1024×768 at 60/70/75, 1280×1024 at 75 and Apple's 1152×870 at 75.
+        e += [0x3F, 0xEF, 0x80]
+        // Standard timings: horizontal pixels / 8 - 31, then aspect (0 = 16:10, 1 = 4:3,
+        // 2 = 5:4, 3 = 16:9) and refresh - 60.
+        e += [0x81, 0x8F,  // 1280 × 1024 at 75 Hz
+              0xA9, 0x40,  // 1600 × 1200 at 60 Hz
+              0xA9, 0x4F,  // 1600 × 1200 at 75 Hz
+              0xD1, 0xC0,  // 1920 × 1080 at 60 Hz
+              0xD1, 0x00,  // 1920 × 1200 at 60 Hz
+              0x71, 0x4F,  // 1152 × 864 at 75 Hz
+              0x81, 0x40,  // 1280 × 960 at 60 Hz
+              0x01, 0x01]  // unused
+        e += detailedTiming(clock: 16200, hActive: 1600, hBlank: 560, hFront: 64, hSync: 192,
+                            vActive: 1200, vBlank: 50, vFront: 1, vSync: 3, widthMM: 480, heightMM: 360)
+        e += detailedTiming(clock: 14850, hActive: 1920, hBlank: 280, hFront: 88, hSync: 44,
+                            vActive: 1080, vBlank: 45, vFront: 4, vSync: 5, widthMM: 480, heightMM: 270)
+        e += detailedTiming(clock: 15400, hActive: 1920, hBlank: 160, hFront: 48, hSync: 32,
+                            vActive: 1200, vBlank: 35, vFront: 3, vSync: 6, widthMM: 480, heightMM: 300)
+        e += textDescriptor(tag: 0xFC, "BeigeBox 21")
+        e += [0, 0]                                     // no extension blocks, checksum below
+        e[127] = UInt8((256 - e.reduce(0) { ($0 + Int($1)) & 0xFF }) & 0xFF)
+        return e
+    }
+}

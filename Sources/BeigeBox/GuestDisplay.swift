@@ -111,6 +111,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: frame.width,
                                                                  height: frame.height, mipmapped: false)
                 texture = device.makeTexture(descriptor: d)
+                takeShape(of: frame)
             }
             frame.pixels.withUnsafeBytes {
                 texture?.replace(region: MTLRegionMake2D(0, 0, frame.width, frame.height), mipmapLevel: 0,
@@ -127,6 +128,18 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         }
         command.present(drawable)
         command.commit()
+    }
+
+    /// Give the window the shape of a guest screen the picture is stretched over: its
+    /// aspect ratio (640×480 and 1600×1200 are 4:3, 1280×1024 is 5:4) and a size that
+    /// still fits on the host screen, so that a change to 1600×1200 is not shown squashed.
+    private func takeShape(of frame: (width: Int, height: Int, pixels: [UInt8])) {
+        guard let window else { return }
+        let guest = NSSize(width: frame.width, height: frame.height)
+        window.contentAspectRatio = guest
+        let room = window.screen?.visibleFrame.size ?? guest
+        let scale = min(1, min(room.width / guest.width, room.height / guest.height))
+        window.setContentSize(NSSize(width: guest.width * scale, height: guest.height * scale))
     }
 }
 

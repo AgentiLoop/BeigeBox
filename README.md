@@ -2,7 +2,7 @@
 
 An original Swift emulator project targeting the **Beige Power Macintosh G3** and eventually **Mac OS 8, Mac OS 9, and Mac OS X 10.0**.
 
-**Status: not stable yet.** This is early bring-up software; expect bugs, missing hardware and breaking changes. It boots the Mac OS 8.5 install disc. With no disk attached, both supplied ROMs run power-on self test, Open Firmware and the Mac OS ROM (nanokernel + 68k emulator) to the classic gray desktop with the flashing "no bootable disk" icon at 640×480×8 on the emulated ATI Rage II+, in about 20 s (≈30 MIPS on Apple M4). Run `swift run -c release BeigeBox --rom PATH --steps 2000000000 --display` for a live window, or `--screenshot out.png` for a headless capture. Attach a CD image with `--cdrom PATH` (IDE) or `--scsi-cdrom PATH` (SCSI), and a hard-disk image with `--disk PATH`. The live window plays the guest's sound output (startup chime, Mac OS alert sounds) on the Mac's default output device, and holds emulation to real time while a sound plays; sound input is not emulated. The sections below were written at earlier milestones and lag behind this status.
+**Status: not stable yet.** This is early bring-up software; expect bugs, missing hardware and breaking changes. It boots the Mac OS 8.5 install disc. With no disk attached, both supplied ROMs run power-on self test, Open Firmware and the Mac OS ROM (nanokernel + 68k emulator) to the classic gray desktop with the flashing "no bootable disk" icon at 640×480×8 on the emulated ATI Rage Pro, in about 20 s (≈30 MIPS on Apple M4). Run `swift run -c release BeigeBox --rom PATH --steps 2000000000 --display` for a live window, or `--screenshot out.png` for a headless capture. Attach a CD image with `--cdrom PATH` (IDE) or `--scsi-cdrom PATH` (SCSI), and a hard-disk image with `--disk PATH`. The live window plays the guest's sound output (startup chime, Mac OS alert sounds) on the Mac's default output device, and holds emulation to real time while a sound plays; sound input is not emulated. The sections below were written at earlier milestones and lag behind this status.
 
 ## Build and run
 
@@ -39,6 +39,20 @@ swift run -c release BeigeBox --video-smoke-test
 These are standalone modes; do not combine them with ROM options. `--video-test` opens a resizable window labeled **HOST VIDEO TEST — not guest output**. Close the window or press Command-Q to exit. `--video-self-test` checks every BGRA byte of four GPU-rendered images without opening a window. `--video-smoke-test` additionally presents three frames and exits, with a ten-second window watchdog. All modes require a Metal-capable GPU; failures return exit 1 rather than pretending a display exists.
 
 The original presenter uses a 320×240 host pattern, nearest-pixel sampling and aspect-preserving black borders (`Sources/BeigeBox/MetalDisplay.swift:27`, `:78`, `:87`). Readback tests cover native size, 2× scale, horizontal/vertical borders and successive texture uploads (`:197`). The path is synchronous and deliberately not a performance implementation. It does not execute a ROM, emulate a video adapter, or generate a Macintosh boot screen.
+
+
+### Display and resolutions
+
+The emulated ATI 3D Rage Pro offers the guest two descriptions of the attached monitor (`Sources/BeigeBoxCore/ATIRage+Display.swift`):
+
+- the Apple sense code on the three sense lines (`BEIGEBOX_SENSE=623`, `717`, …), which by itself limits Mac OS to that display type's resolutions — 640×480 and 832×624 for the multiple-scan code `623`, up to 1024×768 for the VGA code `717`;
+- an EDID 1.3 block, published as the device node's `EDID` property by the card's FCode exactly as a real card publishes what it read over DDC. `BEIGEBOX_EDID=PATH` attaches a different display, `BEIGEBOX_EDID=none` one with no EDID at all.
+
+Measured on 2026-12-07 with the `78F57389` ROM and Mac OS 8.5 (Monitors & Sound, Show: All): with the EDID the panel is titled from its name descriptor ("BeigeBox 21") and offers 640×480, 800×600, 832×624, 1024×768, 1152×870, 1280×1024 and **1600×1200 at 60 and 75 Hz**; 1600×1200 was selected and ran at 256 colours and at millions (7.3 MiB of the card's 8 MiB), and screenshots at both depths are legible.
+
+What the Mac OS ROM's Rage Pro driver does with an EDID, measured by varying the block: it reads the established timings (bytes 35–37) and the standard timings (38–53) and ignores the detailed timing descriptors — a block whose only 1600×1200 was a detailed timing produced no 1600×1200. Modes it has no timing for are dropped: 1152×864, 1280×960, 1920×1080 at 60 and 72 Hz and 1920×1200 at 76 Hz were all advertised and none appeared. Its mode table (in the ROM at `0x2AA281`–`0x2AA678`, 36-byte records, run-length encoded) ends with two 1920×1080 entries (180.00 and 216.00 MHz, 2560 × 1172 total) that carry no Apple timing ID, which is why no EDID can select them; patching an ID into the table's copy in the ROM stopped the boot, so the driver's blob is not safely patchable that way. 1920×1080 therefore does not work yet.
+
+No DDC traffic reaches the card: in a boot to the desktop with Monitors & Sound opened, every write to GP_IO was the Apple sense-line protocol (261 × `0x3100`, 29 each of `0x20000000`, `0x10000000`, `0x01000000`), so the driver takes EDID from the property, not from the pins.
 
 Verified on Apple M4: debug/release readback tests passed with Metal API validation enabled; the debug window smoke test completed three frames. The release window's warning label, resize and Command-Q close were exercised through accessibility. Non-Apple-Silicon GPUs have not been tested. API references: Apple's `MTKView` and `MTLCommandBuffer.waitUntilCompleted()` documentation.
 

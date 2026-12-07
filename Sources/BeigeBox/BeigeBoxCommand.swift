@@ -117,6 +117,18 @@ struct BeigeBoxCommand {
         let bus = machine.bus, cpu = machine.cpu
         // BEIGEBOX_CLOCK=<unix seconds>: deterministic guest clock (see Cuda.fixedClock).
         machine.cuda.fixedClock = Int64(ProcessInfo.processInfo.environment["BEIGEBOX_CLOCK"] ?? "")
+        // BEIGEBOX_SENSE=<hex>: Apple monitor sense code of the attached display (see
+        // ATIRage.monitorSense), which decides the resolutions the guest offers; e.g. 717.
+        if let sense = UInt16(ProcessInfo.processInfo.environment["BEIGEBOX_SENSE"] ?? "", radix: 16) {
+            machine.video.monitorSense = sense
+        }
+        // BEIGEBOX_EDID=PATH|none: the attached display's EDID block (see ATIRage.edid), which
+        // the card's FCode publishes and the guest's driver turns into its resolution list;
+        // "none" attaches a display the card cannot read one from.
+        if let edid = ProcessInfo.processInfo.environment["BEIGEBOX_EDID"] {
+            machine.video.edid = edid == "none" ? [] : [UInt8](try Data(contentsOf: URL(fileURLWithPath: edid)))
+            print("Display EDID: \(machine.video.edid.count) bytes from \(edid)")
+        }
         if live {
             guard let device = MTLCreateSystemDefaultDevice() else { throw EmulationError.configuration("No Metal device available") }
             let shared = GuestFrame()

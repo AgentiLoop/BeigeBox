@@ -489,7 +489,12 @@ public final class PowerPC750 {
             guard hid0 & 0x4000 != 0 else { throw PPCInterrupt.alignment(dar: ea, dsisr: alignmentDSISR(i)) }
             let line = ea & ~UInt32(31)
             let start = try translate(line, kind: .write)
-            for offset in stride(from: UInt32(0), to: 32, by: 4) { try bus.write(start + offset, value: 0) }
+            // dcbz allocates a zeroed cache line without a device write. With no
+            // data cache modeled, materialize RAM zeros only; sending them to MMIO
+            // injects an extra payload into ATI HOST_DATA before the driver's stores.
+            if UInt64(start) + 32 <= UInt64(bus.ramSize) {
+                for offset in stride(from: UInt32(0), to: 32, by: 4) { try bus.write(start + offset, value: 0) }
+            }
         default: throw PPCInterrupt.program(0x80000)
         }
     }

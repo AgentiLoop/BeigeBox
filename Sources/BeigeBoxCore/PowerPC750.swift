@@ -597,7 +597,7 @@ public final class PowerPC750 {
         return value
     }
 
-    func branchCondition(bo: Int, bi: Int) -> Bool {
+    @inline(__always) func branchCondition(bo: Int, bi: Int) -> Bool {
         if bo & 4 == 0 { ctr &-= 1 }
         let countOK = bo & 4 != 0 || ((ctr != 0) != (bo & 2 != 0))
         let conditionOK = bo & 16 != 0 || (crBit(bi) == (bo & 8 != 0))

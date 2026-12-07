@@ -95,4 +95,39 @@ final class CudaTests: XCTestCase {
         XCTAssertTrue(shiftFlag, "the new packet's attention byte must raise its own shift interrupt")
         XCTAssertEqual(try receive(), [0, 0x40, 0x2C, 0x02, 0x82])
     }
+
+    private func seconds(_ packet: [UInt8]) -> UInt32 { packet.dropFirst(3).reduce(0) { $0 << 8 | UInt32($1) } }
+
+    /// Mac OS on this machine never asks CUDA for the time: it takes it from the packets CUDA
+    /// sends in one-second mode, so each must carry the clock (an unrequested GET_REAL_TIME
+    /// reply; the ROM only adds one second for a bare tick and the guest would start in 1904).
+    func testOneSecondModeDeliversTheClockEverySecond() throws {
+        cuda.instructionsPerSecond = 1_000_000
+        cuda.fixedClock = 1_000_000_000
+        let start: UInt32 = 1_000_000_000 + 2_082_844_800 // 1904 epoch
+        try send([1, 0x1B, 3])
+        XCTAssertEqual(try receive(), [1, 0, 0x1B])
+        _ = try readShiftRegister()
+        for second in start...(start + 2) {
+            let packet = try receive()
+            _ = try readShiftRegister()
+            XCTAssertEqual(packet.count, 7)
+            XCTAssertEqual(Array(packet.prefix(3)), [1, 0, 0x03])
+            XCTAssertEqual(seconds(packet), second)
+        }
+    }
+
+    /// Without a fixed clock the real-time clock is the host's: local time, seconds since 1904.
+    func testClockIsTheHostClock() throws {
+        func host() -> Int64 { Int64(Date().timeIntervalSince1970) + Int64(TimeZone.current.secondsFromGMT()) + 2_082_844_800 }
+        try send([1, 0x03])
+        let reply = try receive()
+        _ = try readShiftRegister()
+        XCTAssertEqual(Array(reply.prefix(3)), [1, 0, 0x03])
+        XCTAssertLessThanOrEqual(abs(Int64(seconds(reply)) - host()), 2)
+        try send([1, 0x1B, 3])
+        XCTAssertEqual(try receive(), [1, 0, 0x1B])
+        _ = try readShiftRegister()
+        XCTAssertLessThanOrEqual(abs(Int64(seconds(try receive())) - host()), 2)
+    }
 }

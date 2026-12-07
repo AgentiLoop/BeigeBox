@@ -17,7 +17,8 @@ public final class Cuda {
     public var adb = ADBBus()
     /// I²C devices behind CUDA, keyed by 8-bit write address (e.g. DIMM SPD at 0xA0).
     public var i2c: [UInt8: [UInt8]] = [:]
-    /// Seconds since 1904-01-01 00:00 local; follows host time by default.
+    /// Real-time clock: seconds since 1904-01-01 00:00 local time, taken from the host's clock
+    /// and time zone. `clockOffset` is what the guest has added by setting the clock.
     public var clockOffset: Int64 = 0
     /// Diagnostics: when set, the clock starts at this Unix time and advances with guest
     /// instructions instead of host time, so runs are reproducible.
@@ -104,10 +105,22 @@ public final class Cuda {
             }
         }
         if oneSecondMode != 0 {
+            // One-second mode: each time the clock reaches a new second the host is sent the
+            // time as an unrequested GET_REAL_TIME reply, [1, 0, 3, seconds]. Mac OS never asks
+            // for the time on this machine; the G3 ROM's handler for CUDA's one-second packets
+            // (68k code at 0xFFC0A494) loads the low-memory global Time from such a packet and
+            // only adds one second for a tick packet (type 3), whatever the tick carries.
+            // Sending the time every second keeps the guest on the clock when emulation runs
+            // faster or slower than the machine, or a packet is dropped; which of the two
+            // packets the CUDA firmware sends in each mode is not modelled.
             secondTimer += instructions
-            if secondTimer >= instructionsPerSecond {
+            if secondTimer >= instructionsPerSecond / 64 { // the clock is consulted 64 times per emulated second
                 secondTimer = 0
-                if queue.count < 4 { queue.append([3, 0x40, 0, 0]) }
+                let t = now
+                if t != lastSecond {
+                    lastSecond = t
+                    if queue.count < 4 { queue.append([1, 0, 0x03] + Self.bytes(t)) }
+                }
             }
         }
         pollTimer += instructions
@@ -252,6 +265,9 @@ public final class Cuda {
         let unix = fixedClock.map { $0 + Int64(ticked / instructionsPerSecond) } ?? Int64(Date().timeIntervalSince1970) + Int64(TimeZone.current.secondsFromGMT())
         return UInt32(truncatingIfNeeded: unix + 2_082_844_800 + clockOffset)
     }
+    /// Clock value of the last one-second packet.
+    private var lastSecond: UInt32 = 0
+    private static func bytes(_ t: UInt32) -> [UInt8] { [UInt8(t >> 24), UInt8((t >> 16) & 0xFF), UInt8((t >> 8) & 0xFF), UInt8(t & 0xFF)] }
 
     private func process(_ packet: [UInt8]) {
         guard let type = packet.first else { return }
@@ -273,7 +289,7 @@ public final class Cuda {
         var data: [UInt8] = []
         switch command {
         case 0x01: autopoll = args.first.map { $0 != 0 } ?? false
-        case 0x03: let t = now; data = [UInt8(t >> 24), UInt8((t >> 16) & 0xFF), UInt8((t >> 8) & 0xFF), UInt8(t & 0xFF)]
+        case 0x03: data = Self.bytes(now)
         case 0x07: // get PRAM: address hi, lo
             let address = args.count >= 2 ? Int(args[0]) << 8 | Int(args[1]) : 0
             data = [pram[address & 0xFF]]

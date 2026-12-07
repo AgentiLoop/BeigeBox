@@ -44,6 +44,29 @@ public final class MemoryBus {
     public private(set) var writtenPages: UInt64 = 0
 
     public func forgetWrittenPages() { writtenPages = 0 }
+
+    /// DBDMA byte transfers: plain RAM can be copied at once; device accesses retain byte ordering.
+    func readDMA(_ address: UInt32, count: Int) -> [UInt8] {
+        if count > 0 && UInt64(address) + UInt64(count) <= UInt64(ramSize) {
+            return Array(UnsafeBufferPointer(start: ramPointer + Int(address), count: count))
+        }
+        return (0..<count).map { UInt8((try? read(address &+ UInt32($0), width: 1)) ?? 0) }
+    }
+
+    func writeDMA(_ address: UInt32, bytes: ArraySlice<UInt8>) {
+        let count = bytes.count
+        if count > 0 && UInt64(address) + UInt64(count) <= UInt64(ramSize) {
+            bytes.withUnsafeBufferPointer { source in
+                (ramPointer + Int(address)).update(from: source.baseAddress!, count: count)
+            }
+            writeGeneration &+= UInt64(count)
+            let firstPage = Int(address) >> 12
+            let lastPage = (Int(address) + count - 1) >> 12
+            for page in firstPage...lastPage { writtenPages |= 1 << UInt64(page & 63) }
+            return
+        }
+        for (k, byte) in bytes.enumerated() { try? write(address &+ UInt32(k), width: 1, value: UInt32(byte)) }
+    }
     /// Count of (ignored) processor writes into ROM space.
     public private(set) var romWrites: UInt64 = 0
     /// Opt-in bring-up survey: when non-nil, unmapped accesses are counted here

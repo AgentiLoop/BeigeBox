@@ -6,6 +6,16 @@ An original Swift emulator project targeting the **Beige Power Macintosh G3** an
 
 ## Build and run
 
+, plus the **libslirp** system library and `pkg-config` (tested with libslirp 4.9.4). Install them with `brew install libslirp pkgconf` before building. Homebrew libraries must support the macOS version where the executable runs; the locally installed bottles target newer systems, so this build does not establish macOS 13 runtime compatibility.
+
+### Ethernet
+
+Ethernet is connected by default using shared IPv4 networking (`--ethernet shared`). In the guest's TCP/IP control panel choose **Ethernet → Using DHCP Server**. The shared network supplies an address starting at **10.0.2.15**, subnet mask **255.255.255.0**, router **10.0.2.2** and DNS server **10.0.2.3**. No BPF permissions or host interface selection are needed. Restart BeigeBox itself after updating an older executable; restarting only the guest does not load the new host backend.
+
+`SharedEthernetLink` passes Ethernet frames between BMAC and libslirp, services socket readiness and timers on the emulation thread, and uses the host's network sockets rather than sending the guest's MAC address through a physical adapter (`Sources/BeigeBoxCore/SharedEthernetLink.swift:31–119`). This is shared/NAT networking, not a LAN bridge or AppleTalk transport. `--ethernet off` disconnects the port; `--ethernet en0` retains the explicit BPF bridge, requiring read/write access to `/dev/bpf*` (`Sources/BeigeBox/BeigeBoxCommand.swift:129–142`).
+
+Headless tests complete DHCP Discover/Offer/Request/Ack through BMAC, verify the assigned address/router/DNS, resolve the virtual router by ARP, and exchange UDP data with a real host socket (`Tests/BeigeBoxCoreTests/SharedEthernetTests.swift:61–122`). These tests do not establish Mac OS application-level Internet connectivity; that still needs a guest session check.
+
 Requires Swift 6 and macOS 13 or later. No third-party package dependencies.
 
 ```sh

@@ -222,6 +222,7 @@ struct BeigeBoxCommand {
                 // The running Mac OS 8.5 event loop touches 19–22 write buckets per part.
                 let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
                 var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0)
+                var audioFrames = 0, audioActiveUntil = 0.0
                 var diskCommands = UInt64(0), diskActiveUntil = 0.0
                 var spinning = false, calibrated = false, spread = 0, repeats = 8
                 var wokeWorking = 0, wokeInput = 0, wokeSpread = 0
@@ -251,7 +252,7 @@ struct BeigeBoxCommand {
                     }
                     activity = work
                     inputs = shared.inputCount
-                    if turbo || deepest == 1 || diskActive { idleFrames = 0 }
+                    if turbo || deepest == 1 || diskActive || started < audioActiveUntil { idleFrames = 0 }
                     else if typed || spread > localityLimit { idleFrames = 0 }
                     else if drew { idleFrames = min(idleFrames, 45) }
                     else { idleFrames = max(idleFrames + 1, spinning && calibrated ? 61 : 0) }
@@ -296,7 +297,11 @@ struct BeigeBoxCommand {
                         || m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
                             &+ UInt64(m.heathrow.mesh.cdbCount) != commands
                         || m.heathrow.ide.contains { $0.read(register: 22, width: 1) & 0x88 != 0 }
-                    let resting = share > 1 && !diskWorking
+                    if m.heathrow.sound.framesPlayed != audioFrames {
+                        audioFrames = m.heathrow.sound.framesPlayed
+                        audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25
+                    }
+                    let resting = share > 1 && !diskWorking && uptime >= audioActiveUntil
                     if resting { m.idle(step - instructions) }
                     else if share == 1 {
                         let elapsed = uptime - started
@@ -307,16 +312,21 @@ struct BeigeBoxCommand {
                     }
                     // Present reset/video changes before sleeping, not one budget later.
                     shared.publish(m.video.displayState(), drew: drew)
-                    // Charge both execution and device work. Input can interrupt extra idle
-                    // rest, but never this budget; only explicit turbo bypasses the limit.
-                    if !turbo {
+                    if m.heathrow.sound.framesPlayed != audioFrames {
+                        audioFrames = m.heathrow.sound.framesPlayed
+                        audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25
+                    }
+                    // AudioOutput.play already waits for queued sound to be consumed.
+                    // Do not multiply that wait by the CPU duty budget or add deep rest.
+                    let audioWorking = ProcessInfo.processInfo.systemUptime < audioActiveUntil
+                    if !turbo && !audioWorking {
                         let elapsed = ProcessInfo.processInfo.systemUptime - started
                         let duty = diskWorking ? 0.35 : 0.25
                         let deadline = started + elapsed / duty
                         let wait = deadline - ProcessInfo.processInfo.systemUptime
                         if wait > 0 { Thread.sleep(forTimeInterval: wait) }
                     }
-                    if resting {
+                    if resting && !audioWorking {
                         let period = share >= deepest ? 1.0 / 12 : 1.0 / 60
                         restUntil = max(restUntil, uptime - 0.005) + period
                         let wait = restUntil - ProcessInfo.processInfo.systemUptime

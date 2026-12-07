@@ -61,14 +61,21 @@ public final class Machine {
             for k in [8, 9] { heathrow.dbdma[k].bytesPerInstruction = Double(rate * 4) / instructionsPerSecond }
         }
         sound.onRateChange?(sound.sampleRate)
-        heathrow.dbdma[8].output = { [unowned sound] bytes in sound.dmaOutput(bytes) }
+        heathrow.dbdma[8].output = { [unowned sound] bytes, _ in sound.dmaOutput(bytes) }
         // Serial receive DMA (channels 5 and 7): nothing is connected to the ports, so no byte arrives.
         for k in [5, 7] { heathrow.dbdma[k].input = { _ in nil } }
         let mesh = heathrow.mesh
         mesh.dma = heathrow.dbdma[0]
         mesh.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(12, asserted) }
         heathrow.dbdma[0].input = { [unowned mesh] n in mesh.dmaInput(n) }
-        heathrow.dbdma[0].output = { [unowned mesh] bytes in mesh.dmaOutput(bytes) }
+        heathrow.dbdma[0].output = { [unowned mesh] bytes, _ in mesh.dmaOutput(bytes) }
+        // Ethernet: transmit on DBDMA channel 2, receive on channel 3, which raise
+        // Heathrow interrupts 2 and 3 through the channels' descriptor interrupts.
+        // The controller's own (STATUS) interrupt source number is not identified
+        // yet, so BMAC.onInterrupt is left unconnected rather than guessed.
+        let ethernet = heathrow.ethernet
+        heathrow.dbdma[2].output = { [unowned ethernet] bytes, last in ethernet.dmaOutput(bytes, last: last) }
+        heathrow.dbdma[3].input = { [unowned ethernet] n in ethernet.dmaInput(n) }
         for (k, channel) in heathrow.ide.enumerated() {
             channel.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(13 + k, asserted) }
             channel.completionDelay = cuda.instructionsPerSecond / 5000 // 200 µs: a model choice, not a measured drive
@@ -135,6 +142,7 @@ public final class Machine {
             viaPhase += slice
             while viaPhase >= instructionsPerVIATick { viaPhase -= instructionsPerVIATick; heathrow.via.tick() }
             cuda.tick(slice)
+            heathrow.ethernet.poll()
             for channel in heathrow.ide { channel.tick(slice) }
             let blank = video.inVerticalBlank
             if blank && !videoBlank { video.verticalBlank() }
@@ -161,6 +169,7 @@ public final class Machine {
         let ticks = viaPhase / instructionsPerVIATick
         if ticks > 0 { viaPhase -= ticks * instructionsPerVIATick; heathrow.via.tick(ticks) }
         cuda.tick(count)
+        heathrow.ethernet.poll()
         for channel in heathrow.ide { channel.tick(count) }
         let blank = video.inVerticalBlank
         if blank && !videoBlank { video.verticalBlank() }

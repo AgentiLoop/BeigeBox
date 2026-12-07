@@ -50,6 +50,37 @@ final class ATIDisplayTests: XCTestCase {
         XCTAssertTrue(String(decoding: edid[113..<124], as: UTF8.self).hasPrefix("BeigeBox 21"))
     }
 
+    /// The HD display is a display of its own, and attaching it does not change the 21-inch
+    /// one: two separate blocks, two names, two product codes, two shapes.
+    func testHDDisplayIsASeparateBlockFromThe21InchOne() {
+        let hd = ATIRage.hdDisplayEDID, inch21 = ATIRage.displayEDID
+        XCTAssertEqual(hd.count, 128)
+        XCTAssertEqual(Array(hd[0..<8]), [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00])
+        XCTAssertEqual(Array(hd[18..<20]), [1, 3])                        // EDID 1.3
+        XCTAssertEqual(hd.reduce(0) { ($0 + Int($1)) & 0xFF }, 0)         // checksum
+        XCTAssertNotEqual(hd, inch21)
+        XCTAssertEqual(Array(hd[10..<12]), [0x02, 0x00])                  // product 2, not 1
+        XCTAssertEqual(Array(inch21[10..<12]), [0x01, 0x00])
+        XCTAssertEqual(Array(hd[21..<23]), [48, 27])                      // 16:9, not 48 × 30 cm
+        XCTAssertEqual(Array(inch21[21..<23]), [48, 30])
+        // Standard timings: 1920×1080, 1280×720 and 960×540 at 60 Hz, all aspect 16:9, and
+        // the three 4:3/5:4 timings whose mode records carry them (DisplayModePatch).
+        for timing: [UInt8] in [[0xD1, 0xC0], [0x81, 0xC0], [0x59, 0xC0], [0xA9, 0x40], [0x81, 0x8F], [0x61, 0x4F]] {
+            XCTAssertTrue(stride(from: 38, to: 54, by: 2).contains { Array(hd[$0..<$0 + 2]) == timing },
+                          "standard timing \(timing) missing")
+        }
+        // First detailed timing: CTA-861 1920×1080 at 60 Hz, 148.50 MHz.
+        let detailed = Array(hd[54..<72])
+        XCTAssertEqual(Int(detailed[0]) | Int(detailed[1]) << 8, 14850)
+        XCTAssertEqual(Int(detailed[2]) | Int(detailed[4] >> 4) << 8, 1920)
+        XCTAssertEqual(Int(detailed[5]) | Int(detailed[7] >> 4) << 8, 1080)
+        // Each block names its own display; the 21-inch one still names itself.
+        XCTAssertTrue(String(decoding: hd[113..<124], as: UTF8.self).hasPrefix("BeigeBox HD"))
+        XCTAssertTrue(String(decoding: inch21[113..<124], as: UTF8.self).hasPrefix("BeigeBox 21"))
+        // The default display is the 21-inch one.
+        XCTAssertEqual(video.edid, inch21)
+    }
+
     func testFCodePublishesTheEDIDPropertyAndDropsItWhenThereIsNone() {
         func contains(_ rom: [UInt8], _ pattern: [UInt8]) -> Bool {
             pattern.count <= rom.count && (0...(rom.count - pattern.count)).contains { Array(rom[$0..<$0 + pattern.count]) == pattern }

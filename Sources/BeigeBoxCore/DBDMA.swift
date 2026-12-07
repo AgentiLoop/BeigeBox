@@ -30,7 +30,8 @@ public final class DBDMAChannel {
     }
     private var waitingNext: UInt32? = nil
     /// Device side: called for OUTPUT commands with the bytes read from memory.
-    public var output: (([UInt8]) -> Void)?
+    /// The flag marks OUTPUT_LAST, which ends a frame for devices that have frames.
+    public var output: (([UInt8], Bool) -> Void)?
     /// Device side: supplies bytes for INPUT commands (nil = device not ready, wait).
     public var input: ((Int) -> [UInt8]?)?
     /// Diagnostic trace of INPUT descriptors.
@@ -90,7 +91,7 @@ public final class DBDMAChannel {
             case 0, 1: // OUTPUT_MORE / OUTPUT_LAST
                 guard key == 0 else { status |= 0x0800; status &= ~0x0400; return }
                 let bytes = bus.readDMA(address, count: count)
-                output?(bytes)
+                output?(bytes, command == 1)
             case 2, 3: // INPUT_MORE / INPUT_LAST
                 guard key == 0 else { status |= 0x0800; status &= ~0x0400; return }
                 // Device not ready: retry later. Channels with no attached device

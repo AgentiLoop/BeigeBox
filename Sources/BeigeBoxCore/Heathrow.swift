@@ -30,6 +30,8 @@ public final class Heathrow: MemoryMappedDevice {
     public let sound = SoundCodec()
     public let scc = SCC85C30()
     public let mesh = MESH()
+    /// BMAC Ethernet at +0x11000, with DBDMA channels 2 (transmit) and 3 (receive).
+    public let ethernet = BMAC()
     var scratch: [UInt32: UInt32] = [:]
     /// Accesses to not-yet-modeled sub-devices, keyed by 4 KiB block offset.
     public internal(set) var unmodeledAccesses: [UInt32: Int] = [:]
@@ -40,7 +42,7 @@ public final class Heathrow: MemoryMappedDevice {
     /// cell return to their startup state. NVRAM contents and attached media are kept.
     public func reset() {
         baseAddress = 0; command = 0; interruptLine = 0; latencyTimer = 0; cacheLineSize = 0
-        via.reset(); scc.reset(); mesh.reset()
+        via.reset(); scc.reset(); mesh.reset(); ethernet.reset()
         for channel in dbdma { channel.reset() }
         for channel in ide { channel.hardReset() }
         interruptEvents = [0, 0]; interruptEnables = [0, 0]; interruptLevels = [0, 0]

@@ -111,6 +111,8 @@ extension Heathrow: PCIMemoryTarget {
             // Legacy (compact) SCC decode: +0 B control, +2 A control, +4 B data, +6 A data.
             let local = offset & 7
             return UInt32(scc.read((local & 2 != 0 ? 0x20 : 0) | (local & 4 != 0 ? 0x10 : 0)))
+        case 0x11000..<0x11800:
+            return ethernet.read(offset: offset - 0x11000, width: width)
         case 0x10000..<0x13000, 0x15000..<0x16000:
             // MESH SCSI, BMAC Ethernet and SWIM3 floppy are not yet modeled: their
             // registers read back the last value written (counted in unmodeledAccesses).
@@ -191,6 +193,8 @@ extension Heathrow: PCIMemoryTarget {
         case 0x12000..<0x12008 where width == 1:
             let local = offset & 7
             scc.write((local & 2 != 0 ? 0x20 : 0) | (local & 4 != 0 ? 0x10 : 0), UInt8(truncatingIfNeeded: value))
+        case 0x11000..<0x11800:
+            ethernet.write(offset: offset - 0x11000, width: width, value: value)
         case 0x10000..<0x13000, 0x15000..<0x16000:
             unmodeledAccesses[offset & ~0xFFF, default: 0] += 1
             unmodeledDetail[offset | 0x8000_0000, default: 0] += 1

@@ -33,6 +33,7 @@ extension Machine {
         lines.append("DIAG unmodeled detail: " + detail.joined(separator: " | "))
         let s = h.sound
         lines.append("DIAG Sound: control \(hex(s.registers[0])) codec " + s.codecRegisters.map { String($0, radix: 16) }.joined(separator: ",") + " rate \(s.sampleRate) frames \(s.framesPlayed) peak \(s.peak) channel 8 status \(hex(h.dbdma[8].status))")
+        lines.append("DIAG Ethernet: \(h.ethernet.state) tx channel \(hex(h.dbdma[2].status)) rx channel \(hex(h.dbdma[3].status))")
         lines.append("DIAG Ticks(0x16A) \((try? bus.read(0x16A)) ?? 0)")
         return lines.joined(separator: "\n")
     }

@@ -1,4 +1,5 @@
 import Darwin
+import Foundation
 
 /// mach64 drawing engine: the rectangle, line and colour-expansion operations of the register
 /// block at 0x100–0x3FF.
@@ -73,11 +74,12 @@ extension ATIRage {
         let v = register(offset)
         func set(_ o: Int, _ value: UInt32) { registers[o >> 2] = value }
         if (0x200...0x23C).contains(offset) { hostData(v); return }
-        if hostTransfer != nil {
+        if let cut = hostTransfer {
             // The real engine finishes such an operation with garbage; here the rest is left undrawn.
             hostTransfer = nil
-            unsupported("host data transfer cut short")
+            unsupported("host data transfer cut short (\(cut.width)x\(cut.height) \(cut.bytes)B mono \(cut.monoHost) placed \(cut.placed) at \(String(offset, radix: 16)))")
         }
+
         switch offset {
         case 0x10C: set(0x108, v & 0x7FFF); set(0x104, (v >> 16) & 0x1FFF)
         case 0x110: if v & 0x8000_0000 == 0 { drawRectangle() }
@@ -224,7 +226,11 @@ extension ATIRage {
     }
 
     /// Full-mask fills and copies; unusual clipping/bounds/overlap cases keep pixel ordering.
+    /// BEIGEBOX_NO_FAST_RECT=1 turns it off, to compare it against the per-pixel path.
+    static let fastRectanglesEnabled = ProcessInfo.processInfo.environment["BEIGEBOX_NO_FAST_RECT"] == nil
+
     private func fastRectangle(_ op: Rectangle) -> Bool {
+        guard Self.fastRectanglesEnabled else { return false }
         let mask = UInt32.max >> (32 - op.bytes * 8)
         guard op.monoPattern == nil, !op.monoBlit, op.compareFunction == 0,
               op.foregroundMix == 7, op.writeMask & mask == mask,

@@ -10,7 +10,9 @@ let package = Package(
     ],
     targets: [
         .target(name: "BeigeBoxCore", swiftSettings: [.unsafeFlags(["-Ounchecked", "-enforce-exclusivity=unchecked"], .when(configuration: .release))]),
-        .executableTarget(name: "BeigeBox", dependencies: ["BeigeBoxCore"]),
+        // ioctl(2) is variadic and cannot be called from Swift; CPacket is a one-function C shim.
+        .target(name: "CPacket"),
+        .executableTarget(name: "BeigeBox", dependencies: ["BeigeBoxCore", "CPacket"]),
         .testTarget(name: "BeigeBoxCoreTests", dependencies: ["BeigeBoxCore"])
     ]
 )

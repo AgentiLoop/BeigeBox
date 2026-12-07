@@ -84,6 +84,56 @@ extension ATIRage {
         e[127] = UInt8((256 - e.reduce(0) { ($0 + Int($1)) & 0xFF }) & 0xFF)
         return e
     }
+
+    /// A separate display: "BeigeBox HD", 16:9 and 48 × 27 cm, offering 1920×1080, 1280×720
+    /// and 960×540. It is its own EDID block, built on its own; `displayEDID` — the 21-inch
+    /// 4:3 display that offers up to 1600×1200 at 60 and 75 Hz — is not touched by any of it.
+    ///
+    /// The HD modes themselves cannot come from this block alone: the Mac OS ROM's driver
+    /// only offers a mode that has a record in its own table, found by Apple timing ID, and
+    /// it has no ID for any 16:9 mode (DisplayModePatch). So this block also carries the
+    /// three 4:3 and 5:4 standard timings whose records that file re-aims to the HD sizes
+    /// while this display is the attached one.
+    public static let hdDisplayEDID: [UInt8] = makeHDEDID()
+
+    static func makeHDEDID() -> [UInt8] {
+        var e: [UInt8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]
+        // Manufacturer "BBX", product 2 — a different display from product 1, the 21-inch
+        // one — no serial number, week 1 of 1998.
+        let id = (2 << 10) | (2 << 5) | 24
+        e += [UInt8(id >> 8), UInt8(id & 0xFF), 0x02, 0x00, 0, 0, 0, 0, 1, 8]
+        // EDID 1.3; analogue input, 0.700 V, separate and composite sync; 48 × 27 cm (16:9);
+        // gamma 2.2; RGB colour display with a preferred timing and GTF support.
+        e += [0x01, 0x03, 0x0F, 48, 27, 0x78, 0x0B]
+        // Chromaticity of the sRGB primaries and white point.
+        e += [0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54]
+        // Established timings: the small modes an HD panel still accepts, so that a guest
+        // that falls back to one of them has a picture (640×480 at 60/67/72/75, 800×600 at
+        // 56/60/72/75, 832×624 at 75, 1024×768 at 60/70/75, 1280×1024 at 75, 1152×870 at 75).
+        e += [0x3F, 0xEF, 0x80]
+        // Standard timings: horizontal pixels / 8 - 31, then aspect (0 = 16:10, 1 = 4:3,
+        // 2 = 5:4, 3 = 16:9) and refresh - 60. The three 16:9 modes are what the display is,
+        // and the three 4:3/5:4 ones are the timing IDs the driver will actually ask for.
+        e += [0xD1, 0xC0,  // 1920 × 1080 at 60 Hz
+              0x81, 0xC0,  // 1280 × 720 at 60 Hz
+              0x59, 0xC0,  // 960 × 540 at 60 Hz
+              0xA9, 0x40,  // 1600 × 1200 at 60 Hz -> the 1920 × 1080 record
+              0x81, 0x8F,  // 1280 × 1024 at 75 Hz -> the 1280 × 720 record
+              0x61, 0x4F,  // 1024 × 768 at 75 Hz  -> the 960 × 540 record
+              0x01, 0x01,  // unused
+              0x01, 0x01]  // unused
+        // CTA-861 1920×1080 and 1280×720 at 60 Hz, then 960×540 at 60 Hz over 1280 × 562.
+        e += detailedTiming(clock: 14850, hActive: 1920, hBlank: 280, hFront: 88, hSync: 44,
+                            vActive: 1080, vBlank: 45, vFront: 4, vSync: 5, widthMM: 480, heightMM: 270)
+        e += detailedTiming(clock: 7425, hActive: 1280, hBlank: 370, hFront: 110, hSync: 40,
+                            vActive: 720, vBlank: 30, vFront: 5, vSync: 5, widthMM: 480, heightMM: 270)
+        e += detailedTiming(clock: 4320, hActive: 960, hBlank: 320, hFront: 32, hSync: 96,
+                            vActive: 540, vBlank: 22, vFront: 3, vSync: 5, widthMM: 480, heightMM: 270)
+        e += textDescriptor(tag: 0xFC, "BeigeBox HD")
+        e += [0, 0]                                     // no extension blocks, checksum below
+        e[127] = UInt8((256 - e.reduce(0) { ($0 + Int($1)) & 0xFF }) & 0xFF)
+        return e
+    }
 }
 
 /// What the CRTC is showing: where the picture is in video memory, how its pixels are

@@ -32,6 +32,11 @@ struct BeigeBoxCommand {
                            there first (16...8192); an existing image is never overwritten
               --display    open a live Metal window showing the emulated ATI display; click it to
                            capture mouse and keyboard, Escape releases the pointer to the host
+              --ethernet IF  bridge the guest's Ethernet port onto host interface IF (e.g. en0)
+                           through BPF: the guest has its own MAC address and takes its own
+                           address from that network. Needs read/write access to /dev/bpf*.
+                           BEIGEBOX_MAC=xx:xx:xx:xx:xx:xx sets the guest's address.
+
               --survey     log unmapped accesses instead of stopping (reads = all ones,
                            writes dropped); a bring-up map of missing devices, NOT emulation
             Host video diagnostics (standalone; cannot be combined with ROM options):
@@ -67,7 +72,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--ethernet"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -114,6 +119,18 @@ struct BeigeBoxCommand {
             try machine.attach(.cdrom, image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath), channel: channel)
             print("IDE\(channel) master: CD-ROM \(cd)")
         }
+        // BEIGEBOX_MAC: the guest's Ethernet address. The default is locally administered.
+        if let text = ProcessInfo.processInfo.environment["BEIGEBOX_MAC"] {
+            let bytes = text.split(separator: ":").compactMap { UInt8($0, radix: 16) }
+            guard bytes.count == 6 else { throw EmulationError.configuration("BEIGEBOX_MAC must be six hex bytes") }
+            machine.heathrow.ethernet.macAddress = bytes
+        }
+        if let interface = options["--ethernet"] {
+            let ethernet = machine.heathrow.ethernet
+            ethernet.link = try BPFEthernetLink(interface: interface, macAddress: ethernet.macAddress)
+            print("Ethernet: bridged onto \(interface), guest address "
+                  + ethernet.macAddress.map { String(format: "%02X", $0) }.joined(separator: ":"))
+        }
         let bus = machine.bus, cpu = machine.cpu
         // BEIGEBOX_CLOCK=<unix seconds>: deterministic guest clock (see Cuda.fixedClock).
         machine.cuda.fixedClock = Int64(ProcessInfo.processInfo.environment["BEIGEBOX_CLOCK"] ?? "")
@@ -128,6 +145,15 @@ struct BeigeBoxCommand {
         if let edid = ProcessInfo.processInfo.environment["BEIGEBOX_EDID"] {
             machine.video.edid = edid == "none" ? [] : [UInt8](try Data(contentsOf: URL(fileURLWithPath: edid)))
             print("Display EDID: \(machine.video.edid.count) bytes from \(edid)")
+        }
+        // BEIGEBOX_DISPLAY=hd: attach the separate "BeigeBox HD" display — its own EDID
+        // (ATIRage.hdDisplayEDID: 1920x1080, 1280x720, 960x540) together with the HD mode
+        // records that belong to it (DisplayModePatch), which are only written while it is
+        // the attached display. The 21-inch display is the default and is left alone.
+        let hdModes = ProcessInfo.processInfo.environment["BEIGEBOX_DISPLAY"]?.lowercased() == "hd"
+        if hdModes && ProcessInfo.processInfo.environment["BEIGEBOX_EDID"] == nil {
+            machine.video.edid = ATIRage.hdDisplayEDID
+            print("Display: BeigeBox HD — 1920x1080, 1280x720 and 960x540, \(machine.video.edid.count)-byte EDID")
         }
         if live {
             guard let device = MTLCreateSystemDefaultDevice() else { throw EmulationError.configuration("No Metal device available") }
@@ -146,7 +172,7 @@ struct BeigeBoxCommand {
                 // Health log: one line per 100M instructions. A guest whose 60 Hz Ticks stopped, or
                 // whose sampled PC never left one 256-byte page, is flagged "LOOP?" with diagnostics.
                 var lastTicks: UInt32 = 0, pages: [UInt32: Int] = [:], flagged = false, resets = 0
-                var reportedFailures = 0, reportedFrames = 0
+                var reportedFailures = 0, reportedFrames = 0, hdScanned = 0
                 func log(_ text: String) { print("[\(Date())] \(text)"); fflush(stdout) }
                 audio.log = { log($0) }
                 // Speed and rest. A guest with work to do runs as fast as this Mac can carry
@@ -287,6 +313,10 @@ struct BeigeBoxCommand {
                         break
                     }
                     done += instructions
+                    if hdModes && done - hdScanned >= 20_000_000 {
+                        hdScanned = done
+                        for line in DisplayModePatch.patch(ram: m.bus.ramPointer, size: m.bus.ramSize) { log("HD MODE \(line)") }
+                    }
                     if m.resetCount != resets { resets = m.resetCount; lastTicks = 0; log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far") }
                     shared.publish(m.video.displayState(), drew: drew)
                     shared.status = "\(m.cpu.retired / 1_000_000)M instructions"
@@ -376,6 +406,11 @@ struct BeigeBoxCommand {
             machine.heathrow.mesh.trace = { write("MESH \($0)") }
             machine.heathrow.dbdma[0].trace = { write("DMA \($0)") }
         }
+        // BEIGEBOX_ENET_LOG=PATH: every Ethernet register access and frame.
+        if let path = ProcessInfo.processInfo.environment["BEIGEBOX_ENET_LOG"], FileManager.default.createFile(atPath: path, contents: nil),
+           let enetLog = FileHandle(forWritingAtPath: path) {
+            machine.heathrow.ethernet.trace = { enetLog.write(Data("[\(cpu.retired)] \($0)\n".utf8)) }
+        }
         // BEIGEBOX_ATI_LOG=PATH: writes to the ATI drawing-engine registers (0x100 and up).
         if let path = ProcessInfo.processInfo.environment["BEIGEBOX_ATI_LOG"], FileManager.default.createFile(atPath: path, contents: nil),
            let atiLog = FileHandle(forWritingAtPath: path) {
@@ -407,6 +442,7 @@ struct BeigeBoxCommand {
         let script = ((try? String(contentsOfFile: ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT"] ?? "", encoding: .utf8)) ?? "").split(separator: "\n").map { $0.split(separator: " ").map(String.init) }.filter { !$0.isEmpty }
         var scriptPC = 0, scriptWait: UInt64 = 0, scriptButton = false
         var samples: [UInt32: Int] = [:]
+        var hdScannedAt: UInt64 = 0
         var ppcSamples: [UInt32: Int] = [:]
         if let from = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SCC_TRACE"] ?? "") {
             var last = "", repeats = 0, lines = 0
@@ -509,6 +545,10 @@ struct BeigeBoxCommand {
                     let name = appName()
                     if name != currentApp { currentApp = name; exceptionLog.write(Data("[\(cpu.retired)] APP \(name)\n".utf8)) }
                 }
+                if hdModes && cpu.retired >= hdScannedAt + 1_000_000 {
+                    hdScannedAt = cpu.retired
+                    for line in DisplayModePatch.patch(ram: bus.ramPointer, size: bus.ramSize) { print("HD MODE [\(cpu.retired)] \(line)"); fflush(stdout) }
+                }
                 if cpu.retired >= sampleFrom && cpu.retired & 1023 == 0 {
                     if cpu.pc >> 24 == 0x68 { samples[cpu.gpr[24], default: 0] += 1 } else { ppcSamples[cpu.pc & ~0xFF, default: 0] += 1 }
                 }
@@ -527,7 +567,7 @@ struct BeigeBoxCommand {
                 if breakpoints.contains(cpu.pc) { print("BREAK at \(hex(cpu.pc))"); dump(cpu) }
                 if cpu.retired >= traceFrom && executed < trace { executed += 1; print("\(hex(cpu.pc)): \(hex((try? cpu.fetchInstruction()) ?? 0))") }
             }
-            let instrumented = slow || snapEvery > 0 || diagEvery > 0 || sampleFrom != .max ||
+            let instrumented = slow || snapEvery > 0 || diagEvery > 0 || sampleFrom != .max || hdModes ||
                 ringSize > 0 || exceptionLog != nil || (!script.isEmpty && scriptAt != .max)
             if fast {
                 var done = 0
@@ -564,11 +604,27 @@ struct BeigeBoxCommand {
         if let path = options["--screenshot"] { screenshot(machine, path) }
     }
 
+    /// The card's scanout, kept between screenshots so that the pipeline is built once
+    /// however many pictures a run writes (`BEIGEBOX_SNAP_EVERY`, scripted `snap`).
+    static var scanout: MetalScanout?
+
+    /// Write the guest's screen to a PNG. The GPU draws it with the same pipeline and the
+    /// same shader the live window uses (`MetalScanout.render`, no window needed); the
+    /// processor's own scanout (`ATIRage.snapshot`) stands in where there is no Metal device.
+    /// The line says which drew it, because the two are separate implementations of one
+    /// picture (`Tests/BeigeBoxCoreTests/MetalScanoutTests.swift` checks that they agree).
     static func screenshot(_ machine: Machine, _ path: String) {
         let v = machine.video
-        print("Video PCI: command \(hex(UInt32(v.command))) mem \(hex(v.memoryBase)) io \(hex(v.ioBase)) rom \(hex(v.romBase))")
+        print("Video PCI: command \(hex(UInt32(v.command))) mem \(hex(v.memoryBase)) io \(hex(v.ioBase)) regs \(hex(v.registerBase)) rom \(hex(v.romBase))")
         print("Video: enabled \(v.displayEnabled) \(v.displayWidth)x\(v.displayHeight) \(v.bitsPerPixel) bpp")
-        guard let (w, h, pixels) = v.snapshot() else { print("Screenshot: CRTC disabled, nothing written"); return }
+        guard let state = v.displayState() else { print("Screenshot: CRTC disabled, nothing written"); return }
+        if scanout == nil, let device = MTLCreateSystemDefaultDevice() {
+            scanout = try? MetalScanout(device: device, video: v)
+        }
+        var drawnBy = "GPU"
+        var frame = try? scanout?.render(state)
+        if frame == nil { drawnBy = "processor"; frame = v.snapshot() }
+        guard let (w, h, pixels) = frame else { print("Screenshot: nothing drawn"); return }
         var data = pixels
         let ok = data.withUnsafeMutableBytes { raw -> Bool in
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -579,8 +635,9 @@ struct BeigeBoxCommand {
             CGImageDestinationAddImage(dest, image, nil)
             return CGImageDestinationFinalize(dest)
         }
-        print(ok ? "Screenshot written: \(path) (\(w)x\(h))" : "Screenshot failed")
+        print(ok ? "Screenshot written: \(path) (\(w)x\(h), drawn by the \(drawnBy))" : "Screenshot failed")
     }
+
 
     static func summary(_ machine: Machine, _ started: Date) {
         let seconds = Date().timeIntervalSince(started)

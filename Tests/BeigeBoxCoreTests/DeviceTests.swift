@@ -154,17 +154,34 @@ final class DeviceTests: XCTestCase {
         XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0x3FFE01CD)
     }
 
-    func testPowerEnableAndInvalidWritesAreAtomic() throws {
+    func testPowerManagementEnableIsRetained() throws {
         let bridge = Grackle()
         try selectPICR(bridge, 0x70)
-        for (offset, width, value) in [(UInt32(0x200000), 1, UInt32(0x80)),
-                                      (0x200000, 2, 0x80FF), (0x200000, 4, 0xFFFF0111),
-                                      (0x200003, 1, 0xEC), (0x200002, 2, 0x0100),
-                                      (0x200000, 4, 0), (0x200001, 2, 0), (0x200000, 3, 0)] {
+        XCTAssertFalse(bridge.powerManagementEnabled)
+        // PM only arms the bridge's low-power logic; no power-state transition.
+        try bridge.write(offset: 0x200000, width: 1, value: 0x80)
+        XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0x800000CD)
+        XCTAssertTrue(bridge.powerManagementEnabled)
+        try bridge.write(offset: 0x200000, width: 2, value: 0x80FF)
+        XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0x80FE00CD)
+        try bridge.write(offset: 0x200000, width: 4, value: 0xFFFF0111)
+        XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0xBFFE0111)
+        XCTAssertTrue(bridge.powerManagementEnabled)
+        try bridge.write(offset: 0x200000, width: 1, value: 0)
+        XCTAssertFalse(bridge.powerManagementEnabled)
+    }
+
+    func testInvalidPowerDriverWritesAreAtomic() throws {
+        let bridge = Grackle()
+        try selectPICR(bridge, 0x70)
+        for (offset, width, value) in [(UInt32(0x200003), 1, UInt32(0xEC)),
+                                      (0x200002, 2, 0x0100), (0x200000, 4, 0),
+                                      (0x200001, 2, 0), (0x200000, 3, 0)] {
             XCTAssertThrowsError(try bridge.write(offset: offset, width: width, value: value))
             XCTAssertEqual(try bridge.read(offset: 0x200000, width: 4), 0x000000CD)
         }
     }
+
 
     func testOutputDriverAllEncodings() throws {
         let bridge = Grackle()

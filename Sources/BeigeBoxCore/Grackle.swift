@@ -72,6 +72,10 @@ public final class Grackle: MemoryMappedDevice {
         writeOneClears = [0xC1, 0xC3, 0xC5, 0xC7]
     }
 
+    /// PMCR1 PM (bit 7): firmware armed the bridge's power-management logic.
+    /// Arming alone keeps the bridge in full-power mode (MPC106UM section 9.1).
+    public var powerManagementEnabled: Bool { powerAndDriverConfiguration & 0x80 != 0 }
+
     /// MCCR1 MEMGO: RAM interface enabled by firmware.
     public var memoryInterfaceEnabled: Bool { file[0xF2] & 0x08 != 0 }
 
@@ -156,20 +160,21 @@ public final class Grackle: MemoryMappedDevice {
             }
             // Reserved PMCR1 bits 8/6 and PMCR2 bits 7:1 read zero.
             candidate &= 0xFF01_FEBF
-            // Power-state transitions and wake handshakes are not implemented.
-            // Reject PM enable before mutating any of the three registers.
-            guard candidate & 0x80 == 0 else {
-                throw EmulationError.configuration("Grackle power management enable not implemented")
-            }
             guard candidate & 0x1100_0000 != 0 else {
                 throw EmulationError.configuration("Reserved Grackle ODCR memory driver encoding")
             }
-            // Mode preferences are inert with PM=0. Clock-output selection,
-            // MCP sharing and electrical drive strengths are retained only;
-            // there is no pin/electrical model or guest MCP delivery yet.
+            // PM (PMCR1 bit 7) only arms the bridge's low-power logic; the bridge
+            // leaves full-power mode when the processor requests doze/nap/sleep
+            // (MPC106UM section 9.1). This interpreter never enters a processor
+            // power-saving mode, so the arming bit is retained and reported via
+            // powerManagementEnabled without a power-state transition.
+            // Mode preferences, clock-output selection, MCP sharing and electrical
+            // drive strengths are retained only; there is no pin/electrical model
+            // or guest MCP delivery yet.
             powerAndDriverConfiguration = candidate
             return
         }
+
         if register >= 0xA8 && register + width <= 0xB0 {
             var candidate = register < 0xAC ? processorInterfaceConfiguration1 : processorInterfaceConfiguration2
             for lane in 0..<width {

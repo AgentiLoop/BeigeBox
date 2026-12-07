@@ -112,6 +112,51 @@ final class PhysicalOpticalTests: XCTestCase {
         XCTAssertThrowsError(try PhysicalOpticalMedia(path: "/dev/null"))
     }
 
+    func testRawMode1ReadsAndInvalidSectors() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let payload = (0..<4096).map { UInt8(truncatingIfNeeded: $0 / 7) }
+        var raw = [UInt8](repeating: 0, count: 4704)
+        for sector in 0..<2 {
+            let start = sector * 2352
+            for index in 1...10 { raw[start + index] = 0xFF }
+            raw[start + 15] = 1
+            raw.replaceSubrange((start + 16)..<(start + 2064), with: payload[(sector * 2048)..<((sector + 1) * 2048)])
+        }
+        try Data(raw).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try FileHandle(forUpdating: url)
+        defer { try? file.close() }
+        func read(_ offset: UInt64, _ count: Int, size: UInt64 = 4096) throws -> [UInt8] {
+            try PhysicalOpticalMedia.readData(descriptor: file.fileDescriptor, size: size, offset: offset, count: count, deviceBlock: 2352)
+        }
+        XCTAssertEqual(try read(0, 4096), payload)
+        XCTAssertEqual(try read(1536, 1024), Array(payload[1536..<2560]))
+        XCTAssertEqual(try read(3584, 512), Array(payload[3584...]))
+        XCTAssertEqual(try read(4096, 0), [])
+        XCTAssertThrowsError(try read(4096, 1))
+        XCTAssertThrowsError(try read(4096, 2048, size: 6144))
+        for index in [0, 1, 11, 15] {
+            var invalid = raw
+            invalid[index] ^= 3
+            try file.seek(toOffset: 0)
+            try file.write(contentsOf: Data(invalid))
+            XCTAssertThrowsError(try read(0, 512))
+        }
+        try file.truncate(atOffset: 2351)
+        XCTAssertThrowsError(try read(0, 2048))
+    }
+
+    func testInsertedOpticalDiscWhenRequested() throws {
+        guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_TEST_OPTICAL"] else {
+            throw XCTSkip("Set BEIGEBOX_TEST_OPTICAL to test a physical data disc")
+        }
+        let media = try PhysicalOpticalMedia(path: path)
+        let bytes = try media.readBytes(0, count: 4096)
+        XCTAssertEqual(bytes.count, 4096)
+        XCTAssertEqual(try media.readBytes(1536, count: 1024), Array(bytes[1536..<2560]))
+        print("Physical optical read succeeded: \(media.path), \(media.size) data bytes")
+    }
+
     func testImageBackendStillWorks() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data(repeating: 0x42, count: 4096).write(to: url)

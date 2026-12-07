@@ -238,6 +238,10 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
                 for k in 0..<width { block1[(local + k) & 1023] = UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF) }
             } else if local < 0x800 {
                 writeRegisterBlock(local - 0x400, width: width, value: value, swapped: false)
+            } else if (0xE00..<0xE40).contains(local) {
+                // Mac OS 8.5 uploads menu pixels through BAR2 + 0xE00...0xE3C
+                // (stmw at 0x004E089C/0x004E08C8), an alias of HOST_DATA0...15.
+                writeRegisterBlock(local - 0xC00, width: width, value: value, swapped: false)
             }
             return
         }

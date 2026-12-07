@@ -103,6 +103,32 @@ final class ATIEngineTests: XCTestCase {
         XCTAssertTrue(video.unsupportedDraws.isEmpty)
     }
 
+    func testMenuRestoreHostDataThroughAuxiliaryUploadAlias() throws {
+        try video.write(offset: 0x18, width: 4, value: UInt32(0x8080_0000).byteSwapped)
+        for (code, bytes): (UInt32, Int) in [(2, 1), (3, 2), (4, 2), (6, 4)] {
+            for k in 0..<(640 * bytes * 2) { video.vram[screen + k] = 0 }
+            try set(0x2D0, code | code << 8 | code << 16)
+            try set(0x1B4, 0); try set(0x2D4, 0x0007_0007)
+            try set(0x2D8, 0x200); try set(0x330, 3); try set(0x240, 2)
+            let words: [UInt32] = (0..<32).map { UInt32($0) &* 0x0713_2941 ^ 0x00DD_DDDD }
+            let width = 64 / bytes
+            try set(0x10C, 0); try set(0x118, UInt32(width) << 16 | 2)
+            for word in words { try host(word) }
+            let expected = Array(UnsafeBufferPointer(start: video.vram + screen, count: 640 * bytes * 2))
+            for k in expected.indices { video.vram[screen + k] = 0 }
+            try set(0x10C, 0); try set(0x118, UInt32(width) << 16 | 2)
+            for (index, word) in words.enumerated() {
+                // Mac OS 8.5's upload loop writes HOST_DATA0...15 at BAR2 + 0xE00.
+                try video.memoryWrite(0x8080_0E00 + UInt32(index % 16 * 4), width: 4, value: word)
+            }
+            XCTAssertNil(video.hostTransfer, "depth code \(code)")
+            XCTAssertEqual(Array(UnsafeBufferPointer(start: video.vram + screen, count: expected.count)), expected,
+                           "depth code \(code)")
+        }
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
+
     /// Thousands and millions of colours: Mac OS puts back the pixels under a closed menu as
     /// big-endian host data (32-bit values from the trace of 2026-12-06; refused before, so
     /// menus and menu-title highlights stayed on screen).

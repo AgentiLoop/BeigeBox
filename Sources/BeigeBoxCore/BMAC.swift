@@ -251,7 +251,9 @@ public final class BMAC {
         let frame = receiveQueue.removeFirst()
         var bytes = frame
         bytes += Self.frameCheckSequence(frame)
-        bytes += [0, 0]
+        // AppleBMacEthernet BMacEnetPrivate.cpp _receivePackets reads this
+        // big-endian length/status word; zero marks an otherwise valid frame as a runt.
+        bytes += [UInt8(truncatingIfNeeded: frame.count >> 8), UInt8(truncatingIfNeeded: frame.count)]
         guard bytes.count <= count else { framesDropped += 1; return nil }
         framesReceived += 1
         events |= Self.frameReceived

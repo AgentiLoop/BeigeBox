@@ -1,13 +1,16 @@
-/// mach64 drawing engine: the rectangle operations of the register block at 0x100–0x3FF.
+/// mach64 drawing engine: the rectangle, line and colour-expansion operations of the register
+/// block at 0x100–0x3FF.
 ///
 /// Register layout, bit fields, mixes and sources follow Finn Thøgersen's VGADOC (ATI.TXT,
 /// mach64 memory-mapped registers M+100h–M+338h). Implemented: rectangles started by
-/// DST_HEIGHT_WIDTH, DST_WIDTH_HEIGHT or DST_WIDTH in 8, 15/16 and 32 bits per pixel; foreground/background
+/// DST_HEIGHT_WIDTH, DST_WIDTH_HEIGHT or DST_WIDTH and Bresenham lines started by
+/// DST_BRES_LNTH, in 8, 15/16 and 32 bits per pixel; foreground/background
 /// colours, host data and video memory (plain or tiled, with rotation) as colour sources;
-/// the 8×8 monochrome pattern as selector between foreground and background; the sixteen
-/// logical mixes; write mask and scissors. Everything else the engine can do (lines, polygons,
-/// monochrome host or blit data, colour patterns, colour compare, the averaging mix, 1/4/24-bit
-/// destinations) draws nothing and is counted in `unsupportedDraws`.
+/// the 8×8 monochrome pattern, monochrome host data and a monochrome area of video memory as
+/// selector between foreground and background; the sixteen logical mixes; write mask, scissors
+/// and colour compare. Everything else the engine can do (polygons, colour patterns, the
+/// averaging mix, 1/4/24-bit destinations, a blit or host source for a line) draws nothing and
+/// is counted in `unsupportedDraws`.
 ///
 /// Not in VGADOC, and inferred from what Mac OS 8.5's ATI driver does:
 /// - HOST_CNTL bit 1 (set for all its host data): the bytes of HOST_DATA, in the order the
@@ -25,6 +28,10 @@
 ///   pixels, so padding at line ends is not exercised.
 /// - A blit source moves in the destination's direction (the driver only draws left to
 ///   right, top to bottom).
+/// Model choices where no document was found: a line leaves DST_X/DST_Y at the pixel after its
+/// end, so that chained segments continue from there; CLR_CMP_MSK selects the bits that take
+/// part in the comparison; a monochrome blit source is addressed as a bitmap whose pitch is
+/// SRC_OFF_PITCH in pixels, 8 to the byte, with DP_BYTE_PIX_ORDER choosing the first pixel's bit.
 /// Engine side effects happen on aligned 32-bit register writes; narrower writes only store.
 extension ATIRage {
     struct Rectangle {
@@ -42,9 +49,16 @@ extension ATIRage {
         var usesHost = false, hostBigEndian = false
         /// Host data is one bit per pixel choosing foreground (1) or background (0).
         var monoHost = false, hostByteAlign = false
+        /// The blit source is one bit per pixel choosing foreground (1) or background (0).
+        var monoBlit = false
         var source = 0, sourcePitch = 0, sourceX = 0, sourceY = 0
         var tiled = false, rotated = false
         var width1 = 0, height1 = 0, startX = 0, startY = 0, width2 = 0, height2 = 0
+        /// CLR_CMP_CNTL: 0 = always draw, 1 = never, 4 = skip pixels that differ from
+        /// CLR_CMP_CLR, 5 = skip pixels equal to it; `compareSource` tests the source
+        /// data instead of the destination.
+        var compareFunction: UInt32 = 0, compareSource = false
+        var compareColor: UInt32 = 0, compareMask: UInt32 = 0
         /// Pixels placed so far (host transfers arrive a word at a time).
         var placed = 0
     }
@@ -67,7 +81,7 @@ extension ATIRage {
         case 0x110: if v & 0x8000_0000 == 0 { drawRectangle() }
         case 0x118: set(0x114, v & 0x7FFF); set(0x110, (v >> 16) & 0x1FFF); drawRectangle()
         case 0x11C: set(0x104, v & 0x1FFF); set(0x110, (v >> 16) & 0x1FFF)
-        case 0x120: if v & 0x8000_0000 == 0 { unsupported("line") }
+        case 0x120: if v & 0x8000_0000 == 0 { drawLine() }
         case 0x18C: set(0x188, v & 0x7FFF); set(0x184, (v >> 16) & 0x1FFF)
         case 0x198: set(0x194, v & 0x7FFF); set(0x190, (v >> 16) & 0x1FFF)
         case 0x1A4: set(0x1A0, v & 0x7FFF); set(0x19C, (v >> 16) & 0x1FFF)
@@ -114,12 +128,15 @@ extension ATIRage {
         for cleared in [0x104, 0x108, 0x10C, 0x110, 0x114, 0x118, 0x184, 0x188, 0x18C, 0x308] { set(cleared, 0) }
     }
 
-    private func drawRectangle() {
+    /// The engine state a rectangle and a line have in common: destination, trajectory
+    /// directions, scissors, write mask, colours, mixes, sources and the monochrome selector.
+    /// Returns nil for an operation that is not implemented, after counting it.
+    private func operation() -> Rectangle? {
         let widths = register(0x2D0), sources = register(0x2D8), mixes = register(0x2D4)
-        let direction = register(0x130), sourceControl = register(0x1B4)
-        guard let bytes = [2: 1, 3: 2, 4: 2, 6: 4][widths & 7] else { unsupported("destination pixel width code \(widths & 7)"); return }
-        guard register(0x308) & 7 == 0 else { unsupported("colour compare"); return }
-        guard direction & 0xC0 == 0 else { unsupported("polygon fill or 24-bit rotation"); return }
+        let direction = register(0x130), compare = register(0x308)
+        guard let bytes = [2: 1, 3: 2, 4: 2, 6: 4][widths & 7] else { unsupported("destination pixel width code \(widths & 7)"); return nil }
+        guard [0, 1, 4, 5].contains(compare & 7) else { unsupported("colour compare function \(compare & 7)"); return nil }
+        guard direction & 0xC0 == 0 else { unsupported("polygon fill or 24-bit rotation"); return nil }
         var op = Rectangle()
         op.bytes = bytes
         op.x = Int(register(0x104) & 0x1FFF); op.y = Int(register(0x108) & 0x7FFF)
@@ -133,43 +150,67 @@ extension ATIRage {
         op.backgroundSource = sources & 7; op.foregroundSource = (sources >> 8) & 7
         op.backgroundMix = mixes & 0x1F; op.foregroundMix = (mixes >> 16) & 0x1F
         op.backgroundColor = register(0x2C0); op.foregroundColor = register(0x2C4)
+        op.compareFunction = compare & 7
+        op.compareSource = compare & 0x0100_0000 != 0
+        op.compareColor = register(0x300); op.compareMask = register(0x304)
         var used = [(op.foregroundSource, op.foregroundMix)]
         switch (sources >> 16) & 3 {
         case 0: break
         case 1:
-            guard register(0x288) & 1 != 0 else { unsupported("pattern as monochrome source without PAT_MONO_EN"); return }
+            guard register(0x288) & 1 != 0 else { unsupported("pattern as monochrome source without PAT_MONO_EN"); return nil }
             op.monoPattern = UInt64(register(0x284)) << 32 | UInt64(register(0x280))
             used.append((op.backgroundSource, op.backgroundMix))
         case 2:
-            guard (widths >> 16) & 7 == 0 else { unsupported("monochrome host data with a colour host width"); return }
-            guard op.foregroundSource != 2, op.backgroundSource != 2 else { unsupported("host data as colour and monochrome source"); return }
+            guard (widths >> 16) & 7 == 0 else { unsupported("monochrome host data with a colour host width"); return nil }
+            guard op.foregroundSource != 2, op.backgroundSource != 2 else { unsupported("host data as colour and monochrome source"); return nil }
             op.monoHost = true; op.usesHost = true
             op.hostByteAlign = register(0x240) & 1 != 0
             used.append((op.backgroundSource, op.backgroundMix))
-        default: unsupported("monochrome blit source"); return
+        default:
+            // A monochrome area of video memory expanded to the two colours: the source pixel
+            // width must say "mono" (DP_PIX_WIDTH note), and the blit source cannot be a colour
+            // source at the same time.
+            guard (widths >> 8) & 7 == 0 else { unsupported("monochrome blit source with a colour source width"); return nil }
+            guard op.foregroundSource != 3, op.backgroundSource != 3 else { unsupported("blit source as colour and monochrome source"); return nil }
+            guard blitSource(&op) else { return nil }
+            op.monoBlit = true
+            used.append((op.backgroundSource, op.backgroundMix))
         }
         for (source, mix) in used {
-            guard mix <= 0xF else { unsupported("mix \(mix)"); return }
+            guard mix <= 0xF else { unsupported("mix \(mix)"); return nil }
             switch source {
             case 0, 1: break
             case 2:
-                guard (widths >> 16) & 7 == widths & 7 else { unsupported("host data of another pixel width"); return }
+                guard (widths >> 16) & 7 == widths & 7 else { unsupported("host data of another pixel width"); return nil }
                 op.hostBigEndian = register(0x240) & 2 != 0
                 op.usesHost = true
             case 3:
-                guard (widths >> 8) & 7 == widths & 7 else { unsupported("blit source of another pixel width"); return }
-                guard sourceControl & 4 == 0 else { unsupported("linear blit source"); return }
-                op.source = Int(register(0x180) & 0xF_FFFF) * 8; op.sourcePitch = Int(register(0x180) >> 22) * 8
-                op.sourceX = Int(register(0x184) & 0x1FFF); op.sourceY = Int(register(0x188) & 0x7FFF)
-                op.tiled = sourceControl & 1 != 0; op.rotated = sourceControl & 3 == 3
-                op.width1 = Int(register(0x190) & 0x1FFF); op.height1 = Int(register(0x194) & 0x7FFF)
-                op.startX = Int(register(0x19C) & 0x1FFF); op.startY = Int(register(0x1A0) & 0x7FFF)
-                op.width2 = Int(register(0x1A8) & 0x1FFF); op.height2 = Int(register(0x1AC) & 0x7FFF)
-                guard !op.tiled || (op.width1 > 0 && op.height1 > 0) else { unsupported("empty source pattern"); return }
-                guard !op.rotated || (op.width2 > 0 && op.height2 > 0) else { unsupported("empty source pattern"); return }
-            default: unsupported("colour source \(source)"); return
+                guard (widths >> 8) & 7 == widths & 7 else { unsupported("blit source of another pixel width"); return nil }
+                guard blitSource(&op) else { return nil }
+            default: unsupported("colour source \(source)"); return nil
             }
         }
+        return op
+    }
+
+    /// The blit source trajectory: SRC_OFF_PITCH, SRC_X/SRC_Y and, when SRC_CNTL enables
+    /// patterns, the tile sizes it repeats over.
+    private func blitSource(_ op: inout Rectangle) -> Bool {
+        let sourceControl = register(0x1B4)
+        guard sourceControl & 4 == 0 else { unsupported("linear blit source"); return false }
+        op.source = Int(register(0x180) & 0xF_FFFF) * 8; op.sourcePitch = Int(register(0x180) >> 22) * 8
+        op.sourceX = Int(register(0x184) & 0x1FFF); op.sourceY = Int(register(0x188) & 0x7FFF)
+        op.tiled = sourceControl & 1 != 0; op.rotated = sourceControl & 3 == 3
+        op.width1 = Int(register(0x190) & 0x1FFF); op.height1 = Int(register(0x194) & 0x7FFF)
+        op.startX = Int(register(0x19C) & 0x1FFF); op.startY = Int(register(0x1A0) & 0x7FFF)
+        op.width2 = Int(register(0x1A8) & 0x1FFF); op.height2 = Int(register(0x1AC) & 0x7FFF)
+        guard !op.tiled || (op.width1 > 0 && op.height1 > 0) else { unsupported("empty source pattern"); return false }
+        guard !op.rotated || (op.width2 > 0 && op.height2 > 0) else { unsupported("empty source pattern"); return false }
+        return true
+    }
+
+    private func drawRectangle() {
+        guard let op = operation() else { return }
         rectangleCount += 1
         guard op.width > 0, op.height > 0 else { return }
         if op.usesHost { hostTransfer = op; return }
@@ -177,6 +218,37 @@ extension ATIRage {
             for column in 0..<op.width { plot(op, column: column, row: row, host: 0) }
         }
         finish(op)
+    }
+
+    /// Bresenham line draw, started by DST_BRES_LNTH (0x120) unless its bit 31 is set. DST_X/
+    /// DST_Y is the first pixel; DST_CNTL bit 2 picks Y as the major axis and bits 0 and 1 the
+    /// two directions; the error term (DST_BRES_ERR, 18 bits signed, its sign when zero in
+    /// DST_CNTL bit 11) gains DST_BRES_INC on a step along the major axis alone and DST_BRES_DEC
+    /// when the minor axis steps with it; DST_LAST_PEL (bit 5) keeps the last pixel of the line.
+    private func drawLine() {
+        guard let op = operation() else { return }
+        guard !op.usesHost else { unsupported("host data for a line"); return }
+        guard !op.monoBlit, op.foregroundSource != 3, op.backgroundSource != 3 else { unsupported("blit source for a line"); return }
+        let direction = register(0x130)
+        let yMajor = direction & 0x04 != 0, lastPixel = direction & 0x20 != 0
+        func signed(_ value: UInt32) -> Int { Int(Int32(bitPattern: value << 14) >> 14) } // 18-bit field
+        var error = signed(register(0x124))
+        let increment = signed(register(0x128)), decrement = signed(register(0x12C))
+        var negative = error < 0 || (error == 0 && direction & 0x800 != 0)
+        rectangleCount += 1
+        let length = Int(register(0x120) & 0x7FFF)
+        var x = op.x, y = op.y
+        for pixel in 0..<length {
+            if lastPixel || pixel < length - 1 { plot(op, x: x, y: y, column: 0, row: 0, host: 0) }
+            if negative { error += increment } else {
+                error += decrement
+                if yMajor { x += op.xStep } else { y += op.yStep }
+            }
+            if yMajor { y += op.yStep } else { x += op.xStep }
+            negative = error < 0
+        }
+        registers[0x104 >> 2] = UInt32(truncatingIfNeeded: x) & 0x1FFF
+        registers[0x108 >> 2] = UInt32(truncatingIfNeeded: y) & 0x7FFF
     }
 
     /// HOST_DATA: the next 32 bits of pixels for the rectangle in progress. Excess data is discarded
@@ -235,13 +307,30 @@ extension ATIRage {
         return value
     }
 
+    /// One bit of a monochrome blit source, `column`/`row` pixels into the rectangle: the source
+    /// is a bitmap of SRC_OFF_PITCH pixels per row, eight to the byte, DP_BYTE_PIX_ORDER
+    /// choosing which end of a byte the first pixel sits at.
+    private func sourceBit(_ op: Rectangle, column: Int, row: Int) -> Bool {
+        let sx = sourcePosition(column, origin: op.sourceX, step: op.xStep, first: op.width1, start: op.startX, period: op.width2, op)
+        let sy = sourcePosition(row, origin: op.sourceY, step: op.yStep, first: op.height1, start: op.startY, period: op.height2, op)
+        let bit = sy * op.sourcePitch + sx
+        let address = op.source + bit / 8
+        guard bit >= 0, address >= 0, address < Self.vramSize else { return false }
+        return vram[address] >> UInt8(op.firstPixelAtLSB ? bit & 7 : 7 - (bit & 7)) & 1 != 0
+    }
+
     /// `select`: the monochrome host bit for this pixel (1 = foreground), when host data is the selector.
     private func plot(_ op: Rectangle, column: Int, row: Int, host: UInt32, select: Bool? = nil) {
-        let x = op.x + column * op.xStep, y = op.y + row * op.yStep
+        plot(op, x: op.x + column * op.xStep, y: op.y + row * op.yStep, column: column, row: row, host: host, select: select)
+    }
+
+    private func plot(_ op: Rectangle, x: Int, y: Int, column: Int, row: Int, host: UInt32, select: Bool? = nil) {
+        guard op.compareFunction != 1 else { return }
         guard x >= op.left, x <= op.right, y >= op.top, y <= op.bottom else { return }
         let address = op.destination + (y * op.destinationPitch + x) * op.bytes
         guard address >= 0, address + op.bytes <= Self.vramSize else { return }
         var foreground = select ?? true
+        if op.monoBlit { foreground = sourceBit(op, column: column, row: row) }
         if let pattern = op.monoPattern {
             let bits = UInt8(truncatingIfNeeded: pattern >> UInt64((y & 7) * 8))
             foreground = (bits >> UInt8(op.firstPixelAtLSB ? x & 7 : 7 - (x & 7))) & 1 != 0
@@ -257,6 +346,10 @@ extension ATIRage {
             source = pixel(op.source + (sy * op.sourcePitch + sx) * op.bytes, op.bytes)
         }
         let old = pixel(address, op.bytes)
+        if op.compareFunction == 4 || op.compareFunction == 5 {
+            let equal = (op.compareSource ? source : old) & op.compareMask == op.compareColor & op.compareMask
+            if op.compareFunction == 5 ? equal : !equal { return }
+        }
         let mixed = Self.mix(foreground ? op.foregroundMix : op.backgroundMix, destination: old, source: source)
         let value = (old & ~op.writeMask) | (mixed & op.writeMask)
         for k in 0..<op.bytes { vram[address + k] = UInt8(truncatingIfNeeded: value >> UInt32(k * 8)) }

@@ -188,13 +188,111 @@ final class ATIEngineTests: XCTestCase {
 
     func testOperationsNotImplementedDrawNothingAndAreCounted() throws {
         try set(0x2C4, 0xFF); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x100); try set(0x330, 3)
-        try set(0x10C, 0); try set(0x120, 10)                    // Bresenham line
+        try set(0x10C, 0)
+        try set(0x2D8, 0x400); try set(0x118, 8 << 16 | 1)       // colour pattern registers as source
         try set(0x2D8, 0x0002_0100); try set(0x118, 8 << 16 | 1) // monochrome host data, colour host width
         try set(0x2D8, 0x100); try set(0x2D4, 0x0017_0007); try set(0x118, 8 << 16 | 1) // averaging mix
-        XCTAssertEqual(video.unsupportedDraws, ["line": 1, "monochrome host data with a colour host width": 1, "mix 23": 1])
+        try set(0x2D4, 0x0007_0007); try set(0x308, 2); try set(0x118, 8 << 16 | 1)     // reserved compare function
+        XCTAssertEqual(video.unsupportedDraws, ["colour source 4": 1, "monochrome host data with a colour host width": 1,
+                                                "mix 23": 1, "colour compare function 2": 1])
         XCTAssertEqual((0..<8).map { pixel($0, 0) }, [UInt8](repeating: 0, count: 8))
         XCTAssertEqual(video.rectangleCount, 0)
     }
+
+    /// DST_BRES_LNTH (0x120) with the Bresenham terms VGADOC prescribes for a line of
+    /// dX = 6, dY = 3: error 2·min − max, increment 2·min, decrement 2·(min − max).
+    private func line(x: UInt32, y: UInt32, length: UInt32, control: UInt32,
+                      error: UInt32 = 0, increment: UInt32 = 6, decrement: UInt32 = 0x3FFFA) throws {
+        try set(0x2C0, 0); try set(0x2C4, 0xFF)
+        try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x100); try set(0x1B4, 0); try set(0x330, control)
+        try set(0x124, error); try set(0x128, increment); try set(0x12C, decrement)
+        try set(0x10C, x << 16 | y)
+        try set(0x120, length)
+    }
+
+    /// The pixels of the X-major line, its Y-major mirror and the last-pel bit.
+    func testBresenhamLineSteppingAndLastPixel() throws {
+        try line(x: 0, y: 0, length: 7, control: 0x23) // left to right, top to bottom, last pel
+        let drawn = [(0, 0), (1, 1), (2, 1), (3, 2), (4, 2), (5, 3), (6, 3)]
+        for (x, y) in drawn { XCTAssertEqual(pixel(x, y), 0xFF, "pixel \(x),\(y)") }
+        XCTAssertEqual([pixel(0, 1), pixel(1, 0), pixel(2, 2), pixel(7, 3)], [0, 0, 0, 0])
+        XCTAssertEqual(video.registers[0x104 / 4], 7) // the trajectory ends after the last pixel
+        XCTAssertEqual(video.registers[0x108 / 4], 4)
+        XCTAssertEqual(video.rectangleCount, 1)
+
+        try line(x: 100, y: 100, length: 7, control: 0x27) // Y is the major axis
+        for (x, y) in drawn { XCTAssertEqual(pixel(100 + y, 100 + x), 0xFF, "pixel \(100 + y),\(100 + x)") }
+
+        try line(x: 200, y: 200, length: 7, control: 0x03) // last pel disabled
+        XCTAssertEqual(pixel(205, 203), 0xFF)
+        XCTAssertEqual(pixel(206, 203), 0)
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
+    /// A horizontal line right to left, and the error term's sign when DST_BRES_ERR is zero
+    /// (DST_CNTL bit 11), which makes the minor axis wait a step.
+    func testBresenhamLineDirectionAndErrorSign() throws {
+        // Right to left with the error term always negative: the minor axis never steps.
+        try line(x: 300, y: 300, length: 4, control: 0x22, error: 0x3FFFF, increment: 0, decrement: 0)
+        XCTAssertEqual((297...300).map { pixel($0, 300) }, [0xFF, 0xFF, 0xFF, 0xFF])
+        XCTAssertEqual(pixel(301, 300), 0)
+        try line(x: 10, y: 400, length: 3, control: 0x0823) // zero error counts as negative
+        XCTAssertEqual([pixel(10, 400), pixel(11, 400), pixel(11, 401), pixel(12, 401)], [0xFF, 0xFF, 0, 0xFF])
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
+    /// DP_MONO_SRC = 3: a bitmap in video memory expanded to the foreground and background
+    /// colours, as an accelerated driver draws glyphs from an off-screen cache.
+    func testMonochromeBlitSourceExpandsToTwoColours() throws {
+        video.vram[0x1000] = 0xB2 // 1011 0010, first pixel in the most significant bit
+        try set(0x180, 0x0200_0200) // bitmap at 0x1000, 64 pixels (8 bytes) per row
+        try set(0x2D0, 0x0002_0002) // 8-bit destination, monochrome source
+        try set(0x2C0, 0x11); try set(0x2C4, 0xAA)
+        try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x0003_0100); try set(0x1B4, 0); try set(0x330, 3)
+        try set(0x18C, 0); try set(0x10C, 16 << 16 | 8); try set(0x118, 8 << 16 | 1)
+        XCTAssertEqual((16..<24).map { pixel($0, 8) }, [0xAA, 0x11, 0xAA, 0xAA, 0x11, 0x11, 0xAA, 0x11])
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
+    /// CLR_CMP_CNTL: function 5 leaves the pixels equal to CLR_CMP_CLR alone, function 4 the
+    /// ones that differ, and function 1 draws nothing at all.
+    func testColourCompareSkipsMatchingDestinationPixels() throws {
+        for x in 0..<4 { put(x, 30, x & 1 == 0 ? 0x2B : 0x7F) }
+        try set(0x300, 0x2B); try set(0x304, 0xFF); try set(0x308, 5)
+        try solidFill(x: 0, y: 30, width: 4, height: 1, color: 0xFFFF_FFFF)
+        XCTAssertEqual((0..<4).map { pixel($0, 30) }, [0x2B, 0xFF, 0x2B, 0xFF])
+        try set(0x308, 4)
+        try solidFill(x: 0, y: 30, width: 4, height: 1, color: 0x1111_1111)
+        XCTAssertEqual((0..<4).map { pixel($0, 30) }, [0x11, 0xFF, 0x11, 0xFF])
+        try set(0x308, 1)
+        try solidFill(x: 0, y: 30, width: 4, height: 1, color: 0x9999_9999)
+        XCTAssertEqual((0..<4).map { pixel($0, 30) }, [0x11, 0xFF, 0x11, 0xFF])
+        try set(0x308, 0)
+        XCTAssertEqual(video.rectangleCount, 3)
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
+    /// BAR2, the 4 KiB auxiliary register aperture: block 1 at offset 0, the register block at
+    /// 0x400 in little-endian order, and the upper 2 KiB reserved. A driver that maps registers
+    /// without the frame buffer drives the engine entirely through it.
+    func testAuxiliaryRegisterApertureDrivesTheEngine() throws {
+        try video.write(offset: 0x18, width: 4, value: UInt32(0x8200_0000).byteSwapped)
+        XCTAssertEqual(try video.read(offset: 0x18, width: 4).byteSwapped, 0x8200_0000)
+        XCTAssertTrue(video.decodes(0x8200_0400))
+        func aux(_ offset: UInt32, _ value: UInt32) throws {
+            try video.memoryWrite(0x8200_0400 + offset, width: 4, value: value.byteSwapped)
+        }
+        try aux(0x2C0, 0); try aux(0x2C4, 0x5A5A_5A5A)
+        XCTAssertEqual(try video.memoryRead(0x8200_06C4, width: 4).byteSwapped, 0x5A5A_5A5A)
+        try aux(0x1B4, 0x40); try aux(0x2D4, 0x0007_0007); try aux(0x2D8, 0x100); try aux(0x330, 3)
+        try aux(0x10C, 40 << 16 | 50); try aux(0x118, 3 << 16 | 1)
+        XCTAssertEqual((40..<43).map { pixel($0, 50) }, [0x5A, 0x5A, 0x5A])
+        try video.memoryWrite(0x8200_0004, width: 4, value: 0x1234_5678) // block 1 stores only
+        XCTAssertEqual(try video.memoryRead(0x8200_0004, width: 4), 0x1234_5678)
+        XCTAssertEqual(try video.memoryRead(0x8200_0800, width: 4), 0) // reserved
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
 
     func testTrajectoryRegisterCombinesFourControlRegisters() throws {
         try set(0x1B4, 0x40); try set(0x240, 2)

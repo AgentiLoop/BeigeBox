@@ -3,12 +3,17 @@ import Foundation
 /// Onboard ATI 3D Rage Pro (mach64 GT-C, PCI 1002:4750) of the later Beige G3 boards; the
 /// machine ROM carries its Mac OS driver. (The first boards had a Rage II+, 1002:4755.)
 ///
-/// PCI: BAR0 = 16 MiB memory aperture, BAR1 = 256-byte I/O (registers).
+/// PCI: BAR0 = 16 MiB memory aperture, BAR1 = 256-byte I/O (registers),
+/// BAR2 = 4 KiB auxiliary register aperture.
 /// Aperture layout (mach64 family): 0–8 MiB little-endian aperture,
 /// 8–16 MiB big-endian aperture (bytes swapped within 32 bits). In each half
 /// the frame buffer starts at 0 and the 1 KiB register block sits in the last
 /// 1 KiB. Registers are little-endian; byte k of register r is at r*4+k.
 /// VRAM is stored in chip (little-endian) byte order.
+/// The auxiliary aperture holds block 1 at offset 0 and block 0 (the register
+/// block) at offset 0x400, with the upper 2 KiB reserved, and maps no frame
+/// buffer (3D RAGE LT PRO Register Reference, section 5.1). A driver that maps
+/// registers alone uses it instead of the top of the frame-buffer aperture.
 /// Register meanings used here: CRTC_H_TOTAL_DISP(0x00), CRTC_V_TOTAL_DISP(0x08),
 /// CRTC_VLINE_CRNT_VLINE(0x10), CRTC_OFF_PITCH(0x14), CRTC_INT_CNTL(0x18),
 /// CRTC_GEN_CNTL(0x1C), CLOCK_CNTL(0x90), MEM_CNTL(0xB0), DAC_REGS(0xC0),
@@ -34,13 +39,16 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     // PCI configuration.
     public private(set) var memoryBase: UInt32 = 0
     public private(set) var ioBase: UInt32 = 0
+    /// BAR2: base of the 4 KiB auxiliary register aperture, zero until firmware assigns it.
+    public private(set) var registerBase: UInt32 = 0
+    public static let registerApertureSize: UInt32 = 0x1000
     public private(set) var command: UInt16 = 0
     public private(set) var romBase: UInt32 = 0
     /// Expansion ROM holding an original minimal FCode program (IEEE 1275 PCI
     /// binding: 55AA, pointer to FCode at 02h, PCIR with code type 1) that names
     /// the node "ATY,mach64_3DUPro" (the name the Mac OS ROM's Rage Pro NDRV matches),
-    /// sets device_type "display", publishes reg for config and BAR0 (the NDRV uses the first assigned
-    /// address as its aperture, so the I/O BAR is not published), and publishes the
+    /// sets device_type "display", publishes reg for config, BAR0 and BAR2 (the NDRV uses the
+    /// first assigned address as its aperture, so the I/O BAR is not published), and publishes the
     /// attached display's EDID block (ATIRage+Display.swift).
     public private(set) var expansionROM = ATIRage.makeExpansionROM(edid: ATIRage.displayEDID)
     /// The attached display's EDID block, published as the node's "EDID" property; empty
@@ -63,10 +71,14 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         string("ATY,mach64_3DUPro"); token(deviceName)
         string("display"); token(deviceType)
         string("ATY,mach64_3DUPro"); token(encodeString); string("compatible"); token(property)
-        // reg: config space (size 0), BAR0 32-bit memory 16 MiB, BAR1 I/O 256 bytes.
+        // reg: config space (size 0), BAR0 32-bit memory 16 MiB, BAR2 32-bit memory 4 KiB
+        // (the auxiliary register aperture, for a driver that maps registers without the frame
+        // buffer). The I/O BAR is left unpublished so that BAR0 stays the first assigned address.
         token(myAddress); token(mySpace); token(encodePhys); literal(0); token(encodeInt); token(encodePlus); literal(0); token(encodeInt); token(encodePlus)
         token(myAddress); token(mySpace); literal(0x0200_0010); token(or); token(encodePhys); token(encodePlus)
         literal(0); token(encodeInt); token(encodePlus); literal(0x0100_0000); token(encodeInt); token(encodePlus)
+        token(myAddress); token(mySpace); literal(0x0200_0018); token(or); token(encodePhys); token(encodePlus)
+        literal(0); token(encodeInt); token(encodePlus); literal(0x0000_1000); token(encodeInt); token(encodePlus)
         string("reg"); token(property)
         // EDID of the attached display, as a card's FCode publishes what it read over DDC.
         if !edid.isEmpty { bytes(edid); token(encodeBytes); string("EDID"); token(property) }
@@ -115,7 +127,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         block1 = [UInt8](repeating: 0, count: 1024)
         palette = [UInt8](repeating: 0, count: 768)
         dacWriteIndex = 0; dacWriteComponent = 0; dacReadIndex = 0; dacReadComponent = 0; dacMask = 0xFF
-        memoryBase = 0; ioBase = 0; command = 0; romBase = 0
+        memoryBase = 0; ioBase = 0; registerBase = 0; command = 0; romBase = 0
         hostTransfer = nil
         configMisc = [UInt8](repeating: 0, count: 256)
         registers[0xB0 / 4] = 0x0000_000B           // MEM_CNTL: 8 MiB (size code of the GT-B and later; matches vramSize)
@@ -139,6 +151,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         case 0x0C: contents = UInt32(configMisc[0x0C]) | UInt32(configMisc[0x0D]) << 8
         case 0x10: contents = memoryBase
         case 0x14: contents = ioBase | 1
+        case 0x18: contents = registerBase
         case 0x30: contents = romBase
         case 0x3C: contents = UInt32(configMisc[0x3C]) | UInt32(configMisc[0x3D]) << 8
         default: contents = 0
@@ -157,6 +170,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             case 0x04: if address < 6 { command = UInt16((UInt32(command) & ~(0xFF << shift)) | (byte << shift)) & 0x03FF }
             case 0x10: memoryBase = ((memoryBase & ~(0xFF << shift)) | (byte << shift)) & 0xFF00_0000
             case 0x14: ioBase = ((ioBase & ~(0xFF << shift)) | (byte << shift)) & 0xFFFF_FF00
+            case 0x18: registerBase = ((registerBase & ~(0xFF << shift)) | (byte << shift)) & ~(Self.registerApertureSize - 1)
             case 0x30: romBase = ((romBase & ~(0xFF << shift)) | (byte << shift)) & (~(Self.romSize - 1) | 1)
             case 0x0C, 0x3C: configMisc[address] = UInt8(byte)
             default: break
@@ -168,8 +182,16 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
 
     var romDecodes: Bool { command & 2 != 0 && romBase & 1 != 0 && romBase & ~1 != 0 }
 
+    /// BAR2, the auxiliary register aperture: 4 KiB holding block 1 at offset 0 and the
+    /// register block at offset 0x400, with no frame buffer and no big-endian alias.
+    @inline(__always)
+    func decodesRegisterAperture(_ address: UInt32) -> Bool {
+        command & 2 != 0 && registerBase != 0 && address & ~(Self.registerApertureSize - 1) == registerBase
+    }
+
     public func decodes(_ address: UInt32) -> Bool {
         if romDecodes && address & ~(Self.romSize - 1) == romBase & ~1 { return true }
+        if decodesRegisterAperture(address) { return true }
         return command & 2 != 0 && memoryBase != 0 && address & 0xFF00_0000 == memoryBase
     }
 
@@ -177,6 +199,16 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         if romDecodes && address & ~(Self.romSize - 1) == romBase & ~1 {
             var value: UInt32 = 0
             for k in 0..<width { value = value << 8 | UInt32(expansionROM[Int((address & (Self.romSize - 1)) + UInt32(k)) & Int(Self.romSize - 1)]) }
+            return value
+        }
+        if decodesRegisterAperture(address) {
+            let local = Int(address & (Self.registerApertureSize - 1))
+            var value: UInt32 = 0
+            for k in 0..<width {
+                let byteAddress = (local + k) & Int(Self.registerApertureSize - 1)
+                value = value << 8 | UInt32(byteAddress < 0x400 ? block1[byteAddress]
+                                            : byteAddress < 0x800 ? readRegisterByte(byteAddress - 0x400) : 0)
+            }
             return value
         }
         let offset = Int(address & 0x00FF_FFFF)
@@ -200,6 +232,15 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
 
     public func memoryWrite(_ address: UInt32, width: Int, value: UInt32) throws {
         if romDecodes && address & ~(Self.romSize - 1) == romBase & ~1 { return }
+        if decodesRegisterAperture(address) {
+            let local = Int(address & (Self.registerApertureSize - 1))
+            if local < 0x400 {
+                for k in 0..<width { block1[(local + k) & 1023] = UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF) }
+            } else if local < 0x800 {
+                writeRegisterBlock(local - 0x400, width: width, value: value, swapped: false)
+            }
+            return
+        }
         let offset = Int(address & 0x00FF_FFFF)
         let bigEndian = offset >= 0x80_0000
         let local = offset & 0x7F_FFFF
@@ -212,17 +253,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             return
         }
         if local >= 0x7F_FC00 {
-            // Register writes: gather into whole-register updates. HOST_DATA (0x200–0x23C) is a
-            // byte stream and keeps bus byte order in both apertures (see ATIRage+Engine.swift).
-            let hostData = (0x7F_FE00..<0x7F_FE40).contains(local)
-            for k in 0..<width {
-                var byteAddress = local + k
-                if bigEndian && !hostData { byteAddress ^= 3 }
-                writeRegisterByte(byteAddress - 0x7F_FC00, UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF))
-            }
-            let first = (local - 0x7F_FC00) & ~3
-            if first >= 0x100 && width == 4 && local & 3 == 0 { engineWrite(first) }
-            trace?(first, registers[first >> 2])
+            writeRegisterBlock(local - 0x7F_FC00, width: width, value: value, swapped: bigEndian)
             return
         }
         let swap = bigEndian ? frameBufferSwap : 0
@@ -231,6 +262,23 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             let byteAddress = (local + k) ^ swap
             if byteAddress < Self.vramSize { vram[byteAddress] = UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF) }
         }
+    }
+
+    /// A write into the register block, from either the frame-buffer aperture's last 1 KiB or
+    /// the auxiliary aperture: gathered into whole-register updates, with the engine acting on
+    /// completed aligned 32-bit writes. `swapped` is the big-endian aperture, which reverses
+    /// each register's bytes except HOST_DATA (0x200–0x23C), a byte stream that keeps bus byte
+    /// order in both apertures (see ATIRage+Engine.swift).
+    private func writeRegisterBlock(_ offset: Int, width: Int, value: UInt32, swapped: Bool) {
+        let hostData = (0x200..<0x240).contains(offset)
+        for k in 0..<width {
+            var byteAddress = offset + k
+            if swapped && !hostData { byteAddress ^= 3 }
+            writeRegisterByte(byteAddress & 0x3FF, UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF))
+        }
+        let first = offset & ~3
+        if first >= 0x100 && width == 4 && offset & 3 == 0 { engineWrite(first) }
+        trace?(first, registers[first >> 2])
     }
 
     @inline(__always) private func readByte(_ local: Int) -> UInt8 {

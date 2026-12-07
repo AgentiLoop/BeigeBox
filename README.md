@@ -56,6 +56,13 @@ No DDC traffic reaches the card: in a boot to the desktop with Monitors & Sound 
 
 Verified on Apple M4: debug/release readback tests passed with Metal API validation enabled; the debug window smoke test completed three frames. The release window's warning label, resize and Command-Q close were exercised through accessibility. Non-Apple-Silicon GPUs have not been tested. API references: Apple's `MTKView` and `MTLCommandBuffer.waitUntilCompleted()` documentation.
 
+### 2D drawing engine and the register apertures
+
+The mach64 draw engine (`Sources/BeigeBoxCore/ATIRage+Engine.swift`) carries out rectangle fills and blits, Bresenham lines (`DST_BRES_LNTH`/`ERR`/`INC`/`DEC` with the major axis, direction and last-pixel bits of `DST_CNTL`), monochrome expansion from the pattern registers, from host data and from a bitmap in video memory, the sixteen logical mixes, the write mask, the scissors and colour compare (`CLR_CMP_CLR`/`MSK`/`CNTL`), at 8, 15/16 and 32 bits per pixel. Operations still missing — polygons, colour patterns, the averaging mix, 1/4/24-bit destinations, a blit or host source for a line — draw nothing and are counted per kind in the `DIAG ATI engine:` line, so a drawing fault names itself instead of appearing as corruption.
+
+Registers are reachable three ways, as on the chip: the last 1 KiB of each half of the 16 MiB frame-buffer aperture (BAR0), the 256-byte block I/O range (BAR1), and the 4 KiB auxiliary register aperture (BAR2) that holds block 1 at offset 0 and block 0 at offset `0x400` and maps no frame buffer. The card's FCode publishes BAR2 in its `reg` property; Open Firmware assigned it `0x80800000` in a boot of the `78F57389` ROM, and a boot to the Mac OS 8.5 desktop afterwards still drew 3047 engine rectangles at 1280×1024. BAR2 exists for a driver that maps the register block alone — the way a DriverKit display driver under Rhapsody/Mac OS X Server 1.0 would. **No Rhapsody or Mac OS X Server 1.0 system has been booted here**: the engine and apertures are modelled from the ATI documents and from Mac OS 8.5 traces, and nothing about those systems' own drivers has been measured.
+
+
 ### CPU and chipset
 
 - Original instruction-at-a-time 32-bit PowerPC interpreter: integer arithmetic, carry/overflow, comparisons, condition registers, branches, rotates/masks, shifts, scalar and multiple loads/stores, byte-reversed accesses, reservations, selected SPRs, and segment/BAT register storage (`Sources/BeigeBoxCore/PowerPC750.swift:6`).

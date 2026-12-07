@@ -76,6 +76,8 @@ public final class Machine {
         let ethernet = heathrow.ethernet
         heathrow.dbdma[2].output = { [unowned ethernet] bytes, last in ethernet.dmaOutput(bytes, last: last) }
         heathrow.dbdma[3].input = { [unowned ethernet] n in ethernet.dmaInput(n) }
+        // BMacEnet::_resetChip selects S6 for receive branch/interrupt on end-of-frame.
+        heathrow.dbdma[3].inputStatus = { 0x40 }
         for (k, channel) in heathrow.ide.enumerated() {
             channel.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(13 + k, asserted) }
             channel.completionDelay = cuda.instructionsPerSecond / 5000 // 200 µs: a model choice, not a measured drive

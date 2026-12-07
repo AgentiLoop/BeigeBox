@@ -245,7 +245,9 @@ struct BeigeBoxCommand {
                     }
                     activity = work
                     inputs = shared.inputCount
-                    if turbo || deepest == 1 || diskActive || started < audioActiveUntil || typed || spread > localityLimit {
+                    // Firmware initialization also has narrow loops; do not treat it as
+                    // an idle desktop before the boot device has even been accessed.
+                    if turbo || deepest == 1 || commands == 0 || diskActive || started < audioActiveUntil || typed || spread > localityLimit {
                         idleFrames = 0
                     } else if drew {
                         idleFrames = min(idleFrames, 45)

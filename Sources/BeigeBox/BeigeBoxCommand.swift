@@ -160,6 +160,14 @@ struct BeigeBoxCommand {
         }
         print("Ethernet guest address: " + ethernet.macAddress.map { String(format: "%02X", $0) }.joined(separator: ":"))
         let bus = machine.bus, cpu = machine.cpu
+        // BEIGEBOX_ENET_LOG=PATH: Ethernet registers, frames and both DMA channels, including live mode.
+        if let path = ProcessInfo.processInfo.environment["BEIGEBOX_ENET_LOG"], FileManager.default.createFile(atPath: path, contents: nil),
+           let enetLog = FileHandle(forWritingAtPath: path) {
+            ethernet.trace = { enetLog.write(Data("[\(cpu.retired)] \($0)\n".utf8)) }
+            for channel in [2, 3] {
+                machine.heathrow.dbdma[channel].trace = { enetLog.write(Data("[\(cpu.retired)] DMA\(channel) \($0)\n".utf8)) }
+            }
+        }
         // BEIGEBOX_CLOCK=<unix seconds>: deterministic guest clock (see Cuda.fixedClock).
         machine.cuda.fixedClock = Int64(ProcessInfo.processInfo.environment["BEIGEBOX_CLOCK"] ?? "")
         // BEIGEBOX_SENSE=<hex>: Apple monitor sense code of the attached display (see
@@ -433,11 +441,6 @@ struct BeigeBoxCommand {
             let write: (String) -> Void = { pendingLines += "[\(cpu.retired)] \($0)\n"; if $0.hasPrefix("MESH CDB") || $0.hasPrefix("MESH exception") { ioLog.write(Data(pendingLines.utf8)); pendingLines = "" } }
             machine.heathrow.mesh.trace = { write("MESH \($0)") }
             machine.heathrow.dbdma[0].trace = { write("DMA \($0)") }
-        }
-        // BEIGEBOX_ENET_LOG=PATH: every Ethernet register access and frame.
-        if let path = ProcessInfo.processInfo.environment["BEIGEBOX_ENET_LOG"], FileManager.default.createFile(atPath: path, contents: nil),
-           let enetLog = FileHandle(forWritingAtPath: path) {
-            machine.heathrow.ethernet.trace = { enetLog.write(Data("[\(cpu.retired)] \($0)\n".utf8)) }
         }
         // BEIGEBOX_ATI_LOG=PATH: writes to the ATI drawing-engine registers (0x100 and up).
         if let path = ProcessInfo.processInfo.environment["BEIGEBOX_ATI_LOG"], FileManager.default.createFile(atPath: path, contents: nil),

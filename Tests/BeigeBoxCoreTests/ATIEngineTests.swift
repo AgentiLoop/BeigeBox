@@ -81,6 +81,27 @@ final class ATIEngineTests: XCTestCase {
         XCTAssertTrue(video.unsupportedDraws.isEmpty)
     }
 
+    /// Thousands and millions of colours: Mac OS puts back the pixels under a closed menu as
+    /// big-endian host data (32-bit values from the trace of 2026-12-06; refused before, so
+    /// menus and menu-title highlights stayed on screen). The 16-bit case follows the same rule
+    /// and is not from a trace.
+    func testBigEndianHostDataAtSixteenAndThirtyTwoBits() throws {
+        try set(0x100, 0x1400_0180); try set(0x2D0, 0x0006_0606) // screen at 0xC00, 32 bits per pixel
+        try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x200); try set(0x330, 3); try set(0x240, 2)
+        try set(0x10C, 9 << 16 | 19); try set(0x118, 2 << 16 | 1)
+        for word: UInt32 in [0x0033_3399, 0x00DD_DDDD, 0x7777_7777] { try set(0x200, word) }
+        func bytes(_ x: Int, _ y: Int, _ count: Int) -> [UInt8] { (0..<count).map { video.vram[0xC00 + (y * 640 + x) * (count == 2 ? 2 : 4) + $0] } }
+        XCTAssertEqual(bytes(9, 19, 4), [0x99, 0x33, 0x33, 0x00]) // blue, green, red: the value as written
+        XCTAssertEqual(bytes(10, 19, 4), [0xDD, 0xDD, 0xDD, 0x00])
+        XCTAssertEqual(bytes(11, 19, 4), [0, 0, 0, 0])
+        try set(0x2D0, 0x0004_0404) // 16 bits per pixel
+        try set(0x10C, 4 << 16 | 2); try set(0x118, 2 << 16 | 1)
+        try set(0x200, 0x1234_ABCD)
+        XCTAssertEqual(bytes(4, 2, 2), [0x34, 0x12]) // first pixel from the top half
+        XCTAssertEqual(bytes(5, 2, 2), [0xCD, 0xAB])
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
     /// The desktop pattern: a tile kept below the visible screen, entered part-way down ("rotated").
     func testTiledBlitWithRotation() throws {
         let tile = 0x480 + 640 * 480 // SRC_OFF_PITCH 0x06009690: offset 0x9690 × 8, pitch 24 × 8 = 192 pixels

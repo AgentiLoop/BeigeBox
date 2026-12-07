@@ -10,8 +10,10 @@
 /// destinations) draws nothing and is counted in `unsupportedDraws`.
 ///
 /// Not in VGADOC, and inferred from what Mac OS 8.5's ATI driver does:
-/// - HOST_CNTL bit 1 (set for its 8-bit host data): the first pixel of each word is in the
-///   most significant byte. Only 8-bit host data is accepted with this bit.
+/// - HOST_CNTL bit 1 (set for all its host data): the first pixel of each word is at the most
+///   significant end, and pixel values are not byte-swapped. So an 8-bit word holds four
+///   pixels starting with the top byte, a 16-bit word two starting with the top half, and
+///   a 32-bit word is one pixel as written (seen at 8 and 32 bits; 16 follows the same rule).
 /// - SRC_CNTL bit 6 (set for its solid fills only) has no effect on the result.
 /// - The monochrome pattern is anchored at the destination origin, row 0 in the low byte of
 ///   PAT_REG0: the driver always sends QuickDraw's 50 % grey unrotated, low byte first.
@@ -111,7 +113,6 @@ extension ATIRage {
             case 2:
                 guard (widths >> 16) & 7 == widths & 7 else { unsupported("host data of another pixel width"); return }
                 op.hostBigEndian = register(0x240) & 2 != 0
-                guard bytes == 1 || !op.hostBigEndian else { unsupported("big-endian host data wider than 8 bits"); return }
                 op.usesHost = true
             case 3:
                 guard (widths >> 8) & 7 == widths & 7 else { unsupported("blit source of another pixel width"); return }
@@ -136,14 +137,18 @@ extension ATIRage {
         finish(op)
     }
 
-    /// HOST_DATA: the next 32 bits of pixels for the rectangle in progress. Excess data is discarded.
+    /// HOST_DATA: the next 32 bits of pixels for the rectangle in progress. Excess data is discarded
+    /// (the Mac OS driver pads a transfer to a multiple of sixteen words).
     private func hostData(_ value: UInt32) {
         guard var op = hostTransfer else { return }
-        var word = op.hostBigEndian ? value.byteSwapped : value
-        let total = op.width * op.height, mask: UInt32 = op.bytes == 4 ? .max : (1 << UInt32(op.bytes * 8)) - 1
+        var word = value
+        let total = op.width * op.height, bits = UInt32(op.bytes * 8)
         for _ in 0..<(4 / op.bytes) where op.placed < total {
-            plot(op, column: op.placed % op.width, row: op.placed / op.width, host: word & mask)
-            word >>= UInt32(op.bytes * 8)
+            let pixel: UInt32
+            if op.bytes == 4 { pixel = word }
+            else if op.hostBigEndian { pixel = word >> (32 - bits); word <<= bits }
+            else { pixel = word & ((1 << bits) - 1); word >>= bits }
+            plot(op, column: op.placed % op.width, row: op.placed / op.width, host: pixel)
             op.placed += 1
         }
         if op.placed == total { hostTransfer = nil; finish(op) } else { hostTransfer = op }

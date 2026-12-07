@@ -21,7 +21,10 @@ extension Machine {
         }
         lines.append("DIAG SCC write registers: " + scc.joined(separator: " | "))
         lines.append("DIAG SCC stats: " + h.scc.stats.sorted { $0.value > $1.value }.map { "\($0.key)x\($0.value)" }.joined(separator: " "))
-        lines.append("DIAG Heathrow: output latch \(h.outputLatch) previousActive \(hex(h.previousActive[0]))/\(hex(h.previousActive[1]))")
+        lines.append("DIAG CPU: pc \(hex(cpu.pc)) msr \(hex(cpu.msr)) srr0 \(hex(cpu.srr0)) srr1 \(hex(cpu.srr1)) dec \(hex(cpu.decrementer)) pending \(cpu.decrementerPending) external \(cpu.externalInterrupt) timeBase \(cpu.timeBase)")
+        lines.append("DIAG exceptions: " + cpu.exceptionCounts.sorted { $0.key < $1.key }.map { "\(hex($0.key))x\($0.value)" }.joined(separator: " "))
+        lines.append("DIAG VIA: IFR \(hex(UInt32(h.via.interruptFlags))) IER \(hex(UInt32(h.via.interruptEnable))) ACR \(hex(UInt32(h.via.auxiliary))) PB \(hex(UInt32(h.via.portBValue)))")
+        lines.append("DIAG Heathrow: events \(hex(h.interruptEvents[0]))/\(hex(h.interruptEvents[1])) enables \(hex(h.interruptEnables[0]))/\(hex(h.interruptEnables[1])) levels \(hex(h.interruptLevels[0]))/\(hex(h.interruptLevels[1])) output latch \(h.outputLatch) previousActive \(hex(h.previousActive[0]))/\(hex(h.previousActive[1]))")
         lines.append("DIAG ATI: CRTC_INT_CNTL \(hex(video.registers[0x18 / 4])) low-byte writes \(video.intControlWrites)")
         lines.append("DIAG ATI engine: \(video.rectangleCount) rectangles; not implemented: " + video.unsupportedDraws.sorted { $0.value > $1.value }.map { "\($0.key)×\($0.value)" }.joined(separator: ", "))
         lines.append("DIAG ATI cursor: GEN_TEST_CNTL/CLR0/CLR1/OFFSET/POSN/OFF " + video.cursorRegisters.map { hex($0) }.joined(separator: " "))

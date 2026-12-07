@@ -75,6 +75,39 @@ final class ATIEngineTests: XCTestCase {
         try video.memoryWrite(bigEndianAperture ? 0x81FF_FE00 : 0x817F_FE00, width: 4, value: word)
     }
 
+    func testDcbzBeforeHostUploadDoesNotInjectPixels() throws {
+        let bus = try MemoryBus(ramSize: 0x20000, rom: [UInt8](repeating: 0, count: MemoryBus.romSize))
+        let pci = PCIMemorySpace()
+        pci.attach(video)
+        try bus.map(base: PCIMemorySpace.base, size: PCIMemorySpace.size, device: pci)
+        let cpu = PowerPC750(bus: bus)
+        cpu.pc = 0
+        cpu.hid0 = 0x4000
+        cpu.gpr[4] = 0x817F_FE00
+        try bus.write(0, value: 0x7C00_27EC) // dcbz 0,r4, observed at guest PC 0x004DE8D8
+        try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x200)
+        try set(0x330, 3); try set(0x240, 2)
+        try set(0x10C, 32 << 16 | 20); try set(0x118, 8 << 16 | 16)
+        var writes = 0
+        bus.accessHook = { _, _, write, _ in if write { writes += 1 } }
+        try cpu.step()
+        XCTAssertEqual(writes, 0)
+        for row in 0..<16 {
+            let word = UInt32(row + 1) * 0x0101_0101
+            try bus.write(0x817F_FE00, value: word)
+            try bus.write(0x817F_FE04, value: word)
+        }
+        for row in 0..<16 {
+            XCTAssertEqual((32..<40).map { pixel($0, row + 20) }, [UInt8](repeating: UInt8(row + 1), count: 8))
+        }
+        // The same instruction must still clear exactly one aligned RAM line.
+        for offset in stride(from: UInt32(0x100), to: 0x140, by: 4) { try bus.write(offset, value: .max) }
+        cpu.pc = 0; cpu.gpr[4] = 0x10F
+        try cpu.step()
+        for offset in stride(from: UInt32(0x100), to: 0x120, by: 4) { XCTAssertEqual(try bus.read(offset), 0) }
+        XCTAssertEqual(try bus.read(0x120), .max)
+    }
+
     func testBigEndianHostDataIsClippedAndExcessIsDiscarded() throws {
         try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x200); try set(0x330, 3)
         try set(0x240, 2); try set(0x2A8, 0x0025_0022) // scissors: columns 34...37

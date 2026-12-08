@@ -53,6 +53,8 @@ public final class DBDMAChannel {
         let wasRunning = status & 0x8000 != 0
         status = (status & ~mask) | value
         if status & 0x8000 != 0 && !wasRunning { status |= 0x0400; status &= ~0x0800 }
+        // A STOP leaves RUN set. WAKE must reactivate that channel without a RUN edge.
+        if value & 0x1000 != 0 && status & 0xC800 == 0x8000 { status |= 0x0400 }
         if status & 0x8000 == 0 { status &= ~0x0400 }
         if status & 0x0400 == 0 { status &= ~0x2000 } // FLUSH: nothing to do unless a command is executing (see run)
     }

@@ -57,9 +57,10 @@ public final class Machine {
         cuda.onReset = { [unowned self] in self.resetRequested = true }
         cuda.onPowerDown = { [unowned self] in self.poweredOff = true }
         // Sound output/input DMA (channels 8/9) stream 16-bit stereo frames at the codec's sample rate.
-        let sound = heathrow.sound, instructionsPerSecond = Double(cuda.instructionsPerSecond)
+        let sound = heathrow.sound, cyclesPerSecond = cuda.instructionsPerSecond
+        for channel in heathrow.dbdma { channel.cyclesPerSecond = cyclesPerSecond }
         sound.onRateChange = { [unowned heathrow] rate in
-            for k in [8, 9] { heathrow.dbdma[k].bytesPerInstruction = Double(rate * 4) / instructionsPerSecond }
+            for k in [8, 9] { heathrow.dbdma[k].bytesPerSecond = rate * 4 }
         }
         sound.onRateChange?(sound.sampleRate)
         heathrow.dbdma[8].output = { [unowned sound] bytes, _ in sound.dmaOutput(bytes) }
@@ -148,12 +149,12 @@ public final class Machine {
             // time, so exception entry counts as time even though nothing retired.
             cuda.tick(Int(clamping: cycles))
             heathrow.ethernet.poll()
-            for channel in heathrow.ide { channel.tick(slice) }
+            for channel in heathrow.ide { channel.tick(Int(clamping: cycles)) }
             let blank = video.inVerticalBlank
             if blank && !videoBlank { video.verticalBlank() }
             videoBlank = blank
             for (index, channel) in heathrow.dbdma.enumerated() where channel.status & 0x0400 != 0 {
-                channel.accrue(slice)
+                channel.accrue(Int(clamping: cycles))
                 channel.run(bus: bus, budget: 1)
                 if channel.interruptRaised {
                     channel.interruptRaised = false
@@ -182,7 +183,7 @@ public final class Machine {
         advanceVIA(cycles)
         cuda.tick(Int(clamping: cycles))
         heathrow.ethernet.poll()
-        for channel in heathrow.ide { channel.tick(count) }
+        for channel in heathrow.ide { channel.tick(Int(clamping: cycles)) }
         let blank = video.inVerticalBlank
         let frames = cpu.elapsedCycles / video.instructionsPerFrame - startFrame
         // Latch a blanking edge even when the skipped interval ends in active scanout.
@@ -191,10 +192,10 @@ public final class Machine {
         }
         videoBlank = blank
         // A running channel is given the same number of chances to move bytes as it would
-        // have had: one for each 64-instruction slice `run` would have executed.
+        // have had: one for each 64-cycle slice `run` would have executed.
         for (index, channel) in heathrow.dbdma.enumerated() where channel.status & 0x0400 != 0 {
-            channel.accrue(count)
-            channel.run(bus: bus, budget: max(1, count / 64))
+            channel.accrue(Int(clamping: cycles))
+            channel.run(bus: bus, budget: max(1, Int(clamping: cycles / 64)))
             if channel.interruptRaised {
                 channel.interruptRaised = false
                 let source = index == 2 || index == 3 ? index + 30 : index

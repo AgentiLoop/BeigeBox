@@ -40,11 +40,10 @@ final class SoundTests: XCTestCase {
         XCTAssertEqual(m.heathrow.sound.sampleRate, 22050)
         XCTAssertEqual(rates, [22050])
         XCTAssertEqual(try get(m, 0x14000), 0x4211)
-        let perSecond = Double(m.cuda.instructionsPerSecond)
-        for k in [8, 9] { XCTAssertEqual(m.heathrow.dbdma[k].bytesPerInstruction! * perSecond, 88200, accuracy: 0.001) }
+        for k in [8, 9] { XCTAssertEqual(m.heathrow.dbdma[k].bytesPerSecond, 88200) }
         m.reset()
         XCTAssertEqual(m.heathrow.sound.sampleRate, 44100)
-        XCTAssertEqual(m.heathrow.dbdma[8].bytesPerInstruction! * perSecond, 176400, accuracy: 0.001)
+        XCTAssertEqual(m.heathrow.dbdma[8].bytesPerSecond, 176400)
     }
 
     func testFramesAreBigEndianUnlessSwappedAndASplitFrameIsCarried() {

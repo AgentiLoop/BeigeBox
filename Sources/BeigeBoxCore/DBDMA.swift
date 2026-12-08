@@ -13,20 +13,27 @@ public final class DBDMAChannel {
     public var commandPointer: UInt32 = 0
     public var interruptSelect: UInt32 = 0, branchSelect: UInt32 = 0, waitSelect: UInt32 = 0
     public var interruptRaised = false
-    /// Real-time pacing for streaming devices (audio): bytes the device can
-    /// accept/produce per emulated instruction; nil = unpaced. `credit`
-    /// accumulates while the channel runs.
-    public var bytesPerInstruction: Double? = nil
-    var credit: Double = 0
-    public func accrue(_ instructions: Int) {
-        guard let rate = bytesPerInstruction, status & 0x0400 != 0 else { return }
-        credit = min(credit + rate * Double(instructions), 65536)
+    /// Real-time pacing for streaming devices (audio): bytes the device can accept or
+    /// produce per guest second; nil = unpaced. `credit` is whole bytes earned while the
+    /// channel runs, `creditPhase` the exact fraction of a byte still owed.
+    public var bytesPerSecond: Int? = nil
+    /// Elapsed guest cycles per guest second: the unit `accrue` is given.
+    public var cyclesPerSecond = 33_410_000
+    var credit = 0
+    var creditPhase = 0
+    public func accrue(_ cycles: Int) {
+        guard let rate = bytesPerSecond, status & 0x0400 != 0, cycles > 0 else { return }
+        // Whole seconds are split off before multiplying and the remainder is kept, so the
+        // byte rate does not depend on how the caller divides up the elapsed time.
+        let phase = creditPhase + (cycles % cyclesPerSecond) * rate
+        credit = min(credit + (cycles / cyclesPerSecond) * rate + phase / cyclesPerSecond, 65536)
+        creditPhase = phase % cyclesPerSecond
     }
 
     /// Hard reset: the channel stops and its registers clear. Device wiring and pacing are kept.
     public func reset() {
         status = 0; commandPointer = 0; interruptSelect = 0; branchSelect = 0; waitSelect = 0
-        interruptRaised = false; credit = 0; waitingNext = nil
+        interruptRaised = false; credit = 0; creditPhase = 0; waitingNext = nil
     }
     private var waitingNext: UInt32? = nil
     /// Device side: called for OUTPUT commands with the bytes read from memory.
@@ -85,9 +92,9 @@ public final class DBDMAChannel {
             let i = (w0 >> 20) & 3, b = (w0 >> 18) & 3, w = (w0 >> 16) & 3
             let count = Int(w0 & 0xFFFF)
             var residual = 0
-            if bytesPerInstruction != nil && command <= 3 {
-                guard credit >= Double(count) else { return } // device still busy with earlier data
-                credit -= Double(count)
+            if bytesPerSecond != nil && command <= 3 {
+                guard credit >= count else { return } // device still busy with earlier data
+                credit -= count
             }
             switch command {
             case 0, 1: // OUTPUT_MORE / OUTPUT_LAST

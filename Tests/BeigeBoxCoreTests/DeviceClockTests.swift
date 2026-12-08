@@ -68,4 +68,44 @@ final class DeviceClockTests: XCTestCase {
         cuda.tick(1)
         XCTAssertEqual(cuda.pollTimer, 0)
     }
+
+    private func pacedChannel(bytesPerSecond: Int) -> DBDMAChannel {
+        let channel = DBDMAChannel()
+        channel.cyclesPerSecond = 33_410_000
+        channel.bytesPerSecond = bytesPerSecond
+        channel.writeControl(0x8000_8000) // RUN: the channel becomes ACTIVE
+        return channel
+    }
+
+    /// Audio byte credit is exact integer arithmetic over guest time: a hundredth of a
+    /// guest second at 44.1 kHz stereo is exactly 1764 bytes.
+    func testAudioCreditIsExactOverGuestTime() {
+        let channel = pacedChannel(bytesPerSecond: 176_400)
+        channel.accrue(33_410_000 / 100)
+        XCTAssertEqual(channel.credit, 1764)
+        XCTAssertEqual(channel.creditPhase, 0)
+    }
+
+    /// The same elapsed guest time yields the same bytes however the caller divides it,
+    /// because the sub-byte remainder is carried across calls.
+    func testAudioCreditIsPartitionInvariant() {
+        let bulk = pacedChannel(bytesPerSecond: 176_400)
+        let single = pacedChannel(bytesPerSecond: 176_400)
+        let cycles = 33_410_000 / 100
+        bulk.accrue(cycles)
+        for _ in 0..<cycles { single.accrue(1) }
+        XCTAssertEqual(single.credit, bulk.credit)
+        XCTAssertEqual(single.creditPhase, bulk.creditPhase)
+    }
+
+    /// A single cycle earns a fraction of a byte, which is remembered rather than lost.
+    func testAudioCreditKeepsFractionOfAByte() {
+        let channel = pacedChannel(bytesPerSecond: 176_400)
+        channel.accrue(1)
+        XCTAssertEqual(channel.credit, 0)
+        XCTAssertEqual(channel.creditPhase, 176_400)
+        channel.reset()
+        XCTAssertEqual(channel.creditPhase, 0)
+        XCTAssertEqual(channel.credit, 0)
+    }
 }

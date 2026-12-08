@@ -40,6 +40,14 @@ public final class PowerPC750 {
     public var timeBase: UInt64 = 0
     public var decrementer: UInt32 = 0xFFFF_FFFF
     public internal(set) var retired: UInt64 = 0
+    /// Actual step calls, including interrupt/exception entry; never includes idle advances.
+    public private(set) var attemptedSteps: UInt64 = 0
+    /// One modeled cycle per attempted step plus idle cycles, reset with the CPU timing epoch.
+    /// Checked addition deliberately traps on exhaustion rather than silently wrapping time.
+    public private(set) var elapsedCycles: UInt64 = 0
+    /// Staged CPU-only clock; Machine retains legacy timing until all device clocks migrate.
+    public let uses333MHzClock: Bool
+    private var cyclePhase: UInt64 = 0 // TB ticks / cycles = 3341 / 66600
     public internal(set) var lastInstruction: UInt32 = 0
     public let bus: MemoryBus
 
@@ -103,6 +111,7 @@ public final class PowerPC750 {
         cr = 0; xer = 0; lr = 0; ctr = 0; fpscr = 0
         msr = Self.msrIP
         timeBase = 0; decrementer = 0xFFFF_FFFF; tbPhase = 0
+        elapsedCycles = 0; cyclePhase = 0
         dsisr = 0; dar = 0; sdr1 = 0; srr0 = 0; srr1 = 0
         sprg = [0, 0, 0, 0]; ear = 0
         hid0 = 0; hid1 = 0; iabr = 0; dabr = 0; l2cr = 0; ictc = 0
@@ -116,7 +125,10 @@ public final class PowerPC750 {
         flushTLB()
     }
 
-    public init(bus: MemoryBus) { self.bus = bus }
+    public init(bus: MemoryBus, uses333MHzClock: Bool = false) {
+        self.bus = bus
+        self.uses333MHzClock = uses333MHzClock
+    }
 
     var fetchPage: UInt32 = 1 // never page-aligned: invalid
     var fetchBase: UnsafeMutablePointer<UInt8>? = nil
@@ -131,6 +143,7 @@ public final class PowerPC750 {
     /// limitations (unmapped hardware, unimplemented features) throw.
     @inline(__always) @discardableResult
     public func step() throws -> UInt32 {
+        attemptedSteps += 1
         advanceTime()
         if msr & Self.msrEE != 0 {
             if externalInterrupt { deliver(0x500, srr1Bits: 0, returnPC: pc); return 0 }
@@ -161,6 +174,15 @@ public final class PowerPC750 {
     }
 
     private func advanceTime() {
+        elapsedCycles += 1
+        if uses333MHzClock {
+            cyclePhase += 3341
+            if cyclePhase >= 66600 {
+                cyclePhase -= 66600
+                advanceTimers(1)
+            }
+            return
+        }
         tbPhase &+= 1
         guard tbPhase >= timeBaseDivider else { return }
         tbPhase = 0
@@ -176,6 +198,18 @@ public final class PowerPC750 {
     /// fewer instructions does not slow the guest's clock.
     public func skipTime(_ count: Int) {
         guard count > 0 else { return }
+        if uses333MHzClock {
+            let cycles = UInt64(count)
+            elapsedCycles += cycles
+            // Split before multiplying: even Int.max cycles cannot overflow this conversion.
+            let phase = cyclePhase + (cycles % 66600) * 3341
+            let ticks = (cycles / 66600) * 3341 + phase / 66600
+            cyclePhase = phase % 66600
+            advanceTimers(ticks)
+            return
+        }
+        elapsedCycles += UInt64(count)
+        // Compatibility until Machine's raster stops using retired as its legacy clock.
         retired &+= UInt64(count)
         let phase = UInt64(tbPhase) + UInt64(count), divider = UInt64(timeBaseDivider)
         let ticks = phase / divider
@@ -185,6 +219,14 @@ public final class PowerPC750 {
         let before = decrementer, after = before &- UInt32(truncatingIfNeeded: ticks)
         if before & 0x8000_0000 == 0 && (ticks > UInt64(before) || after & 0x8000_0000 != 0) { decrementerPending = true }
         decrementer = after
+    }
+
+    private func advanceTimers(_ ticks: UInt64) {
+        timeBase &+= ticks
+        // First 0 -> FFFFFFFF crossing is D+1 ticks away, including negative starts.
+        // Comparing full ticks detects crossings hidden by one or more complete wraps.
+        if ticks > UInt64(decrementer) { decrementerPending = true }
+        decrementer &-= UInt32(truncatingIfNeeded: ticks)
     }
 
     /// MPCFPE32B section 6.4: save state, enter supervisor real mode at the vector.

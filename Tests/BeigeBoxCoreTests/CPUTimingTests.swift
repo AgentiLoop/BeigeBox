@@ -5,7 +5,7 @@ final class CPUTimingTests: XCTestCase {
     private func cpu(_ words: [UInt32] = [0x4800_0000]) throws -> PowerPC750 {
         let bus = try MemoryBus(ramSize: 0x20000, rom: [UInt8](repeating: 0, count: MemoryBus.romSize))
         for (i, word) in words.enumerated() { try bus.write(UInt32(i * 4), value: word) }
-        let core = PowerPC750(bus: bus, uses333MHzClock: true)
+        let core = PowerPC750(bus: bus, usesCoreClock: true)
         core.pc = 0
         core.msr = 0
         return core
@@ -25,15 +25,15 @@ final class CPUTimingTests: XCTestCase {
         XCTAssertEqual(core.attemptedSteps, 20)
         XCTAssertEqual(core.retired, 20)
         core.skipTime(66_600 - 20)
-        XCTAssertEqual(core.timeBase, 3341)
-        core.skipTime(333_000_000 - 66_600)
-        XCTAssertEqual(core.timeBase, 16_705_000)
+        XCTAssertEqual(core.timeBase, 66_600 / 20)
+        core.skipTime(334_100_000 - 66_600)
+        XCTAssertEqual(core.timeBase, 16_705_000)   // exactly one guest second of ticks
         XCTAssertEqual(core.decrementer, UInt32.max - 16_705_000)
-        XCTAssertEqual(core.elapsedCycles, 333_000_000)
+        XCTAssertEqual(core.elapsedCycles, 334_100_000)
         XCTAssertEqual(core.attemptedSteps, 20)
         XCTAssertEqual(core.retired, 20)
         core.skipTime(0); core.skipTime(-1)
-        XCTAssertEqual(core.elapsedCycles, 333_000_000)
+        XCTAssertEqual(core.elapsedCycles, 334_100_000)
     }
 
     func testPartitionInvarianceAndIdleEquivalentToExecution() throws {
@@ -93,7 +93,7 @@ final class CPUTimingTests: XCTestCase {
             let core = try cpu()
             core.decrementer = initial
             let ticks = UInt64(initial) + 1
-            let cycles = (ticks * 66600 + 3340) / 3341
+            let cycles = ticks * 20
             core.skipTime(Int(cycles - 1))
             XCTAssertFalse(core.decrementerPending, "initial \(initial)")
             core.skipTime(1)
@@ -101,7 +101,7 @@ final class CPUTimingTests: XCTestCase {
             XCTAssertEqual(core.decrementer, .max)
         }
         let core = try cpu()
-        let cycles = ((UInt64(1) << 33) * 66600 + 3340) / 3341
+        let cycles = (UInt64(1) << 33) * 20
         core.skipTime(Int(cycles))
         XCTAssertEqual(core.decrementer, .max)
         XCTAssertTrue(core.decrementerPending)
@@ -144,7 +144,7 @@ final class CPUTimingTests: XCTestCase {
         try core.step(); core.skipTime(18)
         core.decrementerPending = true
         core.reset()
-        XCTAssertTrue(core.uses333MHzClock)
+        XCTAssertTrue(core.usesCoreClock)
         XCTAssertEqual(core.elapsedCycles, 0)
         XCTAssertEqual(core.timeBase, 0)
         XCTAssertEqual(core.decrementer, .max)
@@ -161,8 +161,7 @@ final class CPUTimingTests: XCTestCase {
         let core = try cpu()
         core.skipTime(Int.max)
         let cycles = UInt64(Int.max)
-        let expected = (cycles / 333_000_000) * 16_705_000
-            + (cycles % 333_000_000) * 16_705_000 / 333_000_000
+        let expected = cycles / 20
         XCTAssertEqual(core.timeBase, expected)
         XCTAssertEqual(core.elapsedCycles, cycles)
         XCTAssertTrue(core.decrementerPending)
@@ -176,7 +175,7 @@ final class CPUTimingTests: XCTestCase {
     /// the guest clock without retiring instructions or counting attempted steps.
     func testMachineKeepsLegacyClockAndIdleRetiresNothing() throws {
         let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 0x20000)
-        XCTAssertFalse(machine.cpu.uses333MHzClock)
+        XCTAssertFalse(machine.cpu.usesCoreClock)
         machine.idle(20)
         XCTAssertEqual(machine.cpu.timeBase, 10)
         XCTAssertEqual(machine.cpu.elapsedCycles, 20)

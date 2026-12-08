@@ -30,6 +30,7 @@ public final class Machine {
     public func forgetPath() { path = 0 }
 
     private var viaPhase: UInt64 = 0
+    private var ethernetPhase: UInt64 = 0
     private var videoBlank = false
     private let guestCyclesPerSecond: UInt64
 
@@ -126,7 +127,7 @@ public final class Machine {
         resetRequested = false
         resetCount += 1
         cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset()
-        viaPhase = 0; videoBlank = false
+        viaPhase = 0; ethernetPhase = 0; videoBlank = false
     }
 
     public private(set) var serialOutput: [UInt8] = []
@@ -148,7 +149,7 @@ public final class Machine {
             // CUDA's handshake delays, autopoll and one-second clock run on elapsed guest
             // time, so exception entry counts as time even though nothing retired.
             cuda.tick(Int(clamping: cycles))
-            heathrow.ethernet.poll()
+            pollEthernet(cycles)
             for channel in heathrow.ide { channel.tick(Int(clamping: cycles)) }
             let blank = video.inVerticalBlank
             if blank && !videoBlank { video.verticalBlank() }
@@ -195,7 +196,7 @@ public final class Machine {
         let cycles = cpu.elapsedCycles - startCycles
         advanceVIA(cycles)
         cuda.tick(Int(clamping: cycles))
-        heathrow.ethernet.poll()
+        pollEthernet(cycles)
         for channel in heathrow.ide { channel.tick(Int(clamping: cycles)) }
         let blank = video.inVerticalBlank
         let frames = cpu.elapsedCycles / video.instructionsPerFrame - startFrame
@@ -221,15 +222,38 @@ public final class Machine {
 
     private func advanceVIA(_ cycles: UInt64) {
         // Split whole seconds before multiplication and retain sub-tick credit across batches.
-        let phase = viaPhase + (cycles % guestCyclesPerSecond) * 783_360
-        var ticks = (cycles / guestCyclesPerSecond) * 783_360 + phase / guestCyclesPerSecond
-        viaPhase = phase % guestCyclesPerSecond
+        var phase = viaPhase + (cycles % guestCyclesPerSecond) * 783_360
+        var ticks = (cycles / guestCyclesPerSecond) * 783_360
+        // A slice is a few dozen cycles and owes at most a tick or two, so count them off
+        // rather than dividing: the same arithmetic, without a 64-bit divide per slice.
+        if phase >= guestCyclesPerSecond {
+            if phase < guestCyclesPerSecond * 4 {
+                repeat { phase -= guestCyclesPerSecond; ticks += 1 } while phase >= guestCyclesPerSecond
+            } else {
+                ticks += phase / guestCyclesPerSecond
+                phase %= guestCyclesPerSecond
+            }
+        }
+        viaPhase = phase
         // VIA's bulk timer implementation accepts a UInt32 tick count internally.
         while ticks > 0 {
             let batch = min(ticks, UInt64(UInt32.max))
             heathrow.via.tick(Int(batch))
             ticks -= batch
         }
+    }
+
+    /// Give the shared-networking link a chance to move frames. It refuses to touch its
+    /// sockets more than once a host millisecond, so asking once per 64-cycle slice spent a
+    /// host clock reading on nothing 99.9% of the time. Every 4,096 cycles is about 8,000
+    /// times a guest second, still far more often than the link will act, and the receive
+    /// path does not depend on this: DBDMA channel 3 polls the controller itself.
+    private static let cyclesPerEthernetPoll: UInt64 = 4096
+    private func pollEthernet(_ cycles: UInt64) {
+        ethernetPhase += cycles
+        guard ethernetPhase >= Self.cyclesPerEthernetPoll else { return }
+        ethernetPhase = 0
+        heathrow.ethernet.poll()
     }
 
     public func updateInterrupts() {

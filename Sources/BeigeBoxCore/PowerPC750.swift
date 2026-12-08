@@ -45,9 +45,15 @@ public final class PowerPC750 {
     /// One modeled cycle per attempted step plus idle cycles, reset with the CPU timing epoch.
     /// Checked addition deliberately traps on exhaustion rather than silently wrapping time.
     public private(set) var elapsedCycles: UInt64 = 0
-    /// Staged CPU-only clock; Machine retains legacy timing until all device clocks migrate.
-    public let uses333MHzClock: Bool
-    private var cyclePhase: UInt64 = 0 // TB ticks / cycles = 3341 / 66600
+    /// Modelled core cycles per guest second when `usesCoreClock` is set: the 5:1 PLL ratio
+    /// the Beige G3 ROM reports against its 66,820,000 Hz bus (Docs/333MHzSpeedReporting.md).
+    /// Apple sold that machine as 333 MHz; the hardware ratio is 334.1 MHz, and it is exactly
+    /// twenty times the 16,705,000 Hz time base, so a tick is twenty cycles with no remainder.
+    public static let coreCyclesPerSecond: UInt64 = 334_100_000
+    public static let cyclesPerTimeBaseTick: UInt64 = 20
+    /// Staged CPU-only clock; Machine retains legacy timing until host throughput allows it.
+    public let usesCoreClock: Bool
+    private var cyclePhase: UInt64 = 0 // cycles towards the next time-base tick, < 20
     public internal(set) var lastInstruction: UInt32 = 0
     public let bus: MemoryBus
 
@@ -138,9 +144,9 @@ public final class PowerPC750 {
         flushTLB()
     }
 
-    public init(bus: MemoryBus, uses333MHzClock: Bool = false) {
+    public init(bus: MemoryBus, usesCoreClock: Bool = false) {
         self.bus = bus
-        self.uses333MHzClock = uses333MHzClock
+        self.usesCoreClock = usesCoreClock
     }
 
     var fetchPage: UInt32 = 1 // never page-aligned: invalid
@@ -188,10 +194,10 @@ public final class PowerPC750 {
 
     private func advanceTime() {
         elapsedCycles += 1
-        if uses333MHzClock {
-            cyclePhase += 3341
-            if cyclePhase >= 66600 {
-                cyclePhase -= 66600
+        if usesCoreClock {
+            cyclePhase += 1
+            if cyclePhase == Self.cyclesPerTimeBaseTick {
+                cyclePhase = 0
                 advanceTimers(1)
             }
             return
@@ -212,14 +218,12 @@ public final class PowerPC750 {
     /// time is elapsed time, not completed work.
     public func skipTime(_ count: Int) {
         guard count > 0 else { return }
-        if uses333MHzClock {
+        if usesCoreClock {
             let cycles = UInt64(count)
             elapsedCycles += cycles
-            // Split before multiplying: even Int.max cycles cannot overflow this conversion.
-            let phase = cyclePhase + (cycles % 66600) * 3341
-            let ticks = (cycles / 66600) * 3341 + phase / 66600
-            cyclePhase = phase % 66600
-            advanceTimers(ticks)
+            let total = cyclePhase + cycles
+            cyclePhase = total % Self.cyclesPerTimeBaseTick
+            advanceTimers(total / Self.cyclesPerTimeBaseTick)
             return
         }
         elapsedCycles += UInt64(count)

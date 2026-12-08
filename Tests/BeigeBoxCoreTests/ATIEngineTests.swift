@@ -108,6 +108,40 @@ final class ATIEngineTests: XCTestCase {
         XCTAssertEqual(try bus.read(0x120), .max)
     }
 
+    func testHostUploadsRemainDrawingActivityUntilTheLastWord() throws {
+        try video.write(offset: 0x18, width: 4, value: UInt32(0x8080_0000).byteSwapped)
+        for code: UInt32 in [2, 3, 4, 6] {
+            for aperture: UInt32 in [0x817F_FE00, 0x81FF_FE00, 0x8080_0E00] {
+                try set(0x2D0, code | code << 8 | code << 16)
+                try set(0x1B4, 0); try set(0x2D4, 0x0007_0007)
+                try set(0x2D8, 0x200); try set(0x330, 3); try set(0x240, 2)
+                try set(0x10C, 0); try set(0x118, 8 << 16 | 2)
+                let rectangles = video.rectangleCount
+                var words = 0
+                while video.hostTransfer != nil && words < 16 {
+                    let before = video.drawCount
+                    try video.memoryWrite(aperture, width: 4, value: 0x1234_5678)
+                    XCTAssertEqual(video.drawCount, before + 1, "depth \(code), aperture \(aperture), word \(words)")
+                    XCTAssertEqual(video.rectangleCount, rectangles)
+                    words += 1
+                }
+                XCTAssertNil(video.hostTransfer)
+                let finished = video.drawCount
+                try video.memoryWrite(aperture, width: 4, value: 0)
+                XCTAssertEqual(video.drawCount, finished, "padding must not keep the display active")
+            }
+        }
+        try set(0x2D0, 2); try set(0x2D8, 0x0002_0100)
+        try set(0x10C, 0); try set(0x118, 32 << 16 | 2)
+        for _ in 0..<2 {
+            let before = video.drawCount
+            try host(0xAA55_AA55)
+            XCTAssertEqual(video.drawCount, before + 1)
+        }
+        XCTAssertNil(video.hostTransfer)
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
     func testBigEndianHostDataIsClippedAndExcessIsDiscarded() throws {
         try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x200); try set(0x330, 3)
         try set(0x240, 2); try set(0x2A8, 0x0025_0022) // scissors: columns 34...37

@@ -172,12 +172,15 @@ final class CPUTimingTests: XCTestCase {
         XCTAssertEqual(wrapping.timeBase, 0)
     }
 
-    func testMachineKeepsLegacyClockUntilDeviceMigration() throws {
+    /// Machine still runs the legacy CPU rate, and skipped time is time, not work: it moves
+    /// the guest clock without retiring instructions or counting attempted steps.
+    func testMachineKeepsLegacyClockAndIdleRetiresNothing() throws {
         let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 0x20000)
         XCTAssertFalse(machine.cpu.uses333MHzClock)
         machine.idle(20)
         XCTAssertEqual(machine.cpu.timeBase, 10)
-        XCTAssertEqual(machine.cpu.retired, 20)
+        XCTAssertEqual(machine.cpu.elapsedCycles, 20)
+        XCTAssertEqual(machine.cpu.retired, 0)
         XCTAssertEqual(machine.cpu.attemptedSteps, 0)
     }
 }

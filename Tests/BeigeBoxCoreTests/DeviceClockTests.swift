@@ -108,4 +108,30 @@ final class DeviceClockTests: XCTestCase {
         XCTAssertEqual(channel.creditPhase, 0)
         XCTAssertEqual(channel.credit, 0)
     }
+
+    /// A guest second of skipped time must play a guest second of audio. One bulk advance
+    /// granted the channel its 65,536-byte credit cap once, so a rested guest's sound came
+    /// out short; the skip is now taken a frame at a time.
+    func testASecondOfSkippedTimePlaysASecondOfAudio() throws {
+        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 1 << 20)
+        try machine.heathrow.write(offset: 0x10, width: 4, value: UInt32(0xF300_0000).byteSwapped)
+        try machine.heathrow.write(offset: 0x04, width: 2, value: 0x0600) // memory space and bus master
+        func set(_ offset: UInt32, _ value: UInt32) throws {
+            try machine.heathrow.memoryWrite(0xF300_0000 + offset, width: 4, value: value.byteSwapped)
+        }
+        func descriptor(_ at: UInt32, _ words: [UInt32]) throws {
+            for (k, w) in words.enumerated() { try machine.bus.write(at + UInt32(k * 4), value: w.byteSwapped) }
+        }
+        // Ten 100 ms blocks of 44.1 kHz stereo frames, then STOP: exactly one guest second.
+        for block in 0..<10 {
+            try descriptor(0x1000 + UInt32(block * 16), [0x0000_0000 | 4410 * 4, 0x4000, 0, 0])
+        }
+        try descriptor(0x1000 + 160, [0x7000_0000, 0, 0, 0])
+        try set(0x14000, 0x11)      // 44.1 kHz
+        try set(0x880C, 0x1000)     // command pointer
+        try set(0x8800, 0x8000_8000) // RUN
+        machine.idle(machine.cuda.instructionsPerSecond)
+        XCTAssertEqual(machine.heathrow.sound.framesPlayed, 44_100)
+        XCTAssertEqual(machine.cpu.retired, 0, "skipped time must not be counted as work")
+    }
 }

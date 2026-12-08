@@ -175,6 +175,19 @@ public final class Machine {
     /// guest's clock nor holds up a transfer it is waiting for.
     public func idle(_ count: Int) {
         guard count > 0, !poweredOff else { return }
+        // Let at most one frame of guest time pass per pass: a device deadline inside a
+        // longer skip — a blanking edge, an ADB poll, a block of audio the channel has
+        // earned credit for — must not be swallowed by one bulk advance.
+        let chunk = max(1, Int(video.instructionsPerFrame))
+        var remaining = count
+        while remaining > 0 && !poweredOff {
+            let step = min(remaining, chunk)
+            remaining -= step
+            idleChunk(step)
+        }
+    }
+
+    private func idleChunk(_ count: Int) {
         let startFrame = cpu.elapsedCycles / video.instructionsPerFrame
         let wasBlank = video.inVerticalBlank
         let startCycles = cpu.elapsedCycles

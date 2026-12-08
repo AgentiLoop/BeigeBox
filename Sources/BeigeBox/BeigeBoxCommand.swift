@@ -225,10 +225,17 @@ struct BeigeBoxCommand {
                 var spinning = false, spread = 0, repeats = 8
                 var wokeWorking = 0, wokeInput = 0, wokeSpread = 0
                 var deadline = ProcessInfo.processInfo.systemUptime, logged = 0
-                log("START live display, budget \(budget) instructions, \(turbo ? "full speed" : "guest-time deadline pacing at \(Int(rate)) instructions/sec")"
+                // Guest time actually elapsed, against host time, so a host that cannot keep
+                // up is reported as a measured ratio instead of silently running slow.
+                var guestCycles = UInt64(0)
+                let pacingFrom = ProcessInfo.processInfo.systemUptime
+                log("START live display, budget \(budget) instructions, "
+                    + (turbo ? "UNTHROTTLED: no real-time target (BEIGEBOX_TURBO)"
+                             : "real-time target: guest-time deadline pacing at \(Int(rate)) cycles/sec")
                     + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)"))
                 while done < budget && !shared.stop {
                     let started = ProcessInfo.processInfo.systemUptime
+                    let cyclesBefore = m.cpu.elapsedCycles
                     let commands = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
                         &+ UInt64(m.heathrow.mesh.cdbCount)
                     let pendingDisk = m.heathrow.ide.contains { $0.read(register: 22, width: 1) & 0x88 != 0 }
@@ -302,6 +309,8 @@ struct BeigeBoxCommand {
                         && shared.inputCount == inputs && spread <= localityLimit
                         && ProcessInfo.processInfo.systemUptime >= audioActiveUntil
                     if resting { m.idle(frame - instructions) }
+                    let elapsedGuest = m.cpu.elapsedCycles - cyclesBefore
+                    guestCycles += elapsedGuest
                     shared.publish(m.video.displayState(), drew: drew)
                     if m.heathrow.sound.framesPlayed != audioFrames {
                         audioFrames = m.heathrow.sound.framesPlayed
@@ -316,8 +325,7 @@ struct BeigeBoxCommand {
                     } else {
                         // Bound catch-up after host stalls. Unlike a duty budget, time
                         // spent executing is subtracted, not multiplied into more sleep.
-                        deadline = max(deadline, started - 0.03)
-                            + Double(resting ? frame : instructions) / rate
+                        deadline = max(deadline, started - 0.03) + Double(elapsedGuest) / rate
                         let wait = deadline - now
                         if wait > 0 { Thread.sleep(forTimeInterval: wait) }
                     }
@@ -348,7 +356,9 @@ struct BeigeBoxCommand {
                         let top = pages.sorted { $0.value > $1.value }.prefix(3).map { "\(hex($0.key)):\($0.value)" }.joined(separator: " ")
                         let ide = m.heathrow.ide[0].commandCounts.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " ")
                         let reason = ticks != 0 && ticks == lastTicks ? "guest Ticks stopped" : pages.count == 1 ? "PC never left one page" : ""
-                        log("HEALTH \(done / 1_000_000)M pc \(hex(c.pc)) 68k \(hex(c.gpr[24])) ticks \(ticks) (+\(ticks &- lastTicks)) ide0 [\(ide)] cdbs \(m.heathrow.mesh.cdbCount) cuda \(m.cuda.packetCount) rest 1/\(share) idle \(idleFrames) spread \(spread) paths \(repeats) woke \(wokeWorking)/\(wokeInput)/\(wokeSpread) pages \(pages.count) top \(top)" + (reason.isEmpty ? "" : " LOOP? \(reason)"))
+                        let hostSeconds = max(0.001, ProcessInfo.processInfo.systemUptime - pacingFrom)
+                        let ratio = Double(guestCycles) / rate / hostSeconds
+                        log("HEALTH \(done / 1_000_000)M guest/wall \(String(format: "%.3f", ratio)) pc \(hex(c.pc)) 68k \(hex(c.gpr[24])) ticks \(ticks) (+\(ticks &- lastTicks)) ide0 [\(ide)] cdbs \(m.heathrow.mesh.cdbCount) cuda \(m.cuda.packetCount) rest 1/\(share) idle \(idleFrames) spread \(spread) paths \(repeats) woke \(wokeWorking)/\(wokeInput)/\(wokeSpread) pages \(pages.count) top \(top)" + (reason.isEmpty ? "" : " LOOP? \(reason)"))
                         if !reason.isEmpty && !flagged { log("LOOP? diagnostics:\n\(m.diagnostics())\nDIAG \(c.m68kState)") }
                         flagged = !reason.isEmpty
                         lastTicks = ticks
@@ -357,8 +367,13 @@ struct BeigeBoxCommand {
                     }
                 }
                 if done >= budget {
+                    let hostSeconds = max(0.001, ProcessInfo.processInfo.systemUptime - pacingFrom)
                     shared.status = "STOP: instruction budget exhausted"
-                    log("STOP: instruction budget \(budget) exhausted; emulation halted (not a crash)")
+                    log("STOP: instruction budget \(budget) exhausted; emulation halted (not a crash). "
+                        + String(format: "Guest time %.1fs in %.1fs of host time (guest/wall %.3f%@)",
+                                 Double(guestCycles) / rate, hostSeconds,
+                                 Double(guestCycles) / rate / hostSeconds,
+                                 turbo ? ", unthrottled" : ""))
                 }
             }
             emulation.qualityOfService = .userInteractive

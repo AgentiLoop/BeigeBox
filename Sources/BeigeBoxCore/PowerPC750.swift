@@ -192,10 +192,11 @@ public final class PowerPC750 {
         if before & 0x8000_0000 == 0 && decrementer & 0x8000_0000 != 0 { decrementerPending = true }
     }
 
-    /// Let the time of `count` instructions pass without executing any: the time base and
+    /// Let `count` cycles of guest time pass without executing anything: the time base and
     /// the decrementer advance as they would have (MPCFPE32B 2.2.1 — they count time, not
     /// work). The live window uses this while the guest is only polling, so that running
-    /// fewer instructions does not slow the guest's clock.
+    /// fewer instructions does not slow the guest's clock. `retired` is not touched: skipped
+    /// time is elapsed time, not completed work.
     public func skipTime(_ count: Int) {
         guard count > 0 else { return }
         if uses333MHzClock {
@@ -209,8 +210,6 @@ public final class PowerPC750 {
             return
         }
         elapsedCycles += UInt64(count)
-        // Compatibility until Machine's raster stops using retired as its legacy clock.
-        retired &+= UInt64(count)
         let phase = UInt64(tbPhase) + UInt64(count), divider = UInt64(timeBaseDivider)
         let ticks = phase / divider
         tbPhase = UInt32(phase % divider)

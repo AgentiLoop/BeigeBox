@@ -170,6 +170,8 @@ public final class Machine {
     /// guest's clock nor holds up a transfer it is waiting for.
     public func idle(_ count: Int) {
         guard count > 0, !poweredOff else { return }
+        let startFrame = cpu.retired / video.instructionsPerFrame
+        let wasBlank = video.inVerticalBlank
         cpu.skipTime(count)
         viaPhase += count
         let ticks = viaPhase / instructionsPerVIATick
@@ -178,7 +180,11 @@ public final class Machine {
         heathrow.ethernet.poll()
         for channel in heathrow.ide { channel.tick(count) }
         let blank = video.inVerticalBlank
-        if blank && !videoBlank { video.verticalBlank() }
+        let frames = cpu.retired / video.instructionsPerFrame - startFrame
+        // Latch a blanking edge even when the skipped interval ends in active scanout.
+        if frames > 1 || (frames == 1 && (!wasBlank || blank)) || (!wasBlank && blank) {
+            video.verticalBlank()
+        }
         videoBlank = blank
         // A running channel is given the same number of chances to move bytes as it would
         // have had: one for each 64-instruction slice `run` would have executed.

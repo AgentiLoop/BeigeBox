@@ -17,6 +17,12 @@ Reference: Motorola/Freescale **MPC750 RISC Microprocessor Family User's Manual*
 - Section 1.9, printed page 1-33 (PDF page 73): the processor is pipelined and superscalar. A fixed serial instruction cost is an emulator approximation, not hardware cycle accuracy.
 - Section 2.1.2.3, Table 2-6 (PDF page 92): HID1's four PLL configuration bits are read-only; the remaining bits are reserved. Section 7.2.11.3 refers multiplier encodings to the hardware specifications. This manual alone does not select an encoding for the target below.
 
+> **Superseded in part (step 8, `Docs/333MHzPerformance.md`).** The modelled CPU rate is now
+> 334,100,000 cycles per guest second, not 333,000,000: that is the 5:1 PLL ratio the ROM
+> reports against the 66,820,000 Hz bus (`Docs/333MHzSpeedReporting.md`) and exactly twenty
+> times the time base, so a time-base tick is twenty cycles with no remainder and the
+> 3341/66600 fraction below no longer applies. Everything else in this contract stands.
+
 ## Clock domains
 
 | Domain | Contract | Basis |

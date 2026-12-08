@@ -308,7 +308,9 @@ struct BeigeBoxCommand {
                         audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25
                     }
                     let now = ProcessInfo.processInfo.systemUptime
-                    if turbo || now < audioActiveUntil {
+                    if turbo || diskWorking || now < audioActiveUntil {
+                        // Disk work may burst at full speed; reset the deadline so pacing
+                        // resumes without catch-up when the disk activity window expires.
                         // AudioOutput.play supplies backpressure; never add another sleep.
                         deadline = now
                     } else {

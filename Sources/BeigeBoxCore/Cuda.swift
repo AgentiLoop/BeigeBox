@@ -39,6 +39,8 @@ public final class Cuda {
     private var autopoll = false
     private var oneSecondMode = 0
     private var secondTimer = 0
+    /// Elapsed guest cycles per guest second: the unit `tick` is given. Machine keeps this
+    /// equal to the CPU's cycle rate, so CUDA's rates stay fixed in guest time.
     public var instructionsPerSecond = 16_700_000 * 8 / 8
 
     public init(via: VIA6522) {
@@ -114,8 +116,11 @@ public final class Cuda {
             // faster or slower than the machine, or a packet is dropped; which of the two
             // packets the CUDA firmware sends in each mode is not modelled.
             secondTimer += instructions
-            if secondTimer >= instructionsPerSecond / 64 { // the clock is consulted 64 times per emulated second
-                secondTimer = 0
+            let period = max(1, instructionsPerSecond / 64) // the clock is consulted 64 times per guest second
+            if secondTimer >= period {
+                // Keep the overshoot instead of resetting: a batch longer than the period must
+                // not push the next deadline a whole period further away.
+                secondTimer %= period
                 let t = now
                 if t != lastSecond {
                     lastSecond = t
@@ -124,8 +129,11 @@ public final class Cuda {
             }
         }
         pollTimer += instructions
-        if pollTimer >= instructionsPerSecond / 90 { // ADB autopoll, about every 11 ms
-            pollTimer = 0
+        let pollPeriod = max(1, instructionsPerSecond / 90) // ADB autopoll, about every 11 ms
+        if pollTimer >= pollPeriod {
+            // One poll per crossing, however long the batch: queued input is delivered in order,
+            // and the retained remainder keeps the average rate at 90 polls per guest second.
+            pollTimer %= pollPeriod
             if autopoll && queue.isEmpty { autopollInput() }
         }
     }
@@ -137,7 +145,8 @@ public final class Cuda {
     private var hostButtons: [Bool] = []
     private var hostDX = 0, hostDY = 0
     private var mouseButton = false
-    private var pollTimer = 0
+    /// Guest cycles accumulated since the last autopoll deadline (visible for tests).
+    var pollTimer = 0
 
     /// Queue a key transition (thread-safe). `code` is the 7-bit ADB key code.
     public func key(_ code: UInt8, down: Bool) {

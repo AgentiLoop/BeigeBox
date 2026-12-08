@@ -50,7 +50,9 @@ public final class Machine {
         cuda.instructionsPerSecond = 16_705_000 * Int(cpu.timeBaseDivider)
         // Keep the legacy CPU rate until all peripheral clocks and pacing have migrated.
         guestCyclesPerSecond = UInt64(cuda.instructionsPerSecond)
-        video.clock = { [unowned self] in self.cpu.retired }
+        // The raster is a clock, not a work counter: exception entry advances it like any
+        // other elapsed guest time, and an idle skip moves it by the time skipped.
+        video.clock = { [unowned self] in self.cpu.elapsedCycles }
         video.instructionsPerFrame = UInt64(cuda.instructionsPerSecond / 60)
         cuda.onReset = { [unowned self] in self.resetRequested = true }
         cuda.onPowerDown = { [unowned self] in self.poweredOff = true }
@@ -140,8 +142,11 @@ public final class Machine {
             }
             remaining -= slice
             path |= 1 << UInt64((cpu.pc >> 4) & 63)
-            advanceVIA(cpu.elapsedCycles - startCycles)
-            cuda.tick(slice)
+            let cycles = cpu.elapsedCycles - startCycles
+            advanceVIA(cycles)
+            // CUDA's handshake delays, autopoll and one-second clock run on elapsed guest
+            // time, so exception entry counts as time even though nothing retired.
+            cuda.tick(Int(clamping: cycles))
             heathrow.ethernet.poll()
             for channel in heathrow.ide { channel.tick(slice) }
             let blank = video.inVerticalBlank
@@ -169,16 +174,17 @@ public final class Machine {
     /// guest's clock nor holds up a transfer it is waiting for.
     public func idle(_ count: Int) {
         guard count > 0, !poweredOff else { return }
-        let startFrame = cpu.retired / video.instructionsPerFrame
+        let startFrame = cpu.elapsedCycles / video.instructionsPerFrame
         let wasBlank = video.inVerticalBlank
         let startCycles = cpu.elapsedCycles
         cpu.skipTime(count)
-        advanceVIA(cpu.elapsedCycles - startCycles)
-        cuda.tick(count)
+        let cycles = cpu.elapsedCycles - startCycles
+        advanceVIA(cycles)
+        cuda.tick(Int(clamping: cycles))
         heathrow.ethernet.poll()
         for channel in heathrow.ide { channel.tick(count) }
         let blank = video.inVerticalBlank
-        let frames = cpu.retired / video.instructionsPerFrame - startFrame
+        let frames = cpu.elapsedCycles / video.instructionsPerFrame - startFrame
         // Latch a blanking edge even when the skipped interval ends in active scanout.
         if frames > 1 || (frames == 1 && (!wasBlank || blank)) || (!wasBlank && blank) {
             video.verticalBlank()

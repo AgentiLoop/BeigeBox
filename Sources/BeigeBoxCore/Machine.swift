@@ -2,9 +2,8 @@ import Foundation
 
 /// Beige Power Macintosh G3 board: MPC750 + MPC106 (Grackle) + Heathrow
 /// (VIA/CUDA, interrupts, DBDMA, NVRAM) + board ID latch.
-/// Time model: one instruction per CPU step; time base every
-/// `cpu.timeBaseDivider` instructions; the VIA runs at 783.36 kHz, i.e. one
-/// VIA tick per ~21.3 time-base ticks (TB = 66.82 MHz bus / 4).
+/// VIA scheduling converts elapsed guest cycles to 783,360 ticks per guest second.
+/// The default CPU and remaining device clocks retain legacy timing during migration.
 public final class Machine {
     public let bus: MemoryBus
     public let cpu: PowerPC750
@@ -30,9 +29,9 @@ public final class Machine {
 
     public func forgetPath() { path = 0 }
 
-    private var viaPhase = 0
+    private var viaPhase: UInt64 = 0
     private var videoBlank = false
-    private let instructionsPerVIATick: Int
+    private let guestCyclesPerSecond: UInt64
 
     public init(rom: [UInt8], ramSize: Int, machineID: UInt16 = 0x00EC) throws {
         bus = try MemoryBus(ramSize: ramSize, rom: rom)
@@ -48,9 +47,9 @@ public final class Machine {
         try bus.map(base: PCIMemorySpace.base, size: PCIMemorySpace.size, device: pciMemory)
         try bus.map(base: Grackle.base, size: Grackle.size, device: grackle)
         try bus.map(base: BoardRegisters.base, size: BoardRegisters.size, device: board)
-        // 16.705 MHz TB / 783.36 kHz VIA ≈ 21.33 TB ticks per VIA tick.
-        instructionsPerVIATick = max(1, Int(cpu.timeBaseDivider) * 64 / 3)
         cuda.instructionsPerSecond = 16_705_000 * Int(cpu.timeBaseDivider)
+        // Keep the legacy CPU rate until all peripheral clocks and pacing have migrated.
+        guestCyclesPerSecond = UInt64(cuda.instructionsPerSecond)
         video.clock = { [unowned self] in self.cpu.retired }
         video.instructionsPerFrame = UInt64(cuda.instructionsPerSecond / 60)
         cuda.onReset = { [unowned self] in self.resetRequested = true }
@@ -134,14 +133,14 @@ public final class Machine {
         var remaining = count
         while remaining > 0 && !poweredOff {
             let slice = min(remaining, 64)
+            let startCycles = cpu.elapsedCycles
             for _ in 0..<slice {
                 perInstruction?(cpu)
                 try cpu.step()
             }
             remaining -= slice
             path |= 1 << UInt64((cpu.pc >> 4) & 63)
-            viaPhase += slice
-            while viaPhase >= instructionsPerVIATick { viaPhase -= instructionsPerVIATick; heathrow.via.tick() }
+            advanceVIA(cpu.elapsedCycles - startCycles)
             cuda.tick(slice)
             heathrow.ethernet.poll()
             for channel in heathrow.ide { channel.tick(slice) }
@@ -172,10 +171,9 @@ public final class Machine {
         guard count > 0, !poweredOff else { return }
         let startFrame = cpu.retired / video.instructionsPerFrame
         let wasBlank = video.inVerticalBlank
+        let startCycles = cpu.elapsedCycles
         cpu.skipTime(count)
-        viaPhase += count
-        let ticks = viaPhase / instructionsPerVIATick
-        if ticks > 0 { viaPhase -= ticks * instructionsPerVIATick; heathrow.via.tick(ticks) }
+        advanceVIA(cpu.elapsedCycles - startCycles)
         cuda.tick(count)
         heathrow.ethernet.poll()
         for channel in heathrow.ide { channel.tick(count) }
@@ -199,6 +197,19 @@ public final class Machine {
             }
         }
         updateInterrupts()
+    }
+
+    private func advanceVIA(_ cycles: UInt64) {
+        // Split whole seconds before multiplication and retain sub-tick credit across batches.
+        let phase = viaPhase + (cycles % guestCyclesPerSecond) * 783_360
+        var ticks = (cycles / guestCyclesPerSecond) * 783_360 + phase / guestCyclesPerSecond
+        viaPhase = phase % guestCyclesPerSecond
+        // VIA's bulk timer implementation accepts a UInt32 tick count internally.
+        while ticks > 0 {
+            let batch = min(ticks, UInt64(UInt32.max))
+            heathrow.via.tick(Int(batch))
+            ticks -= batch
+        }
     }
 
     public func updateInterrupts() {

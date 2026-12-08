@@ -603,7 +603,49 @@ struct BeigeBoxCommand {
             }
             let instrumented = slow || snapEvery > 0 || diagEvery > 0 || sampleFrom != .max || hdModes ||
                 ringSize > 0 || exceptionLog != nil || (!script.isEmpty && scriptAt != .max)
-            if fast {
+            // BEIGEBOX_PACE=<1...60>: after BEIGEBOX_PACE_FROM steps, run the rest of the budget
+            // the way the live window does — one frame of guest time per pass, executing
+            // 1/<share> of it and letting the rest pass as skipped time — and sleep to a
+            // deadline taken from the guest cycles that actually elapsed. Without a display
+            // this is the only way to exercise idle skipping and to measure the guest-to-wall
+            // ratio, so the figure is reported at the end. It is not the live window's
+            // heuristic: the share here is fixed, not chosen from guest activity.
+            let paceShare = Int(ProcessInfo.processInfo.environment["BEIGEBOX_PACE"] ?? "") ?? 0
+            let paceFrom = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_PACE_FROM"] ?? "") ?? 0
+            if paceShare > 0 {
+                let rate = Double(machine.cuda.instructionsPerSecond)
+                let frame = max(1, machine.cuda.instructionsPerSecond / 60)
+                let executing = max(1, frame / min(60, paceShare))
+                var done = 0
+                while done < steps && !machine.poweredOff {
+                    let count = min(400_000, steps - done)
+                    try machine.run(count - 1)
+                    try machine.run(1, perInstruction: body)
+                    done += count
+                    if cpu.elapsedCycles >= paceFrom { break }
+                }
+                let ticksBefore = (try? bus.read(0x16A)) ?? 0
+                let cyclesBefore = cpu.elapsedCycles, retiredBefore = cpu.retired
+                let startedPacing = ProcessInfo.processInfo.systemUptime
+                var deadline = startedPacing
+                while done < steps && !machine.poweredOff {
+                    let before = cpu.elapsedCycles
+                    try machine.run(executing, perInstruction: instrumented ? body : nil)
+                    machine.idle(frame - executing)
+                    done += executing
+                    deadline += Double(cpu.elapsedCycles - before) / rate
+                    let wait = deadline - ProcessInfo.processInfo.systemUptime
+                    if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+                }
+                let host = ProcessInfo.processInfo.systemUptime - startedPacing
+                let guestSeconds = Double(cpu.elapsedCycles - cyclesBefore) / rate
+                let ticks = ((try? bus.read(0x16A)) ?? 0) &- ticksBefore
+                print(String(format: "PACED: %.2f guest seconds in %.2f host seconds (guest/wall %.3f), 1/%d of each frame executed",
+                             guestSeconds, host, guestSeconds / max(host, 0.001), min(60, paceShare)))
+                print(String(format: "PACED: guest Ticks +%u = %.2f per guest second (60 expected); %u instructions executed, %.1f MIPS of host time",
+                             ticks, Double(ticks) / max(guestSeconds, 0.001),
+                             cpu.retired - retiredBefore, Double(cpu.retired - retiredBefore) / max(host, 0.001) / 1e6))
+            } else if fast {
                 var done = 0
                 while done < steps && !machine.poweredOff {
                     let count = min(400_000, steps - done)

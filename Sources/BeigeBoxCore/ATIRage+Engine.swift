@@ -318,6 +318,7 @@ extension ATIRage {
     /// (the Mac OS driver pads a transfer to a multiple of sixteen words).
     private func hostData(_ value: UInt32) {
         guard var op = hostTransfer else { return }
+        drawCount &+= 1
         var word = value // the first byte stored is the low byte
         let total = op.width * op.height, bits = UInt32(op.bytes * 8)
         if op.monoHost {

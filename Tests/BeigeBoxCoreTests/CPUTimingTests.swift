@@ -183,4 +183,20 @@ final class CPUTimingTests: XCTestCase {
         XCTAssertEqual(machine.cpu.retired, 0)
         XCTAssertEqual(machine.cpu.attemptedSteps, 0)
     }
+
+    /// HID1[0:3] is the PLL configuration the Beige G3 ROM reads to publish the CPU node's
+    /// clock-frequency. On the real part it is strapping, not state: the guest may write the
+    /// rest of HID1 but cannot change the clock configuration, and a reset does not clear it.
+    func testPLLConfigurationIsReadOnlyToTheGuest() throws {
+        let core = try cpu([mtspr(1009)])
+        XCTAssertEqual(core.pllConfiguration, 0xB) // 5:1, the 333 MHz Beige G3 strapping
+        XCTAssertEqual(core.hid1, 0xB000_0000)
+        core.gpr[3] = 0xFFFF_FFFF
+        try core.step()
+        XCTAssertEqual(core.hid1, 0xBFFF_FFFF, "the guest must not change PLL_CFG")
+        core.reset()
+        XCTAssertEqual(core.hid1, 0xB000_0000)
+        core.pllConfiguration = 0
+        XCTAssertEqual(core.hid1, 0, "the host selects the modelled clock configuration")
+    }
 }

@@ -170,6 +170,11 @@ struct BeigeBoxCommand {
         }
         // BEIGEBOX_CLOCK=<unix seconds>: deterministic guest clock (see Cuda.fixedClock).
         machine.cuda.fixedClock = Int64(ProcessInfo.processInfo.environment["BEIGEBOX_CLOCK"] ?? "")
+        // BEIGEBOX_PLL=<hex nibble>: HID1[0:3], the bus-to-core PLL configuration the ROM
+        // reads to publish clock-frequency (see PowerPC750.pllConfiguration). B = 5:1.
+        if let pll = UInt32(ProcessInfo.processInfo.environment["BEIGEBOX_PLL"] ?? "", radix: 16) {
+            machine.cpu.pllConfiguration = pll & 0xF
+        }
         // BEIGEBOX_SENSE=<hex>: Apple monitor sense code of the attached display (see
         // ATIRage.monitorSense), which decides the resolutions the guest offers; e.g. 717.
         if let sense = UInt16(ProcessInfo.processInfo.environment["BEIGEBOX_SENSE"] ?? "", radix: 16) {
@@ -490,6 +495,12 @@ struct BeigeBoxCommand {
                     try? Data(bytes).write(to: URL(fileURLWithPath: "/tmp/guest-dump.bin"))
                     print("Dumped \(bytes.count) bytes from \(hex(parts[0])) to /tmp/guest-dump.bin")
                 }
+            }
+            // BEIGEBOX_RAM=PATH: all of guest RAM at the end of the run, for searching the
+            // values the guest computed (the clock frequencies the ROM publishes, for one).
+            if let path = ProcessInfo.processInfo.environment["BEIGEBOX_RAM"] {
+                try? Data(bytes: bus.ramPointer, count: bus.ramSize).write(to: URL(fileURLWithPath: path))
+                print("Wrote \(bus.ramSize) bytes of guest RAM to \(path)")
             }
             if !samples.isEmpty {
                 print("68k PC samples (page: count): " + Dictionary(grouping: samples, by: { $0.key & ~0xFF }).mapValues { $0.reduce(0) { $0 + $1.value } }.sorted { $0.value > $1.value }.prefix(16).map { "\(hex($0.key)):\($0.value)" }.joined(separator: " "))

@@ -57,7 +57,20 @@ public final class PowerPC750 {
     public var srr0: UInt32 = 0, srr1: UInt32 = 0
     public var sprg = [UInt32](repeating: 0, count: 4)
     public var ear: UInt32 = 0
-    public var hid0: UInt32 = 0, hid1: UInt32 = 0, iabr: UInt32 = 0, dabr: UInt32 = 0
+    public var hid0: UInt32 = 0, iabr: UInt32 = 0, dabr: UInt32 = 0
+    /// HID1[0:3], PLL_CFG: the bus-to-core clock configuration. Read-only to the guest
+    /// (MPC750UM Table 2-6), because on the real part it reflects how the PLL pins were
+    /// strapped. The Beige G3 ROM's clock routine at 0xFFF03714 reads these four bits and
+    /// looks the core frequency up in a per-bus-frequency table; 0xB selects 5:1, so a
+    /// 66.82 MHz bus gives 334.1 MHz, the configuration Apple sold as the 333 MHz machine.
+    /// Zero here is the 1:1 entry, which is why the guest used to report 67 MHz.
+    public var pllConfiguration: UInt32 = 0xB
+    /// HID1 as the guest sees it: PLL_CFG in the top four bits, the rest plain storage.
+    public var hid1: UInt32 {
+        get { (pllConfiguration & 0xF) << 28 | hid1Storage & ~0xF000_0000 }
+        set { hid1Storage = newValue & ~0xF000_0000 }
+    }
+    private var hid1Storage: UInt32 = 0
     public var l2cr: UInt32 = 0, ictc: UInt32 = 0
     public var thrm = [UInt32](repeating: 0, count: 3)
     public var performance = [UInt32](repeating: 0, count: 8) // MMCR0, MMCR1, PMC1–4, SIA, SDA (stored)
@@ -114,7 +127,7 @@ public final class PowerPC750 {
         elapsedCycles = 0; cyclePhase = 0
         dsisr = 0; dar = 0; sdr1 = 0; srr0 = 0; srr1 = 0
         sprg = [0, 0, 0, 0]; ear = 0
-        hid0 = 0; hid1 = 0; iabr = 0; dabr = 0; l2cr = 0; ictc = 0
+        hid0 = 0; hid1 = 0; iabr = 0; dabr = 0; l2cr = 0; ictc = 0 // PLL_CFG is strapping, not state
         thrm = [0, 0, 0]
         performance = [UInt32](repeating: 0, count: 8)
         ibat = [UInt32](repeating: 0, count: 8)

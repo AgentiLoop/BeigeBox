@@ -32,9 +32,13 @@ struct BeigeBoxCommand {
                            use a path from --list-optical; cannot combine with --scsi-cdrom
               --list-optical list inserted data CD/DVD media (standalone; no ROM needed)
               --disk PATH  hard-disk image on IDE channel 0 master (writable)
-              --mach64 on|off  enable/disable the card's 2D engine, default on.
-                           No extensions or disk settings are changed. Off drops engine commands;
-                           it does not force a guest driver to fall back to software drawing.
+              --graphics direct|standard|mach  drawing mode, default mach.
+                           direct: framebuffer writes only; Mach64 commands are ignored.
+                           Does not yet force the guest driver to use software drawing.
+                           standard: reserved for QuickDraw acceleration; not implemented.
+                           mach: emulated Mach64 drawing engine.
+                           No extensions or disk settings are changed.
+              --mach64 on|off  legacy alias for --graphics mach|direct.
               --new-disk-mib N  with --disk: if PATH does not exist, create a blank N MiB image
                            there first (16...8192); an existing image is never overwritten
               --display    open a live Metal window showing the emulated ATI display; click it to
@@ -89,7 +93,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -103,6 +107,16 @@ struct BeigeBoxCommand {
             guard ["on", "off"].contains(mode) else {
                 throw EmulationError.configuration("--mach64 requires on|off")
             }
+        }
+        guard options["--graphics"] == nil || options["--mach64"] == nil else {
+            throw EmulationError.configuration("Use --graphics or --mach64, not both")
+        }
+        let graphics = options["--graphics"] ?? (options["--mach64"] == "off" ? "direct" : "mach")
+        guard ["direct", "standard", "mach"].contains(graphics) else {
+            throw EmulationError.configuration("--graphics requires direct|standard|mach")
+        }
+        guard graphics != "standard" else {
+            throw EmulationError.configuration("standard graphics is not implemented: host QuickDraw acceleration is not available; use mach or direct")
         }
         guard let path = options["--rom"] else { throw EmulationError.configuration("--rom PATH is required") }
         let optical = try options["--physical-cdrom"].map { try PhysicalOpticalMedia(path: $0) }
@@ -124,8 +138,11 @@ struct BeigeBoxCommand {
         let data = try Data(contentsOf: url)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024)
-        machine.video.mach64Enabled = options["--mach64"] != "off"
-        print("Mach64 card engine: \(machine.video.mach64Enabled ? "on" : "off")")
+        machine.video.mach64Enabled = graphics == "mach"
+        print("Graphics mode: \(graphics)")
+        if graphics == "direct" {
+            print("WARNING: direct ignores Mach64 commands; an accelerated guest driver may leave graphics missing. Software fallback is not forced.")
+        }
         if let disk = options["--disk"] {
             let image = URL(fileURLWithPath: (disk as NSString).expandingTildeInPath)
             if options["--new-disk-mib"] != nil && !FileManager.default.fileExists(atPath: image.path) {

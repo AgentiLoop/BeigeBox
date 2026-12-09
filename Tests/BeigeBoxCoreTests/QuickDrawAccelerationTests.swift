@@ -108,6 +108,44 @@ final class QuickDrawAccelerationTests: XCTestCase {
         XCTAssertEqual(QuickDrawAcceleration.run(cpu: m.cpu, video: m.video, budget: 18), 0)
     }
 
+    func testCachedPrefilterObservesInstructionWrites() throws {
+        let fast = try machine(), slow = try machine()
+        fast.standardDrawing = true
+        for m in [fast, slow] {
+            try m.bus.write(0, value: 0x60000000)
+            XCTAssertEqual(try m.cpu.fetchInstruction(), 0x60000000)
+            try m.run(1)
+            XCTAssertEqual(m.cpu.pc, 4)
+            m.cpu.pc = 0
+            try m.bus.write(0, value: QuickDrawAcceleration.instructions[0])
+        }
+        try fast.run(18)
+        try slow.run(18)
+        XCTAssertEqual(fast.acceleratedSpans, 1)
+        XCTAssertEqual(fast.cpu.pc, slow.cpu.pc)
+        XCTAssertEqual(fast.cpu.elapsedCycles, slow.cpu.elapsedCycles)
+        XCTAssertEqual(fast.cpu.timeBase, slow.cpu.timeBase)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: fast.video.vram, count: 1024)),
+                       Array(UnsafeBufferPointer(start: slow.video.vram, count: 1024)))
+    }
+
+    func testPrefilterUsesRemappedInstructionPage() throws {
+        let m = try machine()
+        m.standardDrawing = true
+        try m.bus.write(0x10000, value: 0x60000000)
+        m.cpu.msr |= PowerPC750.msrIR
+        m.cpu.ibat[0] = 0x40000002
+        m.cpu.ibat[1] = 0x00000002
+        m.cpu.pc = 0x40010000
+        XCTAssertEqual(try m.cpu.fetchInstruction(), 0x60000000)
+        m.cpu.ibat[1] = 0x00000002 // invalidates the cached fetch page
+        m.cpu.pc = 0x40000000
+        try m.run(18)
+        XCTAssertEqual(m.acceleratedSpans, 1)
+        XCTAssertEqual(m.cpu.pc, 0x40000000)
+        XCTAssertEqual(m.cpu.retired, 18)
+    }
+
     func testUnknownAcceleratorCannotSilentlyDropCommands() throws {
         let m = try machine()
         m.video.mach64Enabled = false

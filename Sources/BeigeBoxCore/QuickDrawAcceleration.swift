@@ -21,14 +21,16 @@ public enum QuickDrawAcceleration {
               cpu.msr & (PowerPC750.msrFP | PowerPC750.msrLE) == PowerPC750.msrFP,
               !cpu.externalInterrupt, !cpu.decrementerPending,
               cpu.decrementer > UInt32(count), cpu.pc & 3 == 0,
-              cpu.gpr[12] <= UInt32.max - 255,
-              cpu.peek(cpu.pc, width: 4) == instructions[0] else { return 0 }
+              cpu.gpr[12] <= UInt32.max - 255 else { return 0 }
         for (i, word) in instructions.enumerated() {
-            guard cpu.peek(cpu.pc &+ UInt32(i * 4), width: 4) == word else { return 0 }
+            let address = cpu.pc &+ UInt32(i * 4)
+            guard let physical = cpu.msr & PowerPC750.msrIR == 0 ? address : try? cpu.walk(address, kind: .fetch, update: false),
+                  let pointer = cpu.bus.memoryPointer(physical, 4),
+                  UInt32(bigEndian: UnsafeRawPointer(pointer).load(as: UInt32.self)) == word else { return 0 }
         }
         let start = cpu.gpr[12] + 128
         guard start & 7 == 0, start & 0xFFF <= 0xF80,
-              let physical = try? cpu.walk(start, kind: .write),
+              let physical = cpu.msr & PowerPC750.msrDR == 0 ? start : try? cpu.walk(start, kind: .write, update: false),
               video.command & 2 != 0, video.memoryBase != 0,
               physical & 0xFF00_0000 == video.memoryBase,
               physical & 0x007F_FFFF <= 0x007F_F780 else { return 0 }

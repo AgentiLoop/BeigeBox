@@ -20,11 +20,15 @@ import Foundation
 /// DAC_CNTL(0xC4), CONFIG_CHIP_ID(0xE0), FIFO_STAT(0x310), GUI_STAT(0x338).
 /// The drawing engine (rectangle fills and blits) is in ATIRage+Engine.swift.
 public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
-    /// 8 MiB, deliberately more than the board's 6 MiB maximum: it is the most one half of the
-    /// aperture can address, and 1600×1200 and 1920×1080 in millions of colours need 7.3 and
-    /// 7.9 MiB. The last 2 KiB are hidden behind the register blocks. The firmware sizes the
-    /// memory by testing it (MEM_CNTL settles at 0xBB here, at 0xB7 with 4 MiB: trace of 2026-12-07).
-    public static let vramSize = 8 * 1024 * 1024
+    /// 16 MiB, the largest size MEM_CNTL's MEM_SIZE field encodes (15: 3D RAGE LT PRO Register
+    /// Reference, MEM_CNTL) and deliberately more than the board's 6 MiB maximum. Each half of
+    /// the aperture addresses the first 8 MiB less the 2 KiB hidden behind the register blocks;
+    /// the second 8 MiB has no aperture address (model choice: the reference does not say where
+    /// a 16 MiB card shows it) and is reached by the drawing engine and the CRTC, whose offsets
+    /// start in the first 8 MiB and whose surfaces may run past it. The Mac OS ROM's driver
+    /// does not take the size from MEM_CNTL: it tests 0.5, 1, 2, 4, 6 and 8 MiB through the
+    /// aperture and leaves size code 11 (8 MiB) there, so it uses 8 MiB (trace of 2026-12-09).
+    public static let vramSize = 16 * 1024 * 1024
     /// Page-aligned, so that Metal can map it as a buffer the GPU reads the picture from
     /// without the processor copying or converting anything (GuestDisplay.swift).
     public static let vramAlignment = 16 * 1024
@@ -136,7 +140,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         memoryBase = 0; ioBase = 0; registerBase = 0; command = 0; romBase = 0
         hostTransfer = nil
         configMisc = [UInt8](repeating: 0, count: 256)
-        registers[0xB0 / 4] = 0x0000_000B           // MEM_CNTL: 8 MiB (size code of the GT-B and later; matches vramSize)
+        registers[0xB0 / 4] = 0x0000_000F           // MEM_CNTL: 16 MiB (size code of the GT-B and later; matches vramSize)
         registers[0xE0 / 4] = 0x7C00_4750           // CONFIG_CHIP_ID: GT-C (Rage Pro), revision byte 0x7C (model choice)
         registers[0xE4 / 4] = 0x0000_0205           // CONFIG_STAT0: SGRAM (model choice)
         registers[0xC4 / 4] = 0x0000_0100           // DAC_CNTL: 8-bit DAC

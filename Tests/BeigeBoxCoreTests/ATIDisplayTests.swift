@@ -113,8 +113,33 @@ final class ATIDisplayTests: XCTestCase {
         XCTAssertEqual(Array(frame.pixels[last..<(last + 3)]), [0x30, 0x20, 0x10])
     }
 
-    /// 1600×1200 in millions of colours needs 7.3 MiB and 1920×1080 needs 7.9 MiB: both
-    /// fit in the 8 MiB the card reports, which is why that is its size.
+    /// The card has 16 MiB and says so at reset (MEM_CNTL's MEM_SIZE code 15). A picture that
+    /// starts in the first 8 MiB and runs past it — 1920×1200 in millions of colours, 8.8 MiB —
+    /// is drawn by the engine and shown by the CRTC down to its last row.
+    func testSixteenMebibytesHoldAPictureLongerThanEight() throws {
+        XCTAssertEqual(ATIRage.vramSize, 16 * 1024 * 1024)
+        XCTAssertEqual(try video.memoryRead(0x817F_FCB0, width: 1) & 0xF, 15)
+        try programCRTC(width: 1920, height: 1200, depthCode: 6) // 32 bits per pixel
+        try set(0x100, 240 << 22)          // DST_OFF_PITCH: offset 0, 1920 pixels a row
+        try set(0x2D0, 6 << 8 | 6)         // DP_PIX_WIDTH: 32 bits per pixel
+        try set(0x130, 3)                  // DST_CNTL: left to right, top to bottom
+        try set(0x2D8, 1 << 8)             // DP_SRC: foreground colour
+        try set(0x2D4, 7 << 16 | 7)        // DP_MIX: source
+        try set(0x2C8, .max)               // DP_WRITE_MASK
+        try set(0x2C4, 0x0066_5544)        // DP_FRGD_CLR
+        try set(0x2A0, 0); try set(0x2A4, 1919); try set(0x2AC, 0); try set(0x2B0, 1199) // scissors
+        try set(0x104, 0); try set(0x108, 1199)                                         // DST_X, DST_Y
+        try set(0x114, 1); try set(0x110, 1920)                                         // DST_HEIGHT, DST_WIDTH (draws)
+        let last = 1199 * 1920 * 4 + 1919 * 4
+        XCTAssertGreaterThan(last, 8 * 1024 * 1024)
+        XCTAssertEqual((0..<3).map { video.vram[last + $0] }, [0x44, 0x55, 0x66])
+        let frame = try XCTUnwrap(video.snapshot())
+        XCTAssertEqual([frame.width, frame.height], [1920, 1200])
+        XCTAssertEqual(Array(frame.pixels[last..<(last + 3)]), [0x44, 0x55, 0x66])
+    }
+
+    /// 1600×1200 in millions of colours needs 7.3 MiB and 1920×1080 needs 7.9 MiB: both fit
+    /// in the first 8 MiB, the part of the card's 16 MiB that an aperture half addresses.
     func testDeepestModesFitInVideoMemory() throws {
         for (width, height) in [(1600, 1200), (1920, 1080)] {
             XCTAssertLessThanOrEqual(width * height * 4, ATIRage.vramSize)

@@ -64,10 +64,15 @@ final class ATIRectangleFastPathTests: XCTestCase {
         for source: UInt32 in [1, 3] {
             let video = ATIRage()
             configure(video, code: 6, direction: 3, source: source, x: 0, y: 0, width: 8, height: 1)
-            video.registers[0x100 / 4] = 0xFFFFE
-            video.registers[0x180 / 4] = 0xFFFFF
+            // The offsets reach only the first 8 MiB: row 2048 of a 1024-pixel pitch carries
+            // both rectangles on to the last bytes of the 16 MiB.
+            video.registers[0x100 / 4] = 128 << 22 | 0xFFFFE
+            video.registers[0x180 / 4] = 128 << 22 | 0xFFFFF
+            video.registers[0x108 / 4] = 2048
+            video.registers[0x188 / 4] = 2048
             video.registers[0x2A0 / 4] = 0
             video.registers[0x2AC / 4] = 0
+            video.registers[0x2B0 / 4] = 0x7FFF
             let start = ATIRage.vramSize - 16
             for k in 0..<16 { video.vram[start + k] = UInt8(k + 1) }
             video.engineWrite(0x110)

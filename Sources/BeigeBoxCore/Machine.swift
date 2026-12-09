@@ -38,6 +38,11 @@ public final class Machine {
     public private(set) var videoMemoryPatches: [Int] = []
     /// Where its colour-depth limit table was found and raised (VideoMemoryPatch.patchBandwidth).
     public private(set) var videoBandwidthPatches: [Int] = []
+    /// The attached display is the "BeigeBox HD" one: the driver's mode records that carry
+    /// its 16:9 sizes are re-aimed in guest RAM (DisplayModePatch) each time the driver loads.
+    public var hdDisplay = false
+    /// A line for each mode record re-aimed so far, with the address it was found at.
+    public private(set) var displayModePatches: [String] = []
 
     public init(rom: [UInt8], ramSize: Int, machineID: UInt16 = 0x00EC) throws {
         bus = try MemoryBus(ramSize: ramSize, rom: rom)
@@ -65,6 +70,7 @@ public final class Machine {
                                                          videoMemory: ATIRage.vramSize, code: ATIRage.memorySizeCode)
             videoBandwidthPatches += VideoMemoryPatch.patchBandwidth(ram: bus.ramPointer, size: bus.ramSize,
                                                                      memoryType: Int(video.registers[0xE4 / 4] & 7))
+            if hdDisplay { displayModePatches += DisplayModePatch.patch(ram: bus.ramPointer, size: bus.ramSize) }
         }
         cuda.onReset = { [unowned self] in self.resetRequested = true }
         cuda.onPowerDown = { [unowned self] in self.poweredOff = true }

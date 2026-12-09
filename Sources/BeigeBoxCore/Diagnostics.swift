@@ -29,6 +29,7 @@ extension Machine {
         lines.append("DIAG ATI engine: \(video.rectangleCount) rectangles; not implemented: " + video.unsupportedDraws.sorted { $0.value > $1.value }.map { "\($0.key)×\($0.value)" }.joined(separator: ", "))
         lines.append("DIAG ATI memory: \(ATIRage.vramSize >> 20) MiB, MEM_CNTL \(hex(video.registers[0xB0 / 4])), driver size tables patched at " + videoMemoryPatches.map { hex(UInt32($0)) }.joined(separator: " ")
                      + ", depth limit table at " + videoBandwidthPatches.map { hex(UInt32($0)) }.joined(separator: " "))
+        for line in displayModePatches { lines.append("DIAG HD mode: " + line) }
         lines.append("DIAG ATI cursor: GEN_TEST_CNTL/CLR0/CLR1/OFFSET/POSN/OFF " + video.cursorRegisters.map { hex($0) }.joined(separator: " "))
         var detail: [String] = []
         for (key, n) in h.unmodeledDetail.sorted(by: { $0.value > $1.value }).prefix(20) {

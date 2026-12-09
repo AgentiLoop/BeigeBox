@@ -218,6 +218,7 @@ struct BeigeBoxCommand {
         // records that belong to it (DisplayModePatch), which are only written while it is
         // the attached display. The 21-inch display is the default and is left alone.
         let hdModes = ProcessInfo.processInfo.environment["BEIGEBOX_DISPLAY"]?.lowercased() == "hd"
+        machine.hdDisplay = hdModes
         if hdModes && ProcessInfo.processInfo.environment["BEIGEBOX_EDID"] == nil {
             machine.video.edid = ATIRage.hdDisplayEDID
             print("Display: BeigeBox HD — 1920x1080, 1280x720 and 960x540, \(machine.video.edid.count)-byte EDID")
@@ -461,9 +462,9 @@ struct BeigeBoxCommand {
                         break
                     }
                     done += instructions
-                    if hdModes && done - hdScanned >= 20_000_000 {
-                        hdScanned = done
-                        for line in DisplayModePatch.patch(ram: m.bus.ramPointer, size: m.bus.ramSize) { log("HD MODE \(line)") }
+                    if m.displayModePatches.count > hdScanned {
+                        for line in m.displayModePatches[hdScanned...] { log("HD MODE \(line)") }
+                        hdScanned = m.displayModePatches.count
                     }
 
                     shared.status = "\(m.cpu.retired / 1_000_000)M instructions"
@@ -592,7 +593,6 @@ struct BeigeBoxCommand {
         let script = ((try? String(contentsOfFile: ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT"] ?? "", encoding: .utf8)) ?? "").split(separator: "\n").map { $0.split(separator: " ").map(String.init) }.filter { !$0.isEmpty }
         var scriptPC = 0, scriptWait: UInt64 = 0, scriptButton = false
         var samples: [UInt32: Int] = [:]
-        var hdScannedAt: UInt64 = 0
         var ppcSamples: [UInt32: Int] = [:]
         if let from = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SCC_TRACE"] ?? "") {
             var last = "", repeats = 0, lines = 0
@@ -701,10 +701,6 @@ struct BeigeBoxCommand {
                     let name = appName()
                     if name != currentApp { currentApp = name; exceptionLog.write(Data("[\(cpu.retired)] APP \(name)\n".utf8)) }
                 }
-                if hdModes && cpu.retired >= hdScannedAt + 1_000_000 {
-                    hdScannedAt = cpu.retired
-                    for line in DisplayModePatch.patch(ram: bus.ramPointer, size: bus.ramSize) { print("HD MODE [\(cpu.retired)] \(line)"); fflush(stdout) }
-                }
                 if cpu.retired >= sampleFrom && cpu.retired & 1023 == 0 {
                     if cpu.pc >> 24 == 0x68 { samples[cpu.gpr[24], default: 0] += 1 } else { ppcSamples[cpu.pc & ~0xFF, default: 0] += 1 }
                 }
@@ -723,7 +719,7 @@ struct BeigeBoxCommand {
                 if breakpoints.contains(cpu.pc) { print("BREAK at \(hex(cpu.pc))"); dump(cpu) }
                 if cpu.retired >= traceFrom && executed < trace { executed += 1; print("\(hex(cpu.pc)): \(hex((try? cpu.fetchInstruction()) ?? 0))") }
             }
-            let instrumented = slow || snapEvery > 0 || diagEvery > 0 || sampleFrom != .max || hdModes ||
+            let instrumented = slow || snapEvery > 0 || diagEvery > 0 || sampleFrom != .max ||
                 ringSize > 0 || exceptionLog != nil || (!script.isEmpty && scriptAt != .max)
             // BEIGEBOX_PACE=<1...60>: after BEIGEBOX_PACE_FROM steps, run the rest of the budget
             // the way the live window does — one frame of guest time per pass, executing

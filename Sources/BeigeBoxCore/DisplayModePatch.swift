@@ -17,12 +17,23 @@ import Foundation
 /// EDID's 1920×1080 standard timing cannot reach them. (Re-encoding the compressed table
 /// in the ROM instead broke the boot.)
 ///
-/// What the driver does ask for is the 4:3 and 5:4 modes it already offers, so this gives
-/// three of those records 16:9 geometry: the mode the guest selects as 1600×1200 runs
-/// 1920×1080, 1280×1024 runs 1280×720 and 1024×768 runs 960×540. The resolution, pitch and
-/// CRTC timings all come from the record, so the guest, the card and the window are all
-/// working at the HD size; what each entry is called in Monitors & Sound comes from its
-/// Apple timing ID, which is left alone (and with it the refresh rate the panel prints).
+/// What does reach a record is one of the 4:3 and 5:4 timings the system already knows, so
+/// this gives three of those records 16:9 geometry: the mode that was 1600×1200 at 60 Hz runs
+/// 1920×1080, 1280×1024 at 75 Hz runs 1280×720 and 1024×768 at 75 Hz runs 960×540. The
+/// resolution, refresh rate, pitch and CRTC timings all come from the record, so the guest,
+/// the card and the window are all working at the HD size, and Monitors & Sound, which
+/// writes each entry from the size and rate the driver reports for it, lists them as
+/// "1920 x 1080, 60Hz", "1280 x 720, 60Hz" and "960 x 540, 60Hz" (measured 2026-12-09; the
+/// Apple timing ID, which is left alone, only decides whether the entry is offered).
+///
+/// It is not the driver that matches an EDID to a timing ID but the Display Manager: its
+/// routine for a standard timing (68k code, at RAM 0x1A0020 in a Mac OS 8.5 boot) knows
+/// 640×480, 800×600, 1024×768, 1280×960, 1280×1024 and 1600×1200 at their VESA rates and
+/// returns no ID for any other width, which is why 1920×1080 cannot be asked for directly.
+///
+/// The tables are data the driver unpacks before its first instruction runs, and its first
+/// act is to size video memory, so `Machine` applies this when the guest reads MEM_CNTL
+/// (as it does `VideoMemoryPatch`) rather than searching guest RAM on a timer.
 ///
 /// None of this runs unless the separate "BeigeBox HD" display is the attached one
 /// (`BEIGEBOX_DISPLAY=hd`, `ATIRage.hdDisplayEDID`). The 21-inch display is a different
@@ -31,9 +42,10 @@ import Foundation
 public enum DisplayModePatch {
     /// A record to re-aim, by what it is in the ROM and what it becomes. `signature` and
     /// `replacement` are bytes 16–35 of the record: pixel clock (10 kHz), hActive, hTotal,
-    /// hSyncOffset, hSyncWidth, vActive, vTotal, vSyncOffset, vSyncWidth.
+    /// hSyncOffset, hSyncWidth, vActive, vTotal, vSyncOffset, vSyncWidth. `refresh` goes into
+    /// bytes 8–9, the rate the driver reports for the mode.
     struct Mode {
-        let name: String, timingID: UInt32, signature: [UInt8], replacement: [UInt8]
+        let name: String, timingID: UInt32, refresh: UInt16, signature: [UInt8], replacement: [UInt8]
     }
 
     /// Bytes 16–35 of a record. The pixel clock is a 32-bit field whose high half is always
@@ -48,17 +60,17 @@ public enum DisplayModePatch {
     /// 2560 × 1172). 1280×720 is CTA-861 720p at 60 Hz; 960×540 is half of 1080p's width and
     /// height at 60 Hz over 1280 × 562.
     static let modes: [Mode] = [
-        Mode(name: "1920x1080 (VESA 1600x1200 at 60 Hz)", timingID: 280,
+        Mode(name: "1920x1080 (VESA 1600x1200 at 60 Hz)", timingID: 280, refresh: 60,
              signature: bytes(clock: 16200, hActive: 1600, hTotal: 2160, hSyncOffset: 64, hSyncWidth: 192,
                               vActive: 1200, vTotal: 1250, vSyncOffset: 1, vSyncWidth: 3),
              replacement: bytes(clock: 18000, hActive: 1920, hTotal: 2560, hSyncOffset: 48, hSyncWidth: 216,
                                 vActive: 1080, vTotal: 1172, vSyncOffset: 3, vSyncWidth: 3)),
-        Mode(name: "1280x720 (VESA 1280x1024 at 75 Hz)", timingID: 262,
+        Mode(name: "1280x720 (VESA 1280x1024 at 75 Hz)", timingID: 262, refresh: 60,
              signature: bytes(clock: 13500, hActive: 1280, hTotal: 1688, hSyncOffset: 16, hSyncWidth: 144,
                               vActive: 1024, vTotal: 1066, vSyncOffset: 1, vSyncWidth: 3),
              replacement: bytes(clock: 7425, hActive: 1280, hTotal: 1650, hSyncOffset: 110, hSyncWidth: 40,
                                 vActive: 720, vTotal: 750, vSyncOffset: 5, vSyncWidth: 5)),
-        Mode(name: "960x540 (VESA 1024x768 at 75 Hz)", timingID: 204,
+        Mode(name: "960x540 (VESA 1024x768 at 75 Hz)", timingID: 204, refresh: 60,
              signature: bytes(clock: 7875, hActive: 1024, hTotal: 1312, hSyncOffset: 16, hSyncWidth: 96,
                               vActive: 768, vTotal: 800, vSyncOffset: 1, vSyncWidth: 3),
              replacement: bytes(clock: 4320, hActive: 960, hTotal: 1280, hSyncOffset: 32, hSyncWidth: 96,
@@ -79,6 +91,7 @@ public enum DisplayModePatch {
                 let start = found - 16
                 guard start >= 0, identifier(ram: ram, at: start + 4) == mode.timingID else { continue }
                 for k in 0..<mode.replacement.count { ram[found + k] = mode.replacement[k] }
+                ram[start + 8] = UInt8(mode.refresh >> 8); ram[start + 9] = UInt8(mode.refresh & 0xFF)
                 let record = (0..<36).map { String(format: "%02X", ram[start + $0]) }.joined(separator: " ")
                 report.append("\(mode.name) at 0x\(String(start, radix: 16, uppercase: true)): \(record)")
             }
@@ -91,9 +104,8 @@ public enum DisplayModePatch {
             | (UInt32(ram[index + 2]) << 8) | UInt32(ram[index + 3])
     }
 
-    /// The driver decompresses its table while the machine runs, and builds the guest's
-    /// resolution list immediately afterwards, so the search has to be cheap enough to run
-    /// between two frames: `memmem` over 64 MiB of guest RAM costs a few milliseconds.
+    /// `memmem` over 64 MiB of guest RAM for a signature that begins with zero bytes costs
+    /// tens of milliseconds, which is why this is not run on a timer.
     private static func search(ram: UnsafeMutablePointer<UInt8>, size: Int, from: Int, bytes: [UInt8]) -> Int? {
         let start = max(0, from)
         guard size - start >= bytes.count else { return nil }

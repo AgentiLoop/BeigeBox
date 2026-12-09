@@ -321,7 +321,7 @@ struct BeigeBoxCommand {
                 let pacingFrom = ProcessInfo.processInfo.systemUptime
                 log("START live display, budget \(budget) instructions, "
                     + (turbo ? "UNTHROTTLED: no real-time target (BEIGEBOX_TURBO)"
-                             : "real-time target: guest-time deadline pacing at \(Int(rate)) cycles/sec")
+                             : "variable speed: active work uncapped, idle guest-time pacing at \(Int(rate)) cycles/sec")
                     + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)")
                     + (holdMilliseconds == 0 ? ", drawing shown as it happens" : ", picture taken when the guest stops drawing, or after \(holdMilliseconds) ms"))
                 while done < budget && !shared.stop {
@@ -473,7 +473,7 @@ struct BeigeBoxCommand {
                         audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25
                     }
                     let now = ProcessInfo.processInfo.systemUptime
-                    if turbo || diskWorking || now < audioActiveUntil || heldCycles >= elapsedGuest {
+                    if turbo || !resting || diskWorking || now < audioActiveUntil || heldCycles >= elapsedGuest {
                         // Disk work may burst at full speed; reset the deadline so pacing
                         // resumes without catch-up when the disk activity window expires.
                         // AudioOutput.play supplies backpressure; never add another sleep.

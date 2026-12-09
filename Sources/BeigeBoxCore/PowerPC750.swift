@@ -194,6 +194,13 @@ public final class PowerPC750 {
         }
     }
 
+    func completeQuickDrawInstructions(_ count: Int, last: UInt32) {
+        for _ in 0..<count { advanceTime() }
+        attemptedSteps += UInt64(count)
+        retired &+= UInt64(count)
+        lastInstruction = last
+    }
+
     private func advanceTime() {
         elapsedCycles += 1
         if usesCoreClock {

@@ -58,6 +58,22 @@ final class SharedEthernetTests: XCTestCase {
         }
         throw NSError(domain: "SharedEthernetTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "No matching Ethernet reply within 3 seconds"])
     }
+    func testWorkerHandlesPacketBurstsAndRepeatedShutdown() throws {
+        let request = [UInt8](repeating: 255, count: 6) + mac + [8, 6, 0, 1, 8, 0, 6, 4, 0, 1]
+            + mac + guest + [UInt8](repeating: 0, count: 6) + router
+        for _ in 0..<3 {
+            let controller = try controller()
+            for _ in 0..<64 { controller.dmaOutput(request, last: true) }
+            for _ in 0..<64 {
+                let reply = try receive(controller) { $0.count >= 42 && Array($0[12..<14]) == [8, 6] }
+                XCTAssertEqual(Array(reply[20..<22]), [0, 2])
+                XCTAssertEqual(Array(reply[28..<32]), router)
+            }
+            XCTAssertEqual(controller.framesSent, 64)
+            XCTAssertEqual(controller.framesReceived, 64)
+        }
+    }
+
     func testDHCPDiscoverOfferRequestAckThroughBMAC() throws {
         let controller = try controller()
         for (request, expected): (UInt8, UInt8) in [(1, 2), (3, 5)] {

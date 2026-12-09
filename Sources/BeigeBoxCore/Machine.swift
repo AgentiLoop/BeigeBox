@@ -294,11 +294,11 @@ public final class Machine {
         }
     }
 
-    /// Give the shared-networking link a chance to move frames. It refuses to touch its
-    /// sockets more than once a host millisecond, so asking once per 64-cycle slice spent a
-    /// host clock reading on nothing 99.9% of the time. Every 4,096 cycles is about 8,000
-    /// times a guest second, still far more often than the link will act, and the receive
-    /// path does not depend on this: DBDMA channel 3 polls the controller itself.
+    /// Take what the link has received, so the host side never backs up while the guest's
+    /// receive channel is stopped. The shared-networking link does its socket work on a
+    /// thread of its own, so this only looks at a queue; every 4,096 cycles is about 8,000
+    /// times a guest second, and the receive path does not depend on it: DBDMA channel 3
+    /// polls the controller itself.
     private static let cyclesPerEthernetPoll: UInt64 = 4096
     private func pollEthernet(_ cycles: UInt64) {
         ethernetPhase += cycles

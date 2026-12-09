@@ -103,6 +103,10 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     /// Drawing engine (ATIRage+Engine.swift): a rectangle still waiting for host data, the
     /// rectangles started, and operations asked for but not implemented, by kind.
     var hostTransfer: Rectangle?
+    /// Host switch for command execution only; does not change the guest's driver or disk.
+    public var mach64Enabled = true {
+        didSet { if !mach64Enabled { hostTransfer = nil } }
+    }
     public internal(set) var rectangleCount = 0
     public internal(set) var unsupportedDraws: [String: Int] = [:]
     /// Writes into video memory from the processor. With `rectangleCount` it tells a guest
@@ -281,7 +285,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             writeRegisterByte(byteAddress & 0x3FF, UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF))
         }
         let first = offset & ~3
-        if first >= 0x100 && width == 4 && offset & 3 == 0 { engineWrite(first) }
+        if mach64Enabled && first >= 0x100 && width == 4 && offset & 3 == 0 { engineWrite(first) }
         trace?(first, registers[first >> 2])
     }
 

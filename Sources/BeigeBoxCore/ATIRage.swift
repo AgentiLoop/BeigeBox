@@ -107,6 +107,8 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     public var mach64Enabled = true {
         didSet { if !mach64Enabled { hostTransfer = nil } }
     }
+    /// Non-Mach modes must stop rather than silently discard an unknown driver's drawing.
+    public var requireSoftwareDrawing = false
     public internal(set) var rectangleCount = 0
     public internal(set) var unsupportedDraws: [String: Int] = [:]
     /// Writes into video memory from the processor. With `rectangleCount` it tells a guest
@@ -241,11 +243,11 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             if local < 0x400 {
                 for k in 0..<width { block1[(local + k) & 1023] = UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF) }
             } else if local < 0x800 {
-                writeRegisterBlock(local - 0x400, width: width, value: value, swapped: false)
+                try writeRegisterBlock(local - 0x400, width: width, value: value, swapped: false)
             } else if (0xE00..<0xE40).contains(local) {
                 // Mac OS 8.5 uploads menu pixels through BAR2 + 0xE00...0xE3C
                 // (stmw at 0x004E089C/0x004E08C8), an alias of HOST_DATA0...15.
-                writeRegisterBlock(local - 0xC00, width: width, value: value, swapped: false)
+                try writeRegisterBlock(local - 0xC00, width: width, value: value, swapped: false)
             }
             return
         }
@@ -261,7 +263,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             return
         }
         if local >= 0x7F_FC00 {
-            writeRegisterBlock(local - 0x7F_FC00, width: width, value: value, swapped: bigEndian)
+            try writeRegisterBlock(local - 0x7F_FC00, width: width, value: value, swapped: bigEndian)
             return
         }
         let swap = bigEndian ? frameBufferSwap : 0
@@ -277,7 +279,13 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     /// completed aligned 32-bit writes. `swapped` is the big-endian aperture, which reverses
     /// each register's bytes except HOST_DATA (0x200–0x23C), a byte stream that keeps bus byte
     /// order in both apertures (see ATIRage+Engine.swift).
-    private func writeRegisterBlock(_ offset: Int, width: Int, value: UInt32, swapped: Bool) {
+    private func writeRegisterBlock(_ offset: Int, width: Int, value: UInt32, swapped: Bool) throws {
+        if requireSoftwareDrawing && !mach64Enabled && width == 4 && offset & 3 == 0 {
+            let command = swapped ? value : value.byteSwapped
+            if [0x118, 0x2EC].contains(offset) || ([0x110, 0x120].contains(offset) && command & 0x8000_0000 == 0) {
+                throw EmulationError.configuration("Guest requested Mach64 drawing in a software graphics mode; this ATI accelerator version is not supported by the in-memory fallback. Use --graphics mach.")
+            }
+        }
         let hostData = (0x200..<0x240).contains(offset)
         for k in 0..<width {
             var byteAddress = offset + k

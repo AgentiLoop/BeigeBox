@@ -33,10 +33,11 @@ struct BeigeBoxCommand {
               --list-optical list inserted data CD/DVD media (standalone; no ROM needed)
               --disk PATH  hard-disk image on IDE channel 0 master (writable)
               --graphics direct|standard|mach  drawing mode, default mach.
-                           direct: framebuffer writes only; Mach64 commands are ignored.
-                           Does not yet force the guest driver to use software drawing.
-                           standard: reserved for QuickDraw acceleration; not implemented.
+                           direct: guest software QuickDraw drawing.
+                           standard: host-accelerated QuickDraw spans; software fallback.
                            mach: emulated Mach64 drawing engine.
+                           Software modes bypass the verified ATI Graphics Accelerator 3.4
+                           INIT in RAM; unsupported drivers requesting Mach64 stop explicitly.
                            No extensions or disk settings are changed.
               --mach64 on|off  legacy alias for --graphics mach|direct.
               --new-disk-mib N  with --disk: if PATH does not exist, create a blank N MiB image
@@ -115,9 +116,6 @@ struct BeigeBoxCommand {
         guard ["direct", "standard", "mach"].contains(graphics) else {
             throw EmulationError.configuration("--graphics requires direct|standard|mach")
         }
-        guard graphics != "standard" else {
-            throw EmulationError.configuration("standard graphics is not implemented: host QuickDraw acceleration is not available; use mach or direct")
-        }
         guard let path = options["--rom"] else { throw EmulationError.configuration("--rom PATH is required") }
         let optical = try options["--physical-cdrom"].map { try PhysicalOpticalMedia(path: $0) }
         func number(_ key: String, default fallback: Int, range: ClosedRange<Int>) throws -> Int {
@@ -139,10 +137,10 @@ struct BeigeBoxCommand {
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024)
         machine.video.mach64Enabled = graphics == "mach"
+        machine.video.requireSoftwareDrawing = graphics != "mach"
+        machine.softwareDrawing = graphics != "mach"
+        machine.standardDrawing = graphics == "standard"
         print("Graphics mode: \(graphics)")
-        if graphics == "direct" {
-            print("WARNING: direct ignores Mach64 commands; an accelerated guest driver may leave graphics missing. Software fallback is not forced.")
-        }
         if let disk = options["--disk"] {
             let image = URL(fileURLWithPath: (disk as NSString).expandingTildeInPath)
             if options["--new-disk-mib"] != nil && !FileManager.default.fileExists(atPath: image.path) {
@@ -399,6 +397,7 @@ struct BeigeBoxCommand {
                         wokeWorking = 0; wokeInput = 0; wokeSpread = 0
                     }
                 }
+                log("Graphics: software INIT patches \(m.softwareDrawingPatches), host QuickDraw spans \(m.acceleratedSpans), Mach64 rectangles \(m.video.rectangleCount)")
                 if done >= budget {
                     let hostSeconds = max(0.001, ProcessInfo.processInfo.systemUptime - pacingFrom)
                     shared.status = "STOP: instruction budget exhausted"
@@ -746,6 +745,7 @@ struct BeigeBoxCommand {
     static func summary(_ machine: Machine, _ started: Date) {
         let seconds = Date().timeIntervalSince(started)
         let cpu = machine.cpu
+        print("Graphics: software INIT patches \(machine.softwareDrawingPatches), host QuickDraw spans \(machine.acceleratedSpans), Mach64 rectangles \(machine.video.rectangleCount)")
         print(String(format: "Elapsed %.2fs, %.1f MIPS", seconds, Double(cpu.retired) / max(seconds, 0.001) / 1e6))
         print("SRR0=\(hex(cpu.srr0)) SRR1=\(hex(cpu.srr1)) DAR=\(hex(cpu.dar)) DSISR=\(hex(cpu.dsisr)) SDR1=\(hex(cpu.sdr1)) HID0=\(hex(cpu.hid0)) DEC=\(hex(cpu.decrementer))")
         print("Exceptions: " + cpu.exceptionCounts.sorted { $0.key < $1.key }.map { "\(String(format: "0x%X", $0.key))×\($0.value)" }.joined(separator: " "))

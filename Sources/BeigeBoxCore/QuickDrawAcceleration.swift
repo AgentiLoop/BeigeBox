@@ -21,7 +21,7 @@ public enum QuickDrawAcceleration {
               cpu.msr & (PowerPC750.msrFP | PowerPC750.msrLE) == PowerPC750.msrFP,
               !cpu.externalInterrupt, !cpu.decrementerPending,
               cpu.decrementer > UInt32(count), cpu.pc & 3 == 0,
-              cpu.gpr[12] <= UInt32.max - 255 else { return 0 }
+              cpu.gpr[12] <= UInt32.max - 255, cpu.bus.accessHook == nil else { return 0 }
         for (i, word) in instructions.enumerated() {
             let address = cpu.pc &+ UInt32(i * 4)
             guard let physical = cpu.msr & PowerPC750.msrIR == 0 ? address : try? cpu.walk(address, kind: .fetch, update: false),
@@ -32,6 +32,8 @@ public enum QuickDrawAcceleration {
         guard start & 7 == 0, start & 0xFFF <= 0xF80,
               let physical = cpu.msr & PowerPC750.msrDR == 0 ? start : try? cpu.walk(start, kind: .write, update: false),
               video.command & 2 != 0, video.memoryBase != 0,
+              !video.decodesRegisterAperture(physical),
+              !(video.romDecodes && physical & ~(ATIRage.romSize - 1) == video.romBase & ~1),
               physical & 0xFF00_0000 == video.memoryBase,
               physical & 0x007F_FFFF <= 0x007F_F780 else { return 0 }
         // Complete architectural translations only after all guards have passed.
@@ -41,8 +43,8 @@ public enum QuickDrawAcceleration {
         }
         let value = cpu.fpr[0]
         for i in 0..<16 {
-            try! video.memoryWrite(physical + UInt32(i * 8), width: 4, value: UInt32(value >> 32))
-            try! video.memoryWrite(physical + UInt32(i * 8 + 4), width: 4, value: UInt32(truncatingIfNeeded: value))
+            try! cpu.bus.write(physical + UInt32(i * 8), width: 4, value: UInt32(value >> 32))
+            try! cpu.bus.write(physical + UInt32(i * 8 + 4), width: 4, value: UInt32(truncatingIfNeeded: value))
         }
         cpu.gpr[12] = start
         cpu.gpr[10] &-= 8

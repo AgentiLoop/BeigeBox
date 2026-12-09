@@ -16,6 +16,61 @@ struct BeigeBoxCommand {
         }
     }
 
+    static func setMach64(_ enabled: Bool, disk: URL) throws {
+        let fm = FileManager.default
+        let names = ["hmount", "hls", "hmkdir", "hrename", "humount"]
+        let directories = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+            + ["/opt/homebrew/bin", "/usr/local/bin"]
+        guard let directory = directories.first(where: { dir in
+            names.allSatisfy { fm.isExecutableFile(atPath: dir + "/" + $0) }
+        }) else { throw EmulationError.configuration("--mach64 requires hfsutils (brew install hfsutils)") }
+        let home = fm.temporaryDirectory.appendingPathComponent("BeigeBox-mach64-" + UUID().uuidString)
+        try fm.createDirectory(at: home, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: home) }
+        func invoke(_ name: String, _ arguments: [String] = []) throws -> String {
+            let output = home.appendingPathComponent("output"), errors = home.appendingPathComponent("errors")
+            try Data().write(to: output); try Data().write(to: errors)
+            let out = try FileHandle(forWritingTo: output), err = try FileHandle(forWritingTo: errors)
+            defer { try? out.close(); try? err.close() }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: directory + "/" + name)
+            process.arguments = arguments
+            var environment = ProcessInfo.processInfo.environment
+            environment["HOME"] = home.path // Keep the user's hfsutils mount session separate.
+            process.environment = environment
+            process.standardOutput = out; process.standardError = err
+            try process.run(); process.waitUntilExit()
+            let message = String(data: try Data(contentsOf: errors), encoding: .macOSRoman) ?? ""
+            guard process.terminationStatus == 0, message.isEmpty else {
+                throw EmulationError.configuration("--mach64: \(name) failed: \(message)")
+            }
+            return String(data: try Data(contentsOf: output), encoding: .macOSRoman) ?? ""
+        }
+        _ = try invoke("hmount", [disk.path])
+        var mounted = true
+        defer { if mounted { _ = try? invoke("humount") } }
+        func entries(_ path: String) throws -> [String] {
+            try invoke("hls", ["-1a", path]).split(separator: "\n").map(String.init)
+        }
+        let system = ":System Folder:", active = ":System Folder:Extensions:"
+        let inactive = ":System Folder:Extensions (Disabled):", name = "ATI Graphics Accelerator"
+        let hasInactive = try entries(system).contains("Extensions (Disabled)")
+        let inActive = try entries(active).contains(name)
+        let inInactive = hasInactive ? try entries(inactive).contains(name) : false
+        guard inActive != inInactive else {
+            throw EmulationError.configuration("--mach64 requires exactly one ATI Graphics Accelerator in Extensions or Extensions (Disabled); disk left unchanged")
+        }
+        if enabled != inActive {
+            if !hasInactive { _ = try invoke("hmkdir", [inactive]) }
+            _ = try invoke("hrename", [(inActive ? active : inactive) + name, (enabled ? active : inactive) + name])
+            guard try entries(enabled ? active : inactive).contains(name) else {
+                throw EmulationError.configuration("--mach64: extension move could not be verified")
+            }
+        }
+        _ = try invoke("humount"); mounted = false
+        print("Mach64 acceleration: \(enabled ? "on" : "off") (ATI Graphics Accelerator; saved on disk)")
+    }
+
     static func run() throws {
         let args = Array(CommandLine.arguments.dropFirst())
         if args.isEmpty || args == ["--help"] {
@@ -31,6 +86,9 @@ struct BeigeBoxCommand {
                            use a path from --list-optical; cannot combine with --scsi-cdrom
               --list-optical list inserted data CD/DVD media (standalone; no ROM needed)
               --disk PATH  hard-disk image on IDE channel 0 master (writable)
+              --mach64 on|off  switch ATI Graphics Accelerator on the selected Mac OS disk.
+                           Requires hfsutils and a stopped guest; moves only that extension.
+                           Omit to preserve the disk's setting. Takes effect at boot.
               --new-disk-mib N  with --disk: if PATH does not exist, create a blank N MiB image
                            there first (16...8192); an existing image is never overwritten
               --display    open a live Metal window showing the emulated ATI display; click it to
@@ -85,7 +143,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -94,6 +152,12 @@ struct BeigeBoxCommand {
         }
         guard options["--physical-cdrom"] == nil || options["--scsi-cdrom"] == nil else {
             throw EmulationError.configuration("--physical-cdrom and --scsi-cdrom both use SCSI ID 3; choose one")
+        }
+        if let mode = options["--mach64"] {
+            guard ["on", "off"].contains(mode), options["--disk"] != nil,
+                  options["--new-disk-mib"] == nil else {
+                throw EmulationError.configuration("--mach64 requires on|off and an existing --disk (no --new-disk-mib)")
+            }
         }
         guard let path = options["--rom"] else { throw EmulationError.configuration("--rom PATH is required") }
         let optical = try options["--physical-cdrom"].map { try PhysicalOpticalMedia(path: $0) }
@@ -122,6 +186,7 @@ struct BeigeBoxCommand {
                 try BlockImage.createBlank(url: image, mebibytes: size)
                 print("Created blank \(size) MiB disk image \(image.path)")
             }
+            if let mode = options["--mach64"] { try setMach64(mode == "on", disk: image) }
             try machine.attach(.disk, image: image, channel: 0)
             print("IDE0 master: disk \(disk)")
         } else if options["--new-disk-mib"] != nil {

@@ -277,11 +277,12 @@ struct BeigeBoxCommand {
                 audio.log = { log($0) }
                 // Pace guest time, not host CPU usage. Quiet polling executes less work
                 // while devices keep their real-time rate; active work gets the full slice.
-                // BEIGEBOX_TURBO=1 bypasses pacing and idle skipping.
+                // BEIGEBOX_TURBO: 0 normal, 1 half the idle wait, 2 no pacing or idle skipping.
                 let rate = Double(m.cuda.instructionsPerSecond)
                 let frame = m.cuda.instructionsPerSecond / 60
                 let healthEvery = 50_000_000 * Int(m.cpu.timeBaseDivider)
-                let turbo = ProcessInfo.processInfo.environment["BEIGEBOX_TURBO"] == "1"
+                let turboLevel = Int(ProcessInfo.processInfo.environment["BEIGEBOX_TURBO"] ?? "") ?? 0
+                let turbo = turboLevel == 2
                 let deepest = max(1, min(60, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE"] ?? "") ?? 48))
                 let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
                 // The window's picture is taken when the guest has finished drawing: when it
@@ -323,6 +324,7 @@ struct BeigeBoxCommand {
                     + (turbo ? "UNTHROTTLED: no real-time target (BEIGEBOX_TURBO)"
                              : "variable speed: active work uncapped, idle guest-time pacing at \(Int(rate)) cycles/sec")
                     + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)")
+                    + (turboLevel == 1 ? ", half idle wait (BEIGEBOX_TURBO=1)" : "")
                     + (holdMilliseconds == 0 ? ", drawing shown as it happens" : ", picture taken when the guest stops drawing, or after \(holdMilliseconds) ms"))
                 while done < budget && !shared.stop {
                     let started = ProcessInfo.processInfo.systemUptime
@@ -487,7 +489,12 @@ struct BeigeBoxCommand {
                         // Guest time spent on a held redraw is not slept for.
                         deadline = max(deadline, started - 0.03) + Double(elapsedGuest - heldCycles) / rate
                         let wait = deadline - now
-                        if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+                        if wait > 0 {
+                            let sleep = turboLevel == 1 ? wait / 2 : wait
+                            // Discard the omitted half so it cannot accumulate as sleep debt.
+                            deadline -= wait - sleep
+                            Thread.sleep(forTimeInterval: sleep)
+                        }
                     }
                     if m.poweredOff {
                         log("SHUTDOWN: guest switched the machine off (CUDA power-down command) after \(m.cpu.retired / 1_000_000)M instructions; quitting")

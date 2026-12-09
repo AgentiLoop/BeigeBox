@@ -304,6 +304,8 @@ struct BeigeBoxCommand {
                 var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0)
                 var audioFrames = 0, audioActiveUntil = 0.0
                 var diskCommands = UInt64(0), diskActiveUntil = 0.0
+                var networkFrames = m.heathrow.ethernet.framesSent &+ m.heathrow.ethernet.framesReceived
+                var ioActiveUntil = 0.0
                 // The drives' command count when the machine last started, at power-on or at a
                 // restart: until it moves, the guest is still in its firmware.
                 var commandsAtStart = UInt64(0)
@@ -324,7 +326,7 @@ struct BeigeBoxCommand {
                     + (turbo ? "UNTHROTTLED: no real-time target (BEIGEBOX_TURBO)"
                              : "variable speed: active work uncapped, idle guest-time pacing at \(Int(rate)) cycles/sec")
                     + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)")
-                    + (turboLevel == 1 ? ", half idle wait (BEIGEBOX_TURBO=1)" : "")
+                    + (turboLevel == 1 ? ", half idle wait, 5-second disk/network boost (BEIGEBOX_TURBO=1)" : "")
                     + (holdMilliseconds == 0 ? ", drawing shown as it happens" : ", picture taken when the guest stops drawing, or after \(holdMilliseconds) ms"))
                 while done < budget && !shared.stop {
                     let started = ProcessInfo.processInfo.systemUptime
@@ -333,6 +335,11 @@ struct BeigeBoxCommand {
                         &+ UInt64(m.heathrow.mesh.cdbCount)
                     let pendingDisk = m.heathrow.ide.contains { $0.read(register: 22, width: 1) & 0x88 != 0 }
                     if commands != diskCommands || pendingDisk { diskActiveUntil = started + 0.25 }
+                    let packets = m.heathrow.ethernet.framesSent &+ m.heathrow.ethernet.framesReceived
+                    if turboLevel == 1 && (commands != diskCommands || pendingDisk || packets != networkFrames) {
+                        ioActiveUntil = started + 5
+                    }
+                    networkFrames = packets
                     diskCommands = commands
                     let diskActive = started < diskActiveUntil
                     let work = m.video.drawCount &+ UInt64(m.video.rectangleCount)
@@ -349,7 +356,7 @@ struct BeigeBoxCommand {
                     // Firmware initialization also has narrow loops; do not treat it as
                     // an idle desktop before the boot device has even been accessed. That
                     // holds after a restart as it does after power-on.
-                    if turbo || deepest == 1 || commands == commandsAtStart || diskActive || started < audioActiveUntil || typed || spread > localityLimit {
+                    if turbo || started < ioActiveUntil || deepest == 1 || commands == commandsAtStart || diskActive || started < audioActiveUntil || typed || spread > localityLimit {
                         idleFrames = 0
                     } else if drew {
                         idleFrames = 0
@@ -383,6 +390,8 @@ struct BeigeBoxCommand {
                                     lastTicks = 0
                                     idleFrames = 0
                                     diskActiveUntil = 0
+                                    ioActiveUntil = 0
+                                    networkFrames = m.heathrow.ethernet.framesSent &+ m.heathrow.ethernet.framesReceived
                                     commandsAtStart = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
                                         &+ UInt64(m.heathrow.mesh.cdbCount)
                                     deadline = ProcessInfo.processInfo.systemUptime
@@ -426,6 +435,14 @@ struct BeigeBoxCommand {
                         || m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
                             &+ UInt64(m.heathrow.mesh.cdbCount) != commands
                         || m.heathrow.ide.contains { $0.read(register: 22, width: 1) & 0x88 != 0 }
+                    let packetsAfter = m.heathrow.ethernet.framesSent &+ m.heathrow.ethernet.framesReceived
+                    if turboLevel == 1 && (packetsAfter != networkFrames
+                        || m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
+                            &+ UInt64(m.heathrow.mesh.cdbCount) != commands
+                        || m.heathrow.ide.contains { $0.read(register: 22, width: 1) & 0x88 != 0 }) {
+                        ioActiveUntil = ProcessInfo.processInfo.systemUptime + 5
+                    }
+                    networkFrames = packetsAfter
                     if m.heathrow.sound.framesPlayed != audioFrames {
                         audioFrames = m.heathrow.sound.framesPlayed
                         audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25
@@ -433,6 +450,7 @@ struct BeigeBoxCommand {
                     // Recheck activity after execution: a transfer or drawing that started
                     // in a quiet slice must not have its CPU work skipped.
                     let resting = share > 1 && !diskWorking
+                        && ProcessInfo.processInfo.systemUptime >= ioActiveUntil
                         && m.video.drawCount &+ UInt64(m.video.rectangleCount) == work
                         && shared.inputCount == inputs && spread <= localityLimit
                         && ProcessInfo.processInfo.systemUptime >= audioActiveUntil

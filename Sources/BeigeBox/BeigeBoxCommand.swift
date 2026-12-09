@@ -257,6 +257,9 @@ struct BeigeBoxCommand {
                 var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0)
                 var audioFrames = 0, audioActiveUntil = 0.0
                 var diskCommands = UInt64(0), diskActiveUntil = 0.0
+                // The drives' command count when the machine last started, at power-on or at a
+                // restart: until it moves, the guest is still in its firmware.
+                var commandsAtStart = UInt64(0)
                 var spinning = false, spread = 0, repeats = 8
                 var wokeWorking = 0, wokeInput = 0, wokeSpread = 0
                 var deadline = ProcessInfo.processInfo.systemUptime, logged = 0
@@ -296,8 +299,9 @@ struct BeigeBoxCommand {
                     activity = work
                     inputs = shared.inputCount
                     // Firmware initialization also has narrow loops; do not treat it as
-                    // an idle desktop before the boot device has even been accessed.
-                    if turbo || deepest == 1 || commands == 0 || diskActive || started < audioActiveUntil || typed || spread > localityLimit {
+                    // an idle desktop before the boot device has even been accessed. That
+                    // holds after a restart as it does after power-on.
+                    if turbo || deepest == 1 || commands == commandsAtStart || diskActive || started < audioActiveUntil || typed || spread > localityLimit {
                         idleFrames = 0
                     } else if drew {
                         idleFrames = 0
@@ -326,6 +330,8 @@ struct BeigeBoxCommand {
                                 lastTicks = 0
                                 idleFrames = 0
                                 diskActiveUntil = 0
+                                commandsAtStart = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
+                                    &+ UInt64(m.heathrow.mesh.cdbCount)
                                 deadline = ProcessInfo.processInfo.systemUptime
                                 shared.publish(m.video.displayState(), drew: true)
                                 log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far")

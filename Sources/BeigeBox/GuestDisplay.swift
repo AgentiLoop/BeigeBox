@@ -5,7 +5,7 @@ import BeigeBoxCore
 
 /// Live guest display: runs the Machine on a background thread and presents
 /// the emulated ATI Rage CRTC image in a Metal window (nearest-neighbour,
-/// aspect-preserving). Closing the window or Command-Q stops emulation.
+/// aspect-preserving). Closing the window or Command-Q with input released stops emulation.
 ///
 /// The picture is unpacked on the GPU: the fragment shader does the colour-table lookup,
 /// the 15/16/24/32-bit unpacking and the hardware cursor for each pixel it draws. What it
@@ -223,7 +223,7 @@ final class GuestView: MTKView {
     private var modifiers: NSEvent.ModifierFlags = []
     private var held: Set<UInt8> = []
     private var tracking: NSTrackingArea?
-    private var commandKeyUps: Any?
+    private var keyboardMonitor: Any?
     private static let modifierKeys: [(NSEvent.ModifierFlags, UInt8)] = [
         (.command, 0x37), (.shift, 0x38), (.capsLock, 0x39), (.option, 0x3A), (.control, 0x36)]
 
@@ -257,25 +257,36 @@ final class GuestView: MTKView {
         if let code = guestKey(event.keyCode), held.remove(code) != nil { onKey?(code, false) }
     }
 
-    /// AppKit does not dispatch a key's release while Command is down, so the guest
-    /// would keep the letter of every Command shortcut held. This hears those releases.
+    /// Captured keys bypass host menu shortcuts, including Command-Q. Also hear
+    /// Command-key releases that AppKit does not deliver to the first responder.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let commandKeyUps { NSEvent.removeMonitor(commandKeyUps) }
-        commandKeyUps = window == nil ? nil : NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
-            MainActor.assumeIsolated {
-                if let self, event.modifierFlags.contains(.command), let window = self.window,
-                   (event.window ?? NSApp.keyWindow) === window, window.firstResponder === self {
+        if let keyboardMonitor { NSEvent.removeMonitor(keyboardMonitor) }
+        keyboardMonitor = window == nil ? nil : NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            let consumed = MainActor.assumeIsolated {
+                guard let self, let window = self.window, window.isKeyWindow,
+                      (event.window ?? NSApp.keyWindow) === window, window.firstResponder === self else { return false }
+                if self.captured {
+                    switch event.type {
+                    case .keyDown: self.keyDown(with: event)
+                    case .keyUp: self.keyUp(with: event)
+                    case .flagsChanged: self.flagsChanged(with: event)
+                    default: break
+                    }
+                    return true
+                }
+                if event.type == .keyUp && event.modifierFlags.contains(.command) {
                     self.keyUp(with: event)
                 }
+                return false
             }
-            return event
+            return consumed ? nil : event
         }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        // Command-Q remains the host's Quit shortcut; every other Command key goes to the guest.
-        guard event.modifierFlags.contains(.command), event.keyCode != 12,
+        // Command-Q quits the host only after capture has been released.
+        guard event.modifierFlags.contains(.command), captured || event.keyCode != 12,
               window?.firstResponder === self else { return false }
         keyDown(with: event)
         return true

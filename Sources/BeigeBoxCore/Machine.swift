@@ -138,16 +138,30 @@ public final class Machine {
         set { cpu.softwareDrawing = newValue }
     }
     public var softwareDrawingPatches: Int { cpu.softwareDrawingPatches }
+    public var standardDrawing = false
+    public private(set) var acceleratedSpans: UInt64 = 0
 
     /// Run up to `count` instructions; throws on emulator-level stops.
     public func run(_ count: Int, perInstruction: ((PowerPC750) -> Void)? = nil) throws {
         var remaining = count
-        while remaining > 0 && !poweredOff {            let slice = min(remaining, 64)
+        while remaining > 0 && !poweredOff {
+            let slice = min(remaining, 64)
             let startCycles = cpu.elapsedCycles
-            for _ in 0..<slice {
+            var executed = 0
+            while executed < slice {
+                if standardDrawing && perInstruction == nil {
+                    let count = QuickDrawAcceleration.run(cpu: cpu, video: video, budget: slice - executed)
+                    if count > 0 {
+                        executed += count
+                        acceleratedSpans &+= 1
+                        continue
+                    }
+                }
                 perInstruction?(cpu)
                 try cpu.step()
+                executed += 1
             }
+
             remaining -= slice
             path |= 1 << UInt64((cpu.pc >> 4) & 63)
             let cycles = cpu.elapsedCycles - startCycles

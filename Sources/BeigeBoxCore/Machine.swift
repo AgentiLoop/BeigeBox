@@ -150,11 +150,17 @@ public final class Machine {
             var executed = 0
             while executed < slice {
                 if standardDrawing && perInstruction == nil {
-                    let count = QuickDrawAcceleration.run(cpu: cpu, video: video, budget: slice - executed)
-                    if count > 0 {
-                        executed += count
-                        acceleratedSpans &+= 1
-                        continue
+                    // Reject ordinary instructions using the interpreter's current fetch page.
+                    // A cache miss still takes the full translation/signature-checked path.
+                    let cached = cpu.pc & ~0xFFF == cpu.fetchPage ? cpu.fetchBase : nil
+                    if cached == nil || (cpu.pc & 3 == 0 && UInt32(bigEndian:
+                        UnsafeRawPointer(cached! + Int(cpu.pc & 0xFFF)).load(as: UInt32.self)) == QuickDrawAcceleration.instructions[0]) {
+                        let count = QuickDrawAcceleration.run(cpu: cpu, video: video, budget: slice - executed)
+                        if count > 0 {
+                            executed += count
+                            acceleratedSpans &+= 1
+                            continue
+                        }
                     }
                 }
                 perInstruction?(cpu)

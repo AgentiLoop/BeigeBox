@@ -288,7 +288,7 @@ struct BeigeBoxCommand {
                     if turbo || deepest == 1 || commands == 0 || diskActive || started < audioActiveUntil || typed || spread > localityLimit {
                         idleFrames = 0
                     } else if drew {
-                        idleFrames = min(idleFrames, 45)
+                        idleFrames = 0
                     } else {
                         idleFrames = max(idleFrames + 1, spinning ? 61 : 0)
                     }
@@ -342,7 +342,7 @@ struct BeigeBoxCommand {
                     if resting { m.idle(frame - instructions) }
                     let elapsedGuest = m.cpu.elapsedCycles - cyclesBefore
                     guestCycles += elapsedGuest
-                    shared.publish(m.video.displayState(), drew: drew)
+                    shared.publish(m.video.displayState(), drew: m.video.drawCount &+ UInt64(m.video.rectangleCount) != work)
                     if m.heathrow.sound.framesPlayed != audioFrames {
                         audioFrames = m.heathrow.sound.framesPlayed
                         audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25

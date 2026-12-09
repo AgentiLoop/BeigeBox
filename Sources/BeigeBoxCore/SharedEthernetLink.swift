@@ -11,11 +11,13 @@ import CSlirp
 /// inside the instruction loop, as this did before, cost a tenth of the emulation thread's
 /// time in a profile of a boot.
 public final class SharedEthernetLink: EthernetLink {
-    /// libslirp, what it has for the guest, and the thread that runs it. Everything in it
-    /// is touched only with `lock` held; libslirp's callbacks run inside calls made that way.
+    /// `lock` protects libslirp and shutdown; `packetLock` protects only the two queues.
+    /// Never hold the packet lock while calling libslirp or waiting for host sockets.
     private final class Core: @unchecked Sendable {
         let lock = NSLock()
+        let packetLock = NSLock()
         var packets: [[UInt8]] = []
+        var outgoing: [[UInt8]] = []
         var sockets: [pollfd] = []
         var timers: [UnsafeMutableRawPointer: Timer] = [:]
         var stack: OpaquePointer?
@@ -37,6 +39,13 @@ public final class SharedEthernetLink: EthernetLink {
             while true {
                 lock.lock()
                 if stopping { lock.unlock(); break }
+                packetLock.lock()
+                let frames = outgoing
+                outgoing = []
+                packetLock.unlock()
+                for frame in frames {
+                    frame.withUnsafeBufferPointer { slirp_input(stack, $0.baseAddress, Int32($0.count)) }
+                }
                 let now = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
                 for timer in Array(timers.values) where timer.deadline <= now {
                     timer.deadline = .max
@@ -66,7 +75,9 @@ public final class SharedEthernetLink: EthernetLink {
                 }
                 if result > 0, waiting[0].revents != 0 {
                     var drained = [UInt8](repeating: 0, count: 64)
-                    while read(wakeRead, &drained, drained.count) > 0 {}
+                    // One drain is enough to wake us; a continuous sender must not
+                    // keep the worker here indefinitely. Remaining bytes wake the next pass.
+                    _ = read(wakeRead, &drained, drained.count)
                 }
 
                 lock.lock()
@@ -107,6 +118,7 @@ public final class SharedEthernetLink: EthernetLink {
         callbacks.initialize(to: SlirpCb())
         callbacks.pointee.send_packet = { bytes, count, opaque in
             let core = SharedEthernetLink.core(opaque)
+            core.packetLock.lock(); defer { core.packetLock.unlock() }
             if core.packets.count < 256, let bytes {
                 core.packets.append(Array(UnsafeRawBufferPointer(start: bytes, count: count)))
             }
@@ -176,18 +188,17 @@ public final class SharedEthernetLink: EthernetLink {
         callbacks.deallocate()
     }
 
-    /// Emulation thread: a frame from the guest. libslirp takes it at once; the worker is
-    /// woken to watch whatever sockets that opened.
+    /// Emulation thread: hand the frame to the worker without running libslirp here.
     public func send(_ frame: [UInt8]) {
-        core.lock.lock()
-        frame.withUnsafeBufferPointer { slirp_input(core.stack, $0.baseAddress, Int32($0.count)) }
-        core.lock.unlock()
+        core.packetLock.lock()
+        if core.outgoing.count < 256 { core.outgoing.append(frame) }
+        core.packetLock.unlock()
         core.wake()
     }
 
-    /// Emulation thread: the next frame for the guest, if one is waiting. No system call.
+    /// Emulation thread: the next frame for the guest, independent of libslirp's lock.
     public func receive() -> [UInt8]? {
-        core.lock.lock(); defer { core.lock.unlock() }
+        core.packetLock.lock(); defer { core.packetLock.unlock() }
         return core.packets.isEmpty ? nil : core.packets.removeFirst()
     }
 }

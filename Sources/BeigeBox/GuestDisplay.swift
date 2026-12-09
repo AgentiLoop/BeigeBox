@@ -39,6 +39,10 @@ final class GuestFrame: @unchecked Sendable {
     private var capture: (@Sendable (DisplayState) -> Bool)?
     /// Emulation thread only: a picture that moved has still to be captured.
     private var uncaptured = false
+    /// Emulation thread only: keeps a redraw the guest has not finished out of the window
+    /// (`FrameHold`), and how many pictures were captured for it.
+    var hold = FrameHold(longest: 0.1)
+    private(set) var captured: UInt64 = 0
 
     func captures(with capture: @escaping @Sendable (DisplayState) -> Bool) {
         lock.lock(); self.capture = capture; lock.unlock()
@@ -47,15 +51,20 @@ final class GuestFrame: @unchecked Sendable {
     /// Emulation thread, once a guest frame. A picture that moved is captured here, between
     /// the guest's writes, before the window is told of it; one that could not be captured
     /// (no window yet, or every frame still with the GPU) is tried again at the next call.
-    func publish(_ s: DisplayState?, drew: Bool) {
+    /// So is one the guest was still `drawing` when the frame ended: the window keeps the
+    /// last picture until the redraw is finished, or has been held for as long as `hold` lets it.
+    func publish(_ s: DisplayState?, drew: Bool, drawing: Bool = false) {
         lock.lock()
         let moved = drew || uncaptured || s != state
         let capture = self.capture
         lock.unlock()
         guard moved else { return }
         if let s {
-            uncaptured = capture?(s) != true
-            if uncaptured { return }
+            uncaptured = true
+            guard hold.takes(drawing: drawing, now: ProcessInfo.processInfo.systemUptime),
+                  capture?(s) == true else { return }
+            uncaptured = false
+            captured &+= 1
         }
         lock.lock()
         state = s

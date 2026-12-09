@@ -250,6 +250,10 @@ struct BeigeBoxCommand {
                 let turbo = ProcessInfo.processInfo.environment["BEIGEBOX_TURBO"] == "1"
                 let deepest = max(1, min(60, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE"] ?? "") ?? 48))
                 let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
+                // BEIGEBOX_HOLD=milliseconds: how long the window keeps its last picture while
+                // the guest is in the middle of a redraw (FrameHold). 0 shows every frame.
+                let holdMilliseconds = max(0, min(1000, Int(ProcessInfo.processInfo.environment["BEIGEBOX_HOLD"] ?? "") ?? 100))
+                shared.hold = FrameHold(longest: Double(holdMilliseconds) / 1000)
                 var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0)
                 var audioFrames = 0, audioActiveUntil = 0.0
                 var diskCommands = UInt64(0), diskActiveUntil = 0.0
@@ -261,14 +265,16 @@ struct BeigeBoxCommand {
                 var guestCycles = UInt64(0)
                 // A run of passes in which the guest drew, ended by three passes in which it
                 // did not. One that lasts several frames is a redraw the window shows in
-                // progress, so it is reported with what it was made of.
+                // progress, so it is reported with what it was made of and with how many
+                // pictures of it the window was given.
                 var burst = (passes: 0, fromCycles: UInt64(0), toCycles: UInt64(0), fromHost: 0.0, toHost: 0.0,
-                             writes: UInt64(0), rectangles: 0, slowest: 0.0), quiet = 0
+                             writes: UInt64(0), rectangles: 0, slowest: 0.0, shownFrom: UInt64(0)), quiet = 0
                 let pacingFrom = ProcessInfo.processInfo.systemUptime
                 log("START live display, budget \(budget) instructions, "
                     + (turbo ? "UNTHROTTLED: no real-time target (BEIGEBOX_TURBO)"
                              : "real-time target: guest-time deadline pacing at \(Int(rate)) cycles/sec")
-                    + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)"))
+                    + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)")
+                    + (holdMilliseconds == 0 ? ", every frame shown" : ", unfinished redraws held up to \(holdMilliseconds) ms"))
                 while done < budget && !shared.stop {
                     let started = ProcessInfo.processInfo.systemUptime
                     var cyclesBefore = m.cpu.elapsedCycles
@@ -305,10 +311,14 @@ struct BeigeBoxCommand {
                     var page = m.cpu.pc & ~0xFFF
                     var narrowest = 64
                     var paths = Set<UInt64>()
+                    // What had been drawn before the last eighth of the pass: a guest that drew
+                    // during it is taken to be in the middle of a redraw when the pass ends.
+                    var workBeforeLastPart = work
                     do {
                         for part in 0..<8 {
                             m.bus.forgetWrittenPages()
                             m.forgetPath()
+                            if part == 7 { workBeforeLastPart = m.video.drawCount &+ UInt64(m.video.rectangleCount) }
                             try m.run(instructions / 8 + (part == 0 ? instructions % 8 : 0))
                             if m.resetCount != resets {
                                 resets = m.resetCount
@@ -353,7 +363,10 @@ struct BeigeBoxCommand {
                     let wrote = m.video.drawCount >= writesBefore ? m.video.drawCount - writesBefore : 0
                     let rectangles = max(0, m.video.rectangleCount - rectanglesBefore)
                     if wrote > 0 || rectangles > 0 {
-                        if burst.passes == 0 { burst.fromCycles = guestCycles - elapsedGuest; burst.fromHost = started }
+                        if burst.passes == 0 {
+                            burst.fromCycles = guestCycles - elapsedGuest; burst.fromHost = started
+                            burst.shownFrom = shared.captured
+                        }
                         burst.passes += 1; burst.toCycles = guestCycles; burst.toHost = started + hostPass
                         burst.writes += wrote; burst.rectangles += rectangles
                         burst.slowest = max(burst.slowest, hostPass)
@@ -363,13 +376,15 @@ struct BeigeBoxCommand {
                         if quiet == 3 {
                             let frames = Double(burst.toCycles - burst.fromCycles) / Double(frame)
                             if frames >= 6 {
-                                log(String(format: "DRAW: %.0f frames of guest time (%.2f s host), drawing in %d passes: %llu framebuffer writes, %d engine rectangles, slowest pass %.1f ms host",
-                                           frames, burst.toHost - burst.fromHost, burst.passes, burst.writes, burst.rectangles, burst.slowest * 1000))
+                                log(String(format: "DRAW: %.0f frames of guest time (%.2f s host), drawing in %d passes, shown in %llu pictures: %llu framebuffer writes, %d engine rectangles, slowest pass %.1f ms host",
+                                           frames, burst.toHost - burst.fromHost, burst.passes, shared.captured &- burst.shownFrom,
+                                           burst.writes, burst.rectangles, burst.slowest * 1000))
                             }
-                            burst = (0, 0, 0, 0, 0, 0, 0, 0)
+                            burst = (0, 0, 0, 0, 0, 0, 0, 0, 0)
                         }
                     }
-                    shared.publish(m.video.displayState(), drew: m.video.drawCount &+ UInt64(m.video.rectangleCount) != work)
+                    let workAfter = m.video.drawCount &+ UInt64(m.video.rectangleCount)
+                    shared.publish(m.video.displayState(), drew: workAfter != work, drawing: workAfter != workBeforeLastPart)
                     if m.heathrow.sound.framesPlayed != audioFrames {
                         audioFrames = m.heathrow.sound.framesPlayed
                         audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25

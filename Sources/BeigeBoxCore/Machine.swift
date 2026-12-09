@@ -144,7 +144,7 @@ public final class Machine {
             if softwareDrawing {
                 if drawingScanCountdown <= 0 {
                     softwareDrawingPatches += SoftwareDrawingPatch.patch(ram: bus.ramPointer, size: bus.ramSize)
-                    drawingScanCountdown = 400_000
+                    drawingScanCountdown = 4_000_000
                 }
                 drawingScanCountdown -= min(remaining, 64)
             }

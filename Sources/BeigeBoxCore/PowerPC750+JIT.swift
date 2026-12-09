@@ -16,9 +16,10 @@ import Darwin
 //   and a block has its own address compiled in), and its words are compared with memory
 //   every time before it runs, so code the guest rewrote is simply compiled again. A store
 //   into the block that is running ends it at once.
-// - A block runs only when the interpreter would have run all of it without interruption:
-//   no interrupt deliverable now, the decrementer not about to cross zero with interrupts
-//   on, and enough of the machine's 64-instruction slice left.
+// - A block runs only when the interpreter would have run it without interruption: no
+//   interrupt deliverable now and the decrementer not about to cross zero with interrupts
+//   on. When the machine's 64-instruction slice has room for only part of it, a second
+//   version of the block is used that counts and stops after exactly that many.
 // - Guest time is added once, after the block, for the instructions it completed. Anything
 //   that could observe time from inside (a device access, mftb) first brings time up to the
 //   instruction that is asking.
@@ -110,9 +111,10 @@ private let jitExecuteEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UI
     try? cpu.execute(instruction) // only instructions that cannot throw are compiled this way
 }
 private let jitTimeBaseEntry: @convention(c) (UnsafeMutableRawPointer, UInt32) -> UInt32 = { raw, index in
+    // Bit 16 of `index` asks for the upper half (mftbu).
     let cpu = processor(raw)
-    cpu.jitSync(Int(index) + 1)
-    return UInt32(truncatingIfNeeded: cpu.timeBase)
+    cpu.jitSync(Int(index & 0xFFFF) + 1)
+    return UInt32(truncatingIfNeeded: index & 0x1_0000 != 0 ? cpu.timeBase >> 32 : cpu.timeBase)
 }
 
 extension PowerPC750 {
@@ -145,8 +147,18 @@ extension PowerPC750 {
     @inline(__always)
     func runCompiled(limit: Int) -> Int {
         let pc = self.pc
-        guard let jit, pc & ~0xFFF == fetchPage, let base = fetchBase, pc & 3 == 0 else { return 0 }
-        return jit.run(self, host: base + Int(pc & 0xFFF), pc: pc, limit: limit)
+        guard let jit, pc & 3 == 0 else { return 0 }
+        if pc & ~0xFFF != fetchPage || fetchBase == nil {
+            // Find the page as the interpreter's fetch would, without running anything. A
+            // fetch that faults is left for the interpreter to take; and when an interrupt
+            // is about to be taken instead, nothing is fetched at all, so nothing is here.
+            if msr & Self.msrEE != 0 && (externalInterrupt || decrementerPending) { return 0 }
+            guard let physical = try? translate(pc, kind: .fetch),
+                  let pointer = bus.memoryPointer(physical & ~0xFFF, 0x1000) else { return 0 }
+            fetchPage = pc & ~0xFFF
+            fetchBase = pointer
+        }
+        return jit.run(self, host: fetchBase! + Int(pc & 0xFFF), pc: pc, limit: limit)
     }
 
     /// Guest time is brought up to the first `count` instructions of the running block.
@@ -211,7 +223,7 @@ extension PowerPC750 {
 
 /// The compiled blocks of one processor and the memory they live in.
 final class JITEngine {
-    static let slots = 1 << 17, maxBlock = 16
+    static let slotBits: UInt = 20, slots = 1 << 20, maxBlock = 16
     /// Offsets into `PowerPC750.state`, in bytes, as compiled code addresses them.
     static let pcOffset = PowerPC750.pcSlot * 4, crOffset = PowerPC750.crSlot * 4, xerOffset = PowerPC750.xerSlot * 4
     static let lrOffset = PowerPC750.lrSlot * 4, ctrOffset = PowerPC750.ctrSlot * 4
@@ -220,33 +232,35 @@ final class JITEngine {
     static let loadHelper = helperSlot * 4, storeHelper = loadHelper + 8, executeHelper = loadHelper + 16, timeBaseHelper = loadHelper + 24
 
     // One slot per block, found by the host address of its first instruction and the guest
-    // address it runs at: those two, where its code is (0: nothing here can be compiled),
-    // how many instructions it covers and the words it was compiled from.
-    private let keys: UnsafeMutablePointer<UInt>
-    private let pcs: UnsafeMutablePointer<UInt32>
-    private let codes: UnsafeMutablePointer<UInt>
-    private let counts: UnsafeMutablePointer<UInt8>
-    private let words: UnsafeMutablePointer<UInt32>
+    // address it runs at: those two, the first word it was compiled from, how many
+    // instructions it covers (0: nothing here can be compiled), where its code is — the
+    // words it was compiled from lie just before it — and where the version that counts
+    // is, once one was needed.
+    // They are kept together so that finding a block touches one place in memory.
+    private struct Slot {
+        var key: UInt = 0, code: UInt = 0, counted: UInt = 0
+        var pc: UInt32 = 0, first: UInt32 = 0
+        var count: UInt8 = 0
+    }
+    private let table: UnsafeMutablePointer<Slot>
     private let buffer: UnsafeMutableRawPointer
     private let capacity = 96 << 20
     private var used = 0
-    private(set) var compiled = 0
+    private(set) var compiled = 0, resets = 0
     private(set) var runs: UInt64 = 0, instructions: UInt64 = 0
 
     init?() {
         guard let memory = mmap(nil, capacity, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0),
               memory != MAP_FAILED else { return nil }
         buffer = memory
-        keys = .allocate(capacity: Self.slots); keys.initialize(repeating: 0, count: Self.slots)
-        pcs = .allocate(capacity: Self.slots); pcs.initialize(repeating: 0, count: Self.slots)
-        codes = .allocate(capacity: Self.slots); codes.initialize(repeating: 0, count: Self.slots)
-        counts = .allocate(capacity: Self.slots); counts.initialize(repeating: 0, count: Self.slots)
-        words = .allocate(capacity: Self.slots * Self.maxBlock); words.initialize(repeating: 0, count: Self.slots * Self.maxBlock)
+        // Zeroed by the system and not touched until used.
+        guard let slots = calloc(Self.slots, MemoryLayout<Slot>.stride) else { munmap(memory, capacity); return nil }
+        table = slots.bindMemory(to: Slot.self, capacity: Self.slots)
     }
 
     deinit {
         munmap(buffer, capacity)
-        keys.deallocate(); pcs.deallocate(); codes.deallocate(); counts.deallocate(); words.deallocate()
+        free(table)
     }
 
     @inline(__always) private static func word(_ host: UnsafeMutablePointer<UInt8>, _ index: Int) -> UInt32 {
@@ -261,26 +275,36 @@ final class JITEngine {
         }
         if msr & PowerPC750.msrLE != 0 { return 0 }
         let key = UInt(bitPattern: host)
-        let slot = Int(((key >> 2) ^ UInt(pc >> 12) &* 0x9E37_79B1) & UInt(Self.slots - 1))
-        let stored = words + slot * Self.maxBlock
-        if keys[slot] != key || pcs[slot] != pc || stored[0] != Self.word(host, 0) {
-            // Compile only when a whole block could then run: the tail of a slice would
-            // otherwise compile a block for every address it steps through.
-            guard limit >= Self.maxBlock else { return 0 }
-            compile(slot: slot, host: host, pc: pc)
+        let hash = (key >> 2) &* 0x9E37_79B9_7F4A_7C15 ^ UInt(pc >> 12) &* 0xC2B2_AE3D_27D4_EB4F
+        let found = table + Int(hash >> (64 - Self.slotBits))
+        if found.pointee.key != key || found.pointee.pc != pc || found.pointee.first != Self.word(host, 0) {
+            compile(found, host: host, pc: pc)
         }
-        let count = Int(counts[slot])
-        guard count > 0, count <= limit else { return 0 }
+        let count = Int(found.pointee.count)
+        guard count > 0 else { return 0 }
+        let stored = UnsafePointer<UInt32>(bitPattern: found.pointee.code - UInt(count * 4))!
         var index = 1
         while index < count {
-            if stored[index] != Self.word(host, index) { keys[slot] = 0; return 0 } // rewritten: compile again next time
+            if stored[index] != Self.word(host, index) { found.pointee.key = 0; return 0 } // rewritten: compile again next time
             index += 1
+        }
+        var entry = found.pointee.code
+        if count > limit {
+            // The slice ends inside the block: the version that stops after `limit`.
+            if found.pointee.counted == 0 {
+                let code = assemble(host: host, pc: pc, most: count, counting: true).code
+                let installed = install(code, words: [])
+                // Making room may have forgotten every block, this one among them.
+                guard found.pointee.key == key else { return 0 }
+                found.pointee.counted = installed
+            }
+            entry = found.pointee.counted
         }
         cpu.jitSynced = 0
         cpu.jitCodeLow = host
         cpu.jitCodeHigh = host + count * 4
-        let block = unsafeBitCast(codes[slot], to: (@convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutableRawPointer) -> UInt32).self)
-        let done = Int(block(cpu.state, Unmanaged.passUnretained(cpu).toOpaque()))
+        let block = unsafeBitCast(entry, to: (@convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutableRawPointer, UInt32) -> UInt32).self)
+        let done = Int(block(cpu.state, Unmanaged.passUnretained(cpu).toOpaque(), UInt32(limit)))
         if done > cpu.jitSynced { cpu.skipTime(done - cpu.jitSynced) }
         // A stop was met in instruction `done`: the interpreter would have counted the
         // attempt and its cycle (which the device access already brought time up to).
@@ -300,37 +324,51 @@ final class JITEngine {
         let update: Int?
     }
 
-    private func compile(slot: Int, host: UnsafeMutablePointer<UInt8>, pc: UInt32) {
+    private func compile(_ slot: UnsafeMutablePointer<Slot>, host: UnsafeMutablePointer<UInt8>, pc: UInt32) {
+        let most = min(Self.maxBlock, (0x1000 - Int(pc & 0xFFF)) / 4)
+        let block = assemble(host: host, pc: pc, most: most, counting: false)
+        let code = block.words.isEmpty ? 0 : install(block.code, words: block.words)
+        slot.pointee = Slot(key: UInt(bitPattern: host), code: code, counted: 0, pc: pc, first: Self.word(host, 0),
+                            count: UInt8(block.words.count))
+        if code != 0 { compiled += 1 }
+    }
+
+    /// Code for the block at `host`, of `most` instructions at most, and the words it was
+    /// made from (none: the first instruction is not one that is compiled). `counting`
+    /// makes the version that takes a limit and stops after that many instructions.
+    private func assemble(host: UnsafeMutablePointer<UInt8>, pc: UInt32, most: Int, counting: Bool) -> (code: [UInt32], words: [UInt32]) {
         var a = ARM64Assembler()
         var stubs: [Stub] = []
+        var words: [UInt32] = []
+        var limits: [(label: Int, index: Int, pc: UInt32)] = []
         let leave = a.label()
         // x19 = the register block, x20 = the processor, x21 = an effective address kept
-        // across a helper call.
+        // across a helper call, w22 = the limit.
         a.emit(0xA9BF_7BFD) // stp x29, x30, [sp, #-16]!
         a.emit(0xA9BF_53F3) // stp x19, x20, [sp, #-16]!
         a.emit(0xA9BF_5BF5) // stp x21, x22, [sp, #-16]!
         a.movX(19, 0)
         a.movX(20, 1)
-        let stored = words + slot * Self.maxBlock
-        let most = min(Self.maxBlock, (0x1000 - Int(pc & 0xFFF)) / 4)
-        var count = 0, address = pc, ended = false
-        while count < most && !ended {
-            let instruction = Self.word(host, count)
-            guard let goesOn = emit(instruction, index: count, pc: address, &a, &stubs, leave) else { break }
-            stored[count] = instruction
-            count += 1
+        if counting { a.movReg(22, 2) }
+        var address = pc, ended = false
+        while words.count < most && !ended {
+            let instruction = Self.word(host, words.count)
+            if counting && !words.isEmpty {
+                limits.append((a.label(), words.count, address))
+                a.cmpImm(22, UInt32(words.count))
+                a.bCond(ARM64Assembler.eq, limits[limits.count - 1].label)
+            }
+            guard let goesOn = emit(instruction, index: words.count, pc: address, &a, &stubs, leave) else { break }
+            words.append(instruction)
             address &+= 4
             ended = !goesOn
         }
-        keys[slot] = UInt(bitPattern: host)
-        pcs[slot] = pc
-        counts[slot] = UInt8(count)
-        guard count > 0 else {
-            stored[0] = Self.word(host, 0)
-            codes[slot] = 0
-            return
+        guard !words.isEmpty else { return ([], []) }
+        if !ended { leaveBlock(&a, count: words.count, pc: address, leave) }
+        for limit in limits {
+            a.bind(limit.label)
+            leaveBlock(&a, count: limit.index, pc: limit.pc, leave)
         }
-        if !ended { leaveBlock(&a, count: count, pc: address, leave) }
         for stub in stubs {
             a.bind(stub.label)
             if let update = stub.update {
@@ -352,22 +390,26 @@ final class JITEngine {
         a.emit(0xA8C1_7BFD) // ldp x29, x30, [sp], #16
         a.emit(0xD65F_03C0) // ret
         a.resolve()
+        return (a.code, words)
+    }
 
-        let bytes = a.code.count * 4
+    /// Put `words` and then `code` into executable memory; the result is where the code is.
+    private func install(_ code: [UInt32], words: [UInt32]) -> UInt {
+        let bytes = (words.count + code.count) * 4
         if used + bytes > capacity {
             // Full: forget every block and start again.
-            keys.update(repeating: 0, count: Self.slots)
+            memset(table, 0, Self.slots * MemoryLayout<Slot>.stride)
             used = 0
-            keys[slot] = UInt(bitPattern: host)
+            resets += 1
         }
         let target = buffer + used
         pthread_jit_write_protect_np(0)
-        a.code.withUnsafeBytes { target.copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+        words.withUnsafeBytes { if let base = $0.baseAddress { target.copyMemory(from: base, byteCount: words.count * 4) } }
+        code.withUnsafeBytes { (target + words.count * 4).copyMemory(from: $0.baseAddress!, byteCount: code.count * 4) }
         pthread_jit_write_protect_np(1)
         sys_icache_invalidate(target, bytes)
-        codes[slot] = UInt(bitPattern: target)
         used += bytes
-        compiled += 1
+        return UInt(bitPattern: target) + UInt(words.count * 4)
     }
 
     /// Set the pc, report `count` instructions completed and return.
@@ -426,7 +468,7 @@ final class JITEngine {
 
     /// A load of `width` bytes at the address in w21 into register `d`.
     private func load(_ a: inout ARM64Assembler, _ stubs: inout [Stub], index: Int, pc: UInt32,
-                      width: UInt32, signed: Bool, d: Int, update: Int?) {
+                      width: UInt32, signed: Bool, d: Int, update: Int?, reversed: Bool = false) {
         let stub = Stub(label: a.label(), index: index, pc: pc, update: nil)
         stubs.append(stub)
         a.movX(0, 20)
@@ -436,6 +478,7 @@ final class JITEngine {
         a.blr(16)
         a.tbnz(0, 32, stub.label)
         if signed { a.sxth(0, 0) }
+        if reversed { a.emit(0x5AC0_0800) } // rev w0, w0
         a.str(0, 19, d * 4)
         if let update { a.str(21, 19, update * 4) }
     }
@@ -573,9 +616,9 @@ final class JITEngine {
                 a.ldr(8, 19, spr == 8 ? Self.lrOffset : Self.ctrOffset)
                 a.str(8, 19, d * 4)
                 return true
-            case 371 where spr == 268: // mftb
+            case 371 where spr == 268 || spr == 269: // mftb, mftbu
                 a.movX(0, 20)
-                a.movImm(1, UInt32(index))
+                a.movImm(1, UInt32(index) | (spr == 269 ? 0x1_0000 : 0))
                 a.ldrX(16, 19, Self.timeBaseHelper)
                 a.blr(16)
                 a.str(0, 19, d * 4)
@@ -605,6 +648,11 @@ final class JITEngine {
                 if ra != 0 { a.ldr(8, 19, ra * 4); a.addReg(21, 21, 8) }
                 load(&a, &stubs, index: index, pc: pc, width: xo < 64 ? 4 : xo < 128 ? 1 : 2, signed: xo >= 343,
                      d: d, update: update ? ra : nil)
+                return true
+            case 534: // lwbrx
+                a.ldr(21, 19, rb * 4)
+                if ra != 0 { a.ldr(8, 19, ra * 4); a.addReg(21, 21, 8) }
+                load(&a, &stubs, index: index, pc: pc, width: 4, signed: false, d: d, update: nil, reversed: true)
                 return true
             case 151, 183, 215, 247, 407, 439: // stwx, stbx, sthx and their update forms
                 let update = xo & 32 != 0

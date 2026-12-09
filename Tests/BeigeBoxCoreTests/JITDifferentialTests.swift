@@ -23,7 +23,8 @@ final class JITDifferentialTests: XCTestCase {
         mutating func any() -> UInt32 { UInt32(below(28)) }
     }
 
-    private static let programAt: UInt32 = 0x2000
+    /// Near the end of a page, so that every program runs on into the next one.
+    private static let programAt: UInt32 = 0x2E00
     private static let ramSize = 1 << 20
 
     private func d(_ op: UInt32, _ rd: UInt32, _ ra: UInt32, _ imm: Int) -> UInt32 {
@@ -62,7 +63,7 @@ final class JITDifferentialTests: XCTestCase {
                 code.append(d([33, 35, 41, 43][random.below(4)], t, base, random.below(128) - 64))
             case 12, 13, 14: code.append(d([36, 38, 44][random.below(3)], s, base, random.below(0x1000) - 0x800))  // stw, stb, sth
             case 15: code.append(d([37, 39, 45][random.below(3)], s, base, random.below(128) - 64))                 // stwu, stbu, sthu
-            case 16, 17: code.append(x(t, base, 3, [23, 87, 279, 343][random.below(4)]))                             // lwzx, lbzx, lhzx, lhax
+            case 16, 17: code.append(x(t, base, 3, [23, 87, 279, 343, 534][random.below(5)]))                        // lwzx, lbzx, lhzx, lhax, lwbrx
             case 18: code.append(x(s, base, 3, [151, 215, 407][random.below(3)]))                                    // stwx, stbx, sthx
             case 19: code.append(x(t, base, 3, [55, 119, 311, 375][random.below(4)]))                                // lwzux and the others
             case 20: code.append(x(s, base, 3, [183, 247, 439][random.below(3)]))                                    // stwux and the others
@@ -79,7 +80,7 @@ final class JITDifferentialTests: XCTestCase {
                             | UInt32(random.below(32)) << 11 | [33, 129, 193, 225, 257, 289, 417, 449][random.below(8)] << 1)
             case 28: code.append(spr(339, t, [1, 8, 9][random.below(3)]))  // mfxer, mflr, mfctr
             case 29: code.append(spr(467, s, [1, 8, 9][random.below(3)]))  // mtxer, mtlr, mtctr
-            case 30: code.append(spr(371, t, 268))                         // mftb
+            case 30: code.append(spr(371, t, random.below(4) == 0 ? 269 : 268)) // mftb, mftbu
             case 31: code.append(31 << 26 | UInt32(random.below(8)) << 23 | 512 << 1) // mcrxr
             case 32, 33: // a conditional branch over the next instruction, counting or not
                 code.append(16 << 26 | [12, 4, 20, 16, 18, 8, 0, 10][random.below(8)] << 21 | UInt32(random.below(32)) << 16 | 8)

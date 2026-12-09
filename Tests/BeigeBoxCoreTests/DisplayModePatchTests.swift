@@ -117,13 +117,13 @@ final class DisplayModePatchTests: XCTestCase {
             let clock = Double(field(ram, at + 22) * field(ram, at + 30) * 60) / 10_000
             XCTAssertEqual(Double(field(ram, at + 18)), clock, accuracy: clock / 1000)
         }
-        // 1920×1200 would need 8.8 MiB in millions, more than the processor can address, so
-        // its clock is past the driver's limit for four bytes a pixel and within it for two;
-        // 1920×1080 (7.9 MiB) is within the limit for four.
-        let wide = 0x2000 + 7 * 36, full = 0x2000 + 6 * 36
+        // Every wide size is within the driver's limit for four bytes a pixel, 1920×1200
+        // (8.8 MiB in millions of colours, held by the card's 16 MiB) included.
+        for k in 4..<8 {
+            XCTAssertGreaterThanOrEqual(Int(VideoMemoryPatch.bandwidth) / field(ram, 0x2000 + k * 36 + 18), 4)
+        }
         XCTAssertGreaterThan(1920 * 1200 * 4, 8 << 20)
-        XCTAssertEqual(Int(VideoMemoryPatch.bandwidth) / field(ram, wide + 18), 3)
-        XCTAssertGreaterThanOrEqual(Int(VideoMemoryPatch.bandwidth) / field(ram, full + 18), 4)
+        XCTAssertLessThanOrEqual(1920 * 1200 * 4 + 0x2000, ATIRage.vramSize)
         XCTAssertEqual(DisplayModePatch.patch(ram: ram, size: size, modes: DisplayModePatch.xhd), [])
     }
 }

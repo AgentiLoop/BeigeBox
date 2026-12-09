@@ -167,6 +167,59 @@ final class ATIDisplayTests: XCTestCase {
         XCTAssertEqual(Array(frame.pixels[last..<(last + 3)]), [0x44, 0x55, 0x66])
     }
 
+    /// The processor's way to a picture longer than 8 MiB, as Mac OS uses it at 1920×1200 in
+    /// millions of colours: the big-endian view runs on through where its register blocks
+    /// would be and past the end of the 16 MiB BAR.
+    func testBigEndianViewReachesAllOfALongPicture() throws {
+        try programCRTC(width: 1920, height: 1200, depthCode: 6) // 32 bits per pixel
+        try set(0x14, 240 << 22 | 0x400)                         // screen at 0x2000, as the driver puts it
+        let screen = 0x2000, view: UInt32 = 0x8180_0000
+        // Row 1091 lies where the register blocks would be: it is picture, and CRTC_H_TOTAL_DISP,
+        // which a register write at that address would have changed, is not touched.
+        let behind = 0x7F_FC00
+        try video.memoryWrite(view + UInt32(behind), width: 4, value: 0x0011_2233)
+        XCTAssertEqual((0..<4).map { video.vram[behind + $0] }, [0x33, 0x22, 0x11, 0x00])
+        XCTAssertEqual(try video.memoryRead(view + UInt32(behind), width: 4), 0x0011_2233)
+        XCTAssertEqual(video.displayWidth, 1920)
+        // The last pixel is past 8 MiB of video memory and past the BAR's 16 MiB.
+        let last = screen + 1199 * 1920 * 4 + 1919 * 4
+        XCTAssertGreaterThan(view + UInt32(last), 0x8200_0000)
+        XCTAssertTrue(video.decodes(view + UInt32(last)))
+        XCTAssertFalse(video.decodes(0x8300_0000))
+        try video.memoryWrite(view + UInt32(last), width: 4, value: 0x0044_5566)
+        XCTAssertEqual((0..<4).map { video.vram[last + $0] }, [0x66, 0x55, 0x44, 0x00])
+        let frame = try XCTUnwrap(video.snapshot())
+        let pixel = (1199 * 1920 + 1919) * 4
+        XCTAssertEqual(Array(frame.pixels[pixel..<(pixel + 3)]), [0x66, 0x55, 0x44])
+        // Host data still reaches the engine through that block while a transfer is under way,
+        // with the words that pad it to a block of sixteen, and is picture again afterwards.
+        try set(0x100, 240 << 22 | 0x400); try set(0x2D0, 0x0006_0606); try set(0x2C8, .max)
+        try set(0x2A8, 1919 << 16); try set(0x2B4, 1199 << 16)
+        try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x200); try set(0x330, 3); try set(0x240, 2)
+        try set(0x10C, 0); try set(0x118, 1 << 16 | 1)            // one pixel at (0, 0)
+        let hostData = view + 0x7F_FE00
+        for k in 0..<16 { video.vram[0x7F_FE00 + k] = 0xEE }
+        try video.memoryWrite(hostData, width: 4, value: 0x00AA_BBCC)
+        XCTAssertNil(video.hostTransfer)
+        XCTAssertEqual((0..<3).map { video.vram[screen + $0] }, [0xCC, 0xBB, 0xAA])
+        try video.memoryWrite(hostData + 4, width: 4, value: 0x7777_7777) // padding
+        XCTAssertEqual((0..<16).map { video.vram[0x7F_FE00 + $0] }, [UInt8](repeating: 0xEE, count: 16))
+        try video.memoryWrite(hostData + 12, width: 4, value: 0x0001_0203) // a pixel of row 1091
+        XCTAssertEqual((12..<16).map { video.vram[0x7F_FE00 + $0] }, [0x03, 0x02, 0x01, 0x00])
+        try video.memoryWrite(hostData, width: 4, value: 0x0004_0506)
+        XCTAssertEqual((0..<4).map { video.vram[0x7F_FE00 + $0] }, [0x06, 0x05, 0x04, 0x00])
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
+
+    /// A picture that fits below the register blocks leaves them where they were in both
+    /// halves of the aperture.
+    func testRegisterBlocksStayInBothHalvesForAPictureThatFits() throws {
+        try programCRTC(width: 1920, height: 1080, depthCode: 6)
+        try video.memoryWrite(0x81FF_FC00 + 0x2C4, width: 4, value: 0x1234_5678) // DP_FRGD_CLR, big-endian half
+        XCTAssertEqual(try video.memoryRead(0x817F_FC00 + 0x2C4, width: 4), UInt32(0x1234_5678).byteSwapped)
+        XCTAssertEqual(video.vram[0x7F_FC00 + 0x2C4], 0)
+    }
+
     /// 1600×1200 in millions of colours needs 7.3 MiB and 1920×1080 needs 7.9 MiB: both fit
     /// in the first 8 MiB, the part of the card's 16 MiB that an aperture half addresses.
     func testDeepestModesFitInVideoMemory() throws {

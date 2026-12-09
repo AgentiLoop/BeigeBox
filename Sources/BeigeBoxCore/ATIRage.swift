@@ -10,6 +10,23 @@ import Foundation
 /// the frame buffer starts at 0 and the 1 KiB register block sits in the last
 /// 1 KiB. Registers are little-endian; byte k of register r is at r*4+k.
 /// VRAM is stored in chip (little-endian) byte order.
+///
+/// Past 8 MiB of video memory the layout is this model's own (the reference stops at a 2×8 MiB
+/// aperture and does not say where a 16 MiB card shows the rest). The Mac OS driver takes the
+/// big-endian half as the start of one linear frame buffer: asked for a picture of 8.8 MiB
+/// (1920×1200 in millions of colours) it writes straight on through that half's register
+/// blocks and past the end of the BAR (trace of 2026-12-09: a write at aperture + 16 MiB). So:
+/// - the big-endian view goes on for all 16 MiB of video memory, which takes it 8 MiB past
+///   the end of the 16 MiB BAR, and the card answers there (`decodedSize`). A PCI card may
+///   not answer outside its BARs; nothing else is assigned there in this machine. A 32 MiB
+///   BAR was tried instead and is not used: with it Monitors & Sound grew a Geometry tab and
+///   a Contrast and Brightness panel on every display, for a reason that was not found.
+/// - while the CRTC's picture is long enough to cover them (`pictureCoversRegisterBlocks`),
+///   the big-endian half's register blocks are picture instead. The one use the driver makes
+///   of that block is host data, so a HOST_DATA write is still taken by the engine while a
+///   host transfer is under way, and so are the words that pad the transfer's last block
+///   of sixteen (`hostDataTail`). Shorter pictures leave the blocks exactly as they were.
+/// - DST_OFF_PITCH and SRC_OFF_PITCH take bit 20 into their offset (`offsetMask`).
 /// The auxiliary aperture holds block 1 at offset 0 and block 0 (the register
 /// block) at offset 0x400, with the upper 2 KiB reserved, and maps no frame
 /// buffer (3D RAGE LT PRO Register Reference, section 5.1). A driver that maps
@@ -21,15 +38,12 @@ import Foundation
 /// The drawing engine (rectangle fills and blits) is in ATIRage+Engine.swift.
 public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     /// 16 MiB, the largest size MEM_CNTL's MEM_SIZE field encodes (15: 3D RAGE LT PRO Register
-    /// Reference, MEM_CNTL) and deliberately more than the board's 6 MiB maximum. Each half of
-    /// the aperture addresses the first 8 MiB less the 2 KiB hidden behind the register blocks;
-    /// the second 8 MiB has no aperture address (model choice: the reference does not say where
-    /// a 16 MiB card shows it) and is reached by the drawing engine and the CRTC, whose offsets
-    /// start in the first 8 MiB and whose surfaces may run past it. The Mac OS ROM's driver
-    /// does not take the size from MEM_CNTL: it tests the sizes in its own tables, which end at
-    /// 8 MiB, through the aperture. `VideoMemoryPatch` gives the last entry of those tables, in
-    /// guest RAM, this size; the driver then tests 8 KiB below the top of the aperture, which
-    /// here is the same memory as 8 KiB below 8 MiB, and records 16 MiB (traces of 2026-12-09).
+    /// Reference, MEM_CNTL) and deliberately more than the board's 6 MiB maximum. The Mac OS
+    /// ROM's driver does not take the size from MEM_CNTL: it tests the sizes in its own tables,
+    /// which end at 8 MiB, through the aperture. `VideoMemoryPatch` gives the last entry of
+    /// those tables, in guest RAM, this size; the driver then tests 8 KiB below the top of the
+    /// aperture, which is the same memory as 8 KiB below 8 MiB, and records 16 MiB (traces of
+    /// 2026-12-09). How the processor reaches the second 8 MiB is in the type's description.
     public static let vramSize = 16 * 1024 * 1024
     /// Page-aligned, so that Metal can map it as a buffer the GPU reads the picture from
     /// without the processor copying or converting anything (GuestDisplay.swift).
@@ -48,6 +62,10 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     /// BAR2: base of the 4 KiB auxiliary register aperture, zero until firmware assigns it.
     public private(set) var registerBase: UInt32 = 0
     public static let registerApertureSize: UInt32 = 0x1000
+    /// BAR0: the 16 MiB frame-buffer aperture, and how far past its base the card answers
+    /// (see the type's description for both).
+    public static let apertureSize: UInt32 = 0x0100_0000
+    static let decodedSize: UInt32 = 0x0200_0000
     public private(set) var command: UInt16 = 0
     public private(set) var romBase: UInt32 = 0
     /// Expansion ROM holding an original minimal FCode program (IEEE 1275 PCI
@@ -82,7 +100,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         // buffer). The I/O BAR is left unpublished so that BAR0 stays the first assigned address.
         token(myAddress); token(mySpace); token(encodePhys); literal(0); token(encodeInt); token(encodePlus); literal(0); token(encodeInt); token(encodePlus)
         token(myAddress); token(mySpace); literal(0x0200_0010); token(or); token(encodePhys); token(encodePlus)
-        literal(0); token(encodeInt); token(encodePlus); literal(0x0100_0000); token(encodeInt); token(encodePlus)
+        literal(0); token(encodeInt); token(encodePlus); literal(apertureSize); token(encodeInt); token(encodePlus)
         token(myAddress); token(mySpace); literal(0x0200_0018); token(or); token(encodePhys); token(encodePlus)
         literal(0); token(encodeInt); token(encodePlus); literal(0x0000_1000); token(encodeInt); token(encodePlus)
         string("reg"); token(property)
@@ -128,6 +146,20 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     /// Called when the guest reads MEM_CNTL's size byte, before it gets the value: a driver
     /// that sizes video memory reads it first (VideoMemoryPatch).
     public var memorySizeRead: (() -> Void)?
+    /// The HOST_DATA register a padded host transfer would write next after its last word
+    /// was taken, or -1: see `pictureCoversRegisterBlocks`.
+    var hostDataTail = -1
+
+    /// The CRTC's picture is longer than 8 MiB less the register blocks, so it runs through
+    /// the place in the big-endian view where that half's register blocks would be.
+    var pictureCoversRegisterBlocks: Bool {
+        let offPitch = registers[0x14 / 4]
+        return Int(offPitch & 0xF_FFFF) * 8 + Int(offPitch >> 22) * bitsPerPixel * displayHeight > 0x7F_F800
+    }
+    /// The offset field of CRTC_OFF_PITCH, DST_OFF_PITCH, SRC_OFF_PITCH and CUR_OFFSET, in
+    /// 8-byte units. The reference gives it 20 bits, which reach 8 MiB; bit 20 is used here as
+    /// well so that it reaches this card's 16 MiB (model choice).
+    static let offsetMask: UInt32 = 0x1F_FFFF
 
     public init() {
         vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: Self.vramAlignment)
@@ -185,7 +217,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             let shift = UInt32((address & 3) * 8)
             switch address & ~3 {
             case 0x04: if address < 6 { command = UInt16((UInt32(command) & ~(0xFF << shift)) | (byte << shift)) & 0x03FF }
-            case 0x10: memoryBase = ((memoryBase & ~(0xFF << shift)) | (byte << shift)) & 0xFF00_0000
+            case 0x10: memoryBase = ((memoryBase & ~(0xFF << shift)) | (byte << shift)) & ~(Self.apertureSize - 1)
             case 0x14: ioBase = ((ioBase & ~(0xFF << shift)) | (byte << shift)) & 0xFFFF_FF00
             case 0x18: registerBase = ((registerBase & ~(0xFF << shift)) | (byte << shift)) & ~(Self.registerApertureSize - 1)
             case 0x30: romBase = ((romBase & ~(0xFF << shift)) | (byte << shift)) & (~(Self.romSize - 1) | 1)
@@ -209,7 +241,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     public func decodes(_ address: UInt32) -> Bool {
         if romDecodes && address & ~(Self.romSize - 1) == romBase & ~1 { return true }
         if decodesRegisterAperture(address) { return true }
-        return command & 2 != 0 && memoryBase != 0 && address & 0xFF00_0000 == memoryBase
+        return command & 2 != 0 && memoryBase != 0 && address &- memoryBase < Self.decodedSize
     }
 
     public func memoryRead(_ address: UInt32, width: Int) throws -> UInt32 {
@@ -228,14 +260,20 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             }
             return value
         }
-        let offset = Int(address & 0x00FF_FFFF)
+        let offset = Int(address &- memoryBase)
         let bigEndian = offset >= 0x80_0000
-        let local = offset & 0x7F_FFFF
+        let local = bigEndian ? offset - 0x80_0000 : offset
+        let pictureOnly = bigEndian && local + width > 0x7F_F800 && (local >= 0x80_0000 || pictureCoversRegisterBlocks)
         var value: UInt32 = 0
         for k in 0..<width {
             var byteAddress = local + k
-            if bigEndian { byteAddress ^= local + k >= 0x7F_F800 ? 3 : frameBufferSwap }
-            value = value << 8 | UInt32(readByte(byteAddress))
+            if pictureOnly {
+                byteAddress ^= frameBufferSwap
+                value = value << 8 | UInt32(byteAddress < Self.vramSize ? vram[byteAddress] : 0xFF)
+            } else {
+                if bigEndian { byteAddress ^= local + k >= 0x7F_F800 ? 3 : frameBufferSwap }
+                value = value << 8 | UInt32(readByte(byteAddress))
+            }
         }
         return value
     }
@@ -262,21 +300,30 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             }
             return
         }
-        let offset = Int(address & 0x00FF_FFFF)
+        let offset = Int(address &- memoryBase)
         let bigEndian = offset >= 0x80_0000
-        let local = offset & 0x7F_FFFF
-        if local >= 0x7F_F800 && local < 0x7F_FC00 {
+        let local = bigEndian ? offset - 0x80_0000 : offset
+        if local >= 0x7F_F800 && local < 0x80_0000 && bigEndian && pictureCoversRegisterBlocks {
+            // The picture runs through where this half's register blocks would be, so this is
+            // picture — except host data while the engine is taking it (see the type's description).
+            let register = local - 0x7F_FC00
+            if width == 4 && register & 3 == 0 && (0x200..<0x240).contains(register) && (hostTransfer != nil || register == hostDataTail) {
+                try writeRegisterBlock(register, width: width, value: value, swapped: true)
+                hostDataTail = hostTransfer == nil ? register + 4 : -1
+                return
+            }
+        } else if local >= 0x7F_F800 && local < 0x7F_FC00 {
             for k in 0..<width {
                 var byteAddress = local + k
                 if bigEndian { byteAddress ^= 3 }
                 block1[(byteAddress - 0x7F_F800) & 1023] = UInt8((value >> UInt32((width - 1 - k) * 8)) & 0xFF)
             }
             return
-        }
-        if local >= 0x7F_FC00 {
+        } else if local >= 0x7F_FC00 && local < 0x80_0000 {
             try writeRegisterBlock(local - 0x7F_FC00, width: width, value: value, swapped: bigEndian)
             return
         }
+        hostDataTail = -1
         let swap = bigEndian ? frameBufferSwap : 0
         drawCount &+= 1
         for k in 0..<width {

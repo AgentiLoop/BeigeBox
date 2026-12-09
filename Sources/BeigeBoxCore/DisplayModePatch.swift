@@ -85,12 +85,10 @@ public enum DisplayModePatch {
     /// available at another rate: 1600×1200 at 65 and 70 Hz (60 and 75 Hz remain), 1280×1024
     /// at 60 Hz (75 Hz remains) and 1024×768 at 85 Hz (60, 70 and 75 Hz remain).
     ///
-    /// 1920×1200 in millions of colours would need 8.8 MiB, and the processor can address
-    /// only the first 8 MiB of video memory, less the register blocks (ATIRage.vramSize). The
-    /// driver allows a mode pixel clock × bytes per pixel up to 864.00 MHz
-    /// (VideoMemoryPatch.bandwidth), so this record's timing is 2720 × 1330 at 60 Hz,
-    /// 217.06 MHz: just past a quarter of that, which makes thousands of colours (4.4 MiB) the
-    /// deepest the driver offers for it.
+    /// 1920×1200 takes CVT's totals at 60 Hz (2592 × 1245, 193.62 MHz), which is within the
+    /// driver's limit for four bytes a pixel (VideoMemoryPatch.bandwidth), so it is offered in
+    /// millions of colours: 8.8 MiB, which the processor reaches through the big-endian view of
+    /// all 16 MiB of video memory (ATIRage).
     public static let xhd: [Mode] = [
         Mode(name: "1920x1080 (VESA 1600x1200 at 65 Hz)", timingID: 282, refresh: 60,
              signature: bytes(clock: 17550, hActive: 1600, hTotal: 2160, hSyncOffset: 64, hSyncWidth: 192,
@@ -100,8 +98,8 @@ public enum DisplayModePatch {
         Mode(name: "1920x1200 (VESA 1600x1200 at 70 Hz)", timingID: 284, refresh: 60,
              signature: bytes(clock: 18900, hActive: 1600, hTotal: 2160, hSyncOffset: 64, hSyncWidth: 192,
                               vActive: 1200, vTotal: 1250, vSyncOffset: 1, vSyncWidth: 3),
-             replacement: bytes(clock: 21706, hActive: 1920, hTotal: 2720, hSyncOffset: 48, hSyncWidth: 216,
-                                vActive: 1200, vTotal: 1330, vSyncOffset: 3, vSyncWidth: 6)),
+             replacement: bytes(clock: 19362, hActive: 1920, hTotal: 2592, hSyncOffset: 136, hSyncWidth: 200,
+                                vActive: 1200, vTotal: 1245, vSyncOffset: 3, vSyncWidth: 6)),
         Mode(name: "1280x720 (VESA 1280x1024 at 60 Hz)", timingID: 260, refresh: 60,
              signature: bytes(clock: 10800, hActive: 1280, hTotal: 1688, hSyncOffset: 48, hSyncWidth: 112,
                               vActive: 1024, vTotal: 1066, vSyncOffset: 1, vSyncWidth: 3),

@@ -130,6 +130,9 @@ public final class MemoryBus {
             throw EmulationError.configuration("Overlapping or invalid MMIO mapping at \(hex(base))")
         }
         devices.append(Mapping(base: base, size: size, device: device))
+        if let space = device as? PCIMemorySpace, base == PCIMemorySpace.base, size == PCIMemorySpace.size {
+            pciMemory = Unmanaged.passUnretained(space)
+        }
     }
 
     private func endAddress(_ address: UInt32, _ width: Int, write: Bool) throws -> UInt64 {
@@ -202,12 +205,23 @@ public final class MemoryBus {
         throw EmulationError.bus(address: address, width: width, write: false)
     }
 
+    /// PCI memory space, once it is mapped at its usual place: `write` asks it directly
+    /// for picture writes instead of finding it through `devices` (see `writePictureWord`).
+    var pciMemory: Unmanaged<PCIMemorySpace>?
+
     @inline(__always)
     public func write(_ address: UInt32, width: Int = 4, value: UInt32) throws {
         if Int(address) + width <= ramSize && (width == 4 || width == 2 || width == 1) {
             Self.store(ramPointer + Int(address), width, value)
             writeGeneration &+= 1
             writtenPages |= 1 << UInt64((address >> 12) & 63)
+            return
+        }
+        if width == 4, address &- PCIMemorySpace.base < PCIMemorySpace.size, let pciMemory, accessHook == nil,
+           pciMemory._withUnsafeGuaranteedRef({ $0.writePictureWord(address, value) }) {
+            // What `slowWrite` leaves behind for a device write that succeeded.
+            writtenPages |= 1 << UInt64((address >> 12) & 63)
+            writeGeneration &+= 1
             return
         }
         try slowWrite(address, width: width, value: value)

@@ -152,19 +152,8 @@ extension PowerPC750 {
     /// `jitFault` is set, which the caller throws.
     @inline(__always)
     func runCompiled(limit: Int) -> Int {
+        guard let jitReference, let host = codeAtPC() else { return 0 }
         let pc = self.pc
-        guard let jitReference, pc & 3 == 0 else { return 0 }
-        if pc & ~0xFFF != fetchPage || fetchBase == nil {
-            // Find the page as the interpreter's fetch would, without running anything. A
-            // fetch that faults is left for the interpreter to take; and when an interrupt
-            // is about to be taken instead, nothing is fetched at all, so nothing is here.
-            if msr & Self.msrEE != 0 && (externalInterrupt || decrementerPending) { return 0 }
-            guard let physical = try? translate(pc, kind: .fetch),
-                  let pointer = bus.memoryPointer(physical & ~0xFFF, 0x1000) else { return 0 }
-            fetchPage = pc & ~0xFFF
-            fetchBase = pointer
-        }
-        let host = fetchBase! + Int(pc & 0xFFF)
         return jitReference._withUnsafeGuaranteedRef { $0.run(self, host: host, pc: pc, limit: limit) }
     }
 

@@ -285,6 +285,43 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         switch bitsPerPixel { case 16: return 1; case 32: return 3; default: return 0 }
     }
 
+    /// A write of `width` bytes at `address` goes to picture memory and nowhere else: not
+    /// to the ROM, a register block or host data (see `memoryWrite`). Such a write reads no
+    /// clock and cannot fail, which is what host routines need to know of it.
+    func writesPictureOnly(_ address: UInt32, _ width: Int) -> Bool {
+        guard command & 2 != 0, memoryBase != 0, address &- memoryBase < Self.decodedSize,
+              UInt64(address &- memoryBase) + UInt64(width) <= UInt64(Self.decodedSize) else { return false }
+        if romDecodes && address & ~(Self.romSize - 1) == romBase & ~1 { return false }
+        if decodesRegisterAperture(address) { return false }
+        let offset = Int(address &- memoryBase)
+        let local = offset >= 0x80_0000 ? offset - 0x80_0000 : offset
+        return local + width <= 0x7F_F800 || local >= 0x80_0000
+    }
+
+    /// An aligned 32-bit write to picture memory, done exactly as `memoryWrite` does it,
+    /// for the bus's short way here (`PCIMemorySpace.writePictureWord`). False, with
+    /// nothing done, when the write is anything else: `memoryWrite` then takes it.
+    @inline(__always)
+    func writePictureWord(_ address: UInt32, _ value: UInt32) -> Bool {
+        guard address & 3 == 0, writesPictureOnly(address, 4) else { return false }
+        let offset = Int(address &- memoryBase)
+        let bigEndian = offset >= 0x80_0000
+        let local = bigEndian ? offset - 0x80_0000 : offset
+        hostDataTail = -1
+        let swap = bigEndian ? frameBufferSwap : 0
+        drawCount &+= 1
+        if local + 4 <= Self.vramSize && swap != 1 {
+            // Bytes in bus order (swap 0), or reversed within the word (swap 3).
+            UnsafeMutableRawPointer(vram + local).storeBytes(of: swap == 0 ? value.bigEndian : value.littleEndian, as: UInt32.self)
+        } else {
+            for k in 0..<4 {
+                let byteAddress = (local + k) ^ swap
+                if byteAddress < Self.vramSize { vram[byteAddress] = UInt8((value >> UInt32((3 - k) * 8)) & 0xFF) }
+            }
+        }
+        return true
+    }
+
     public func memoryWrite(_ address: UInt32, width: Int, value: UInt32) throws {
         if romDecodes && address & ~(Self.romSize - 1) == romBase & ~1 { return }
         if decodesRegisterAperture(address) {

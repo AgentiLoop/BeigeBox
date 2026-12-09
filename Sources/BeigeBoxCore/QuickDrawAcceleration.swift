@@ -13,6 +13,25 @@ public enum QuickDrawAcceleration {
         0xD80C0078, 0x4200FFBC
     ]
 
+    static let routine = GuestRoutine(
+        name: "quickdraw-solid-span",
+        origin: "Mac OS 8.5, QuickDraw's software fill (used when the ATI accelerator extension is bypassed)",
+        words: instructions,
+        run: { machine, budget in run(cpu: machine.cpu, video: machine.video, budget: budget) },
+        fixture: { machine, index in
+            guard index < 3 else { return false }
+            for (k, word) in instructions.enumerated() { try machine.bus.write(UInt32(k * 4), value: word) }
+            machine.cpu.pc = 0
+            machine.cpu.msr = PowerPC750.msrFP | PowerPC750.msrDR
+            machine.cpu.dbat[0] = 0x8100_01FE
+            machine.cpu.dbat[1] = 0x8100_0002
+            machine.cpu.gpr[12] = 0x8180_0100 + UInt32(index) * 0x400
+            machine.cpu.gpr[10] = 48
+            machine.cpu.fpr[0] = 0x0123_4567_89AB_CDEF
+            machine.cpu.ctr = [2, 1, 5][index]
+            return true
+        })
+
     /// Executes one 128-byte span only when every access is a mapped framebuffer
     /// write and no CPU interrupt can intervene. Rejection leaves execution to step().
     static func run(cpu: PowerPC750, video: ATIRage, budget: Int) -> Int {

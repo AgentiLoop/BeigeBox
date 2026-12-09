@@ -192,6 +192,25 @@ public final class PowerPC750 {
     var jitFault: Error?
     var jitCodeLow: UnsafeMutablePointer<UInt8>? = nil, jitCodeHigh: UnsafeMutablePointer<UInt8>? = nil
 
+    /// Host memory of the instruction at the pc, found as the interpreter's fetch would find
+    /// it but without running anything: nil when the pc is not word-aligned, the code is
+    /// not in plain memory, the fetch would fault (the interpreter takes that) or an
+    /// interrupt is about to be taken instead (then nothing is fetched at all, so nothing
+    /// is looked up here either: the page table's referenced bits stay as they would be).
+    @inline(__always)
+    func codeAtPC() -> UnsafeMutablePointer<UInt8>? {
+        let pc = self.pc
+        guard pc & 3 == 0 else { return nil }
+        if pc & ~0xFFF != fetchPage || fetchBase == nil {
+            if msr & Self.msrEE != 0 && (externalInterrupt || decrementerPending) { return nil }
+            guard let physical = try? translate(pc, kind: .fetch),
+                  let pointer = bus.memoryPointer(physical & ~0xFFF, 0x1000) else { return nil }
+            fetchPage = pc & ~0xFFF
+            fetchBase = pointer
+        }
+        return fetchBase! + Int(pc & 0xFFF)
+    }
+
     /// `count` instructions were completed by compiled code: what `step` counts for each.
     @inline(__always) func countCompiled(_ count: Int, attempted: Int) {
         attemptedSteps += UInt64(attempted)

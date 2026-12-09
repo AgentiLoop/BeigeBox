@@ -172,14 +172,23 @@ public final class Machine {
         set { cpu.softwareDrawing = newValue }
     }
     public var softwareDrawingPatches: Int { cpu.softwareDrawingPatches }
-    public var standardDrawing = false
+    /// The stretches of guest code the host runs in one go (GuestRoutines.swift).
+    public let guestRoutines = GuestRoutines()
+    /// "Standard" graphics: QuickDraw's software fill span run by the host.
+    public var standardDrawing: Bool {
+        get { guestRoutines.isEnabled(QuickDrawAcceleration.routine.name) }
+        set {
+            if newValue { try? guestRoutines.enable([QuickDrawAcceleration.routine.name]) }
+            else { guestRoutines.disable(QuickDrawAcceleration.routine.name) }
+        }
+    }
     /// Run straight-line guest code as compiled host code (PowerPC750+JIT.swift) instead of
     /// interpreting it. Setting it has no effect on a host that cannot do that.
     public var compilesBlocks: Bool {
         get { cpu.jit != nil }
         set { if newValue { cpu.enableJIT() } else { cpu.disableJIT() } }
     }
-    public private(set) var acceleratedSpans: UInt64 = 0
+    public var acceleratedSpans: UInt64 { guestRoutines.runs[QuickDrawAcceleration.routine.name] ?? 0 }
 
     /// Run up to `count` instructions; throws on emulator-level stops.
     public func run(_ count: Int, perInstruction: ((PowerPC750) -> Void)? = nil) throws {
@@ -188,24 +197,18 @@ public final class Machine {
         // instructions or device accesses.
         let compiled = cpu.jit != nil && perInstruction == nil && bus.accessHook == nil
         let drives = driveChannels, dma = dmaChannels
+        // Host routines, like compiled blocks, stand aside for whoever watches instructions.
+        let routines = perInstruction == nil && !guestRoutines.enabled.isEmpty
         while remaining > 0 && !poweredOff {
             let slice = min(remaining, 64)
             let startCycles = cpu.elapsedCycles
             var executed = 0
             while executed < slice {
-                if standardDrawing && perInstruction == nil {
-                    // Reject ordinary instructions using the interpreter's current fetch page.
-                    // A cache miss still takes the full translation/signature-checked path.
-                    let cached = cpu.pc & ~0xFFF == cpu.fetchPage ? cpu.fetchBase : nil
-                    if cached == nil || (cpu.pc & 3 == 0 && UInt32(bigEndian:
-                        UnsafeRawPointer(cached! + Int(cpu.pc & 0xFFF)).load(as: UInt32.self)) == QuickDrawAcceleration.instructions[0]) {
-                        let count = QuickDrawAcceleration.run(cpu: cpu, video: video, budget: slice - executed)
-                        if count > 0 {
-                            executed += count
-                            acceleratedSpans &+= 1
-                            continue
-                        }
-                    }
+                if routines, let host = cpu.codeAtPC(),
+                   guestRoutines.mayStart(with: UInt32(bigEndian: UnsafeRawPointer(host).load(as: UInt32.self))) {
+                    // Almost every instruction is turned away by that one test of its word.
+                    let count = guestRoutines.run(self, host: host, budget: slice - executed)
+                    if count > 0 { executed += count; continue }
                 }
                 if compiled {
                     let count = cpu.runCompiled(limit: slice - executed)

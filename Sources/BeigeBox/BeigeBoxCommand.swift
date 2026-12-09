@@ -40,6 +40,9 @@ struct BeigeBoxCommand {
                            INIT in RAM; unsupported drivers requesting Mach64 stop explicitly.
                            No extensions or disk settings are changed.
               --mach64 on|off  legacy alias for --graphics mach|direct.
+              --host-routines all|none|NAME[,NAME]  run known loops of guest code as host code,
+                           default none. A loop is recognised by its exact instructions and
+                           leaves the guest as the interpreter would. Names: \(GuestRoutines.catalogue.map(\.name).joined(separator: ", "))
               --jit on|off  compile guest code to host code instead of interpreting it,
                            default off. Same guest behaviour, instruction for instruction.
               --cpu-speed 1|1.5|2  guest processor speed, default 1: 33.41 million instructions
@@ -99,7 +102,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -148,6 +151,10 @@ struct BeigeBoxCommand {
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024, instructionsPerTimeBaseTick: perTick)
         if let speed = options["--cpu-speed"] {
             print("Guest CPU speed: \(speed)x, \(machine.cuda.instructionsPerSecond) instructions per guest second")
+        }
+        if let names = options["--host-routines"], names != "none" {
+            try machine.guestRoutines.enable(names == "all" ? GuestRoutines.catalogue.map(\.name) : names.split(separator: ",").map(String.init))
+            print("Host routines: " + machine.guestRoutines.enabled.map(\.name).joined(separator: ", "))
         }
         if let jit = options["--jit"] {
             guard ["on", "off"].contains(jit) else { throw EmulationError.configuration("--jit requires on|off") }
@@ -520,6 +527,9 @@ struct BeigeBoxCommand {
                     }
                 }
                 log("Graphics: software INIT patches \(m.softwareDrawingPatches), host QuickDraw spans \(m.acceleratedSpans), Mach64 rectangles \(m.video.rectangleCount)")
+                if !m.guestRoutines.enabled.isEmpty {
+                    log("Host routines run: " + m.guestRoutines.enabled.map { "\($0.name) \(m.guestRoutines.runs[$0.name] ?? 0)" }.joined(separator: ", "))
+                }
                 if done >= budget {
                     let hostSeconds = max(0.001, ProcessInfo.processInfo.systemUptime - pacingFrom)
                     shared.status = "STOP: instruction budget exhausted"
@@ -863,6 +873,9 @@ struct BeigeBoxCommand {
         let seconds = Date().timeIntervalSince(started)
         let cpu = machine.cpu
         print("Graphics: software INIT patches \(machine.softwareDrawingPatches), host QuickDraw spans \(machine.acceleratedSpans), Mach64 rectangles \(machine.video.rectangleCount)")
+        if !machine.guestRoutines.enabled.isEmpty {
+            print("Host routines run: " + machine.guestRoutines.enabled.map { "\($0.name) \(machine.guestRoutines.runs[$0.name] ?? 0)" }.joined(separator: ", "))
+        }
         print(String(format: "Elapsed %.2fs, %.1f MIPS", seconds, Double(cpu.retired) / max(seconds, 0.001) / 1e6))
         print("SRR0=\(hex(cpu.srr0)) SRR1=\(hex(cpu.srr1)) DAR=\(hex(cpu.dar)) DSISR=\(hex(cpu.dsisr)) SDR1=\(hex(cpu.sdr1)) HID0=\(hex(cpu.hid0)) DEC=\(hex(cpu.decrementer))")
         print("Exceptions: " + cpu.exceptionCounts.sorted { $0.key < $1.key }.map { "\(String(format: "0x%X", $0.key))×\($0.value)" }.joined(separator: " "))

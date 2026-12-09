@@ -18,7 +18,28 @@ public final class PCIMemorySpace: MemoryMappedDevice {
 
     public init() {}
 
-    public func attach(_ target: any PCIMemoryTarget) { targets.append(target) }
+    /// The video card among the targets, for `writePictureWord`.
+    private var picture: Unmanaged<ATIRage>?
+    private var pictureIndex = -1
+
+    public func attach(_ target: any PCIMemoryTarget) {
+        targets.append(target)
+        if let card = target as? ATIRage {
+            picture = Unmanaged.passUnretained(card)
+            pictureIndex = targets.count - 1
+        }
+    }
+
+    /// The short way for the commonest cycle there is while the guest draws: an aligned
+    /// 32-bit write into the video card's picture, when the card claimed the cycle before
+    /// this one too (so `target(for:)` would ask it first and get the same answer). It
+    /// goes straight to the card, with no search and no reference counted. False, with
+    /// nothing done, for any other cycle: `write` then takes it the long way.
+    @inline(__always)
+    func writePictureWord(_ address: UInt32, _ value: UInt32) -> Bool {
+        guard recent == pictureIndex, let picture else { return false }
+        return picture._withUnsafeGuaranteedRef { $0.writePictureWord(address, value) }
+    }
 
     /// The function that claims `address`, or nil if none does.
     @inline(__always)
@@ -29,6 +50,15 @@ public final class PCIMemorySpace: MemoryMappedDevice {
             return targets[index]
         }
         return nil
+    }
+
+    /// The video card claimed the last cycle, so it is asked first about the next one.
+    var pictureClaimedLast: Bool { recent == pictureIndex }
+
+    /// Whether a cycle at processor address `address` would go to `function`.
+    func claims(_ address: UInt32, for function: AnyObject) -> Bool {
+        guard address >= Self.base, address - Self.base < Self.size, let target = target(for: address) else { return false }
+        return target === function
     }
 
     public func read(offset: UInt32, width: Int) throws -> UInt32 {

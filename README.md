@@ -78,6 +78,30 @@ One pipeline is then used three ways, the arrangement `../MacXT` (`MetalDisplay.
 
 Two implementations of one picture only stay in step while something checks them, and that comparison immediately found two places where they did not: the shader expanded 15/16-bit colour to the full range (31 → 255) where the processor zero-fills the missing low bits (31 → 248), and `snapshot()` clipped the cursor's skipped rows off the bottom of its image instead of the top (`CUR_HORZ_VERT_OFF`, which Mac OS leaves at zero, so nothing had shown it). Both now agree bit for bit; the single difference left is the six-bit colour table, where the GPU rounds the 255/63 scale and the processor truncates it — at most one step apart, which the test allows and names.
 
+### Drawing modes
+
+`--graphics direct|standard|mach` selects drawing independently of Metal scanout
+(`Sources/BeigeBox/BeigeBoxCommand.swift:114–143`):
+
+- **direct** executes guest software QuickDraw, without Mach64 drawing commands.
+- **standard** executes a verified 128-byte native QuickDraw solid-span loop on the
+  host after guest clipping. Other operations remain in the guest interpreter;
+  this is not a replacement graphics card or general QuickDraw implementation
+  (`Sources/BeigeBoxCore/QuickDrawAcceleration.swift:3–54`).
+- **mach** retains the existing Mach64 engine and is the default.
+
+Software modes bypass the exact, SHA-256-verified ATI Graphics Accelerator 3.4
+INIT **in RAM**. No extension is moved or edited on disk. An unsupported driver
+that still requests Mach64 drawing causes an explicit stop, rather than silently
+losing its drawing. Use `mach` for that driver. `--mach64 on|off` remains an alias
+for `mach|direct`; it cannot be combined with `--graphics`.
+
+The final graphics counters report INIT patches, host QuickDraw spans and Mach64
+rectangles. Per-instruction tracing and bus observers use normal interpretation
+instead of skipping observable instructions. `standard` is a limited host fast
+path, not a promise of an overall speedup. Restart the host executable to load
+updated code; restarting only the guest keeps the old executable running.
+
 ### 2D drawing engine and the register apertures
 
 The mach64 draw engine (`Sources/BeigeBoxCore/ATIRage+Engine.swift`) carries out rectangle fills and blits, Bresenham lines (`DST_BRES_LNTH`/`ERR`/`INC`/`DEC` with the major axis, direction and last-pixel bits of `DST_CNTL`), monochrome expansion from the pattern registers, from host data and from a bitmap in video memory, the sixteen logical mixes, the write mask, the scissors and colour compare (`CLR_CMP_CLR`/`MSK`/`CNTL`), at 8, 15/16 and 32 bits per pixel. Operations still missing — polygons, colour patterns, the averaging mix, 1/4/24-bit destinations, a blit or host source for a line — draw nothing and are counted per kind in the `DIAG ATI engine:` line, so a drawing fault names itself instead of appearing as corruption.

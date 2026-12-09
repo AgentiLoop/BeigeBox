@@ -95,26 +95,31 @@ struct ARM64Assembler {
 }
 
 // Entry points compiled code calls (C calling convention). Each gets the processor back
-// from the pointer the block was called with.
-private func processor(_ raw: UnsafeMutableRawPointer) -> PowerPC750 {
-    Unmanaged<PowerPC750>.fromOpaque(raw).takeUnretainedValue()
+// from the pointer the block was called with. The processor is alive for as long as its
+// code runs, so it is used without counting the reference: a retain and a release around
+// every load and store were a quarter of the time compiled code took.
+@inline(__always)
+private func processor<Result>(_ raw: UnsafeMutableRawPointer, _ body: (PowerPC750) -> Result) -> Result {
+    Unmanaged<PowerPC750>.fromOpaque(raw)._withUnsafeGuaranteedRef(body)
 }
 private let jitLoadEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> UInt64 = { raw, ea, info in
-    processor(raw).jitLoad(ea, info)
+    processor(raw) { $0.jitLoad(ea, info) }
 }
 private let jitStoreEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32, UInt32) -> UInt32 = { raw, ea, value, info in
-    processor(raw).jitStore(ea, value, info)
+    processor(raw) { $0.jitStore(ea, value, info) }
 }
 private let jitExecuteEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> Void = { raw, instruction, pc in
-    let cpu = processor(raw)
-    cpu.pc = pc
-    try? cpu.execute(instruction) // only instructions that cannot throw are compiled this way
+    processor(raw) { cpu in
+        cpu.pc = pc
+        try? cpu.execute(instruction) // only instructions that cannot throw are compiled this way
+    }
 }
 private let jitTimeBaseEntry: @convention(c) (UnsafeMutableRawPointer, UInt32) -> UInt32 = { raw, index in
     // Bit 16 of `index` asks for the upper half (mftbu).
-    let cpu = processor(raw)
-    cpu.jitSync(Int(index & 0xFFFF) + 1)
-    return UInt32(truncatingIfNeeded: index & 0x1_0000 != 0 ? cpu.timeBase >> 32 : cpu.timeBase)
+    processor(raw) { cpu in
+        cpu.jitSync(Int(index & 0xFFFF) + 1)
+        return UInt32(truncatingIfNeeded: index & 0x1_0000 != 0 ? cpu.timeBase >> 32 : cpu.timeBase)
+    }
 }
 
 extension PowerPC750 {
@@ -130,10 +135,11 @@ extension PowerPC750 {
         helpers.storeBytes(of: unsafeBitCast(jitExecuteEntry, to: UInt.self), toByteOffset: 16, as: UInt.self)
         helpers.storeBytes(of: unsafeBitCast(jitTimeBaseEntry, to: UInt.self), toByteOffset: 24, as: UInt.self)
         jit = engine
+        jitReference = Unmanaged.passUnretained(engine)
         return true
     }
 
-    public func disableJIT() { jit = nil }
+    public func disableJIT() { jitReference = nil; jit = nil }
 
     /// Blocks compiled, blocks run and instructions completed by compiled code so far.
     public var jitCounts: (compiled: Int, runs: UInt64, instructions: UInt64) {
@@ -147,7 +153,7 @@ extension PowerPC750 {
     @inline(__always)
     func runCompiled(limit: Int) -> Int {
         let pc = self.pc
-        guard let jit, pc & 3 == 0 else { return 0 }
+        guard let jitReference, pc & 3 == 0 else { return 0 }
         if pc & ~0xFFF != fetchPage || fetchBase == nil {
             // Find the page as the interpreter's fetch would, without running anything. A
             // fetch that faults is left for the interpreter to take; and when an interrupt
@@ -158,7 +164,8 @@ extension PowerPC750 {
             fetchPage = pc & ~0xFFF
             fetchBase = pointer
         }
-        return jit.run(self, host: fetchBase! + Int(pc & 0xFFF), pc: pc, limit: limit)
+        let host = fetchBase! + Int(pc & 0xFFF)
+        return jitReference._withUnsafeGuaranteedRef { $0.run(self, host: host, pc: pc, limit: limit) }
     }
 
     /// Guest time is brought up to the first `count` instructions of the running block.

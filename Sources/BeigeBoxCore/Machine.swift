@@ -33,6 +33,13 @@ public final class Machine {
     private var ethernetPhase: UInt64 = 0
     private var videoBlank = false
     private let guestCyclesPerSecond: UInt64
+    /// The drive channels and the DMA channels as the instruction loop reaches them after
+    /// every slice: without counting references. Walking the arrays of objects themselves
+    /// retained and released each one, 64 instructions apart, which was a fifth of the
+    /// time once the instructions between were compiled. Heathrow owns them for as long as
+    /// the machine exists.
+    private let driveChannels: [Unmanaged<ATAChannel>]
+    private let dmaChannels: [Unmanaged<DBDMAChannel>]
     /// Where in guest RAM the video driver's memory-size tables were found and given the
     /// card's real size (VideoMemoryPatch), one address for each time it happened.
     public private(set) var videoMemoryPatches: [Int] = []
@@ -54,6 +61,8 @@ public final class Machine {
         board = BoardRegisters(machineID: machineID)
         cpu = PowerPC750(bus: bus)
         cuda = Cuda(via: heathrow.via)
+        driveChannels = heathrow.ide.map { Unmanaged.passUnretained($0) }
+        dmaChannels = heathrow.dbdma.map { Unmanaged.passUnretained($0) }
         try grackle.attachPCIConfiguration(device: 16, configuration: heathrow)
         pciMemory.attach(heathrow)
         try grackle.attachPCIConfiguration(device: 18, configuration: video)
@@ -178,6 +187,7 @@ public final class Machine {
         // Compiled blocks stand in for the interpreter only when nothing watches single
         // instructions or device accesses.
         let compiled = cpu.jit != nil && perInstruction == nil && bus.accessHook == nil
+        let drives = driveChannels, dma = dmaChannels
         while remaining > 0 && !poweredOff {
             let slice = min(remaining, 64)
             let startCycles = cpu.elapsedCycles
@@ -215,18 +225,22 @@ public final class Machine {
             // time, so exception entry counts as time even though nothing retired.
             cuda.tick(Int(clamping: cycles))
             pollEthernet(cycles)
-            for channel in heathrow.ide { channel.tick(Int(clamping: cycles)) }
+            let elapsed = Int(clamping: cycles)
+            for index in 0..<drives.count { drives[index]._withUnsafeGuaranteedRef { $0.tick(elapsed) } }
             let blank = video.inVerticalBlank
             if blank && !videoBlank { video.verticalBlank() }
             videoBlank = blank
-            for (index, channel) in heathrow.dbdma.enumerated() where channel.status & 0x0400 != 0 {
-                channel.accrue(Int(clamping: cycles))
-                channel.run(bus: bus, budget: 1)
-                if channel.interruptRaised {
-                    channel.interruptRaised = false
-                    let source = index == 2 || index == 3 ? index + 30 : index
-                    heathrow.setInterrupt(source, true, edge: true)
-                    heathrow.setInterrupt(source, false)
+            for index in 0..<dma.count {
+                dma[index]._withUnsafeGuaranteedRef { channel in
+                    guard channel.status & 0x0400 != 0 else { return }
+                    channel.accrue(elapsed)
+                    channel.run(bus: bus, budget: 1)
+                    if channel.interruptRaised {
+                        channel.interruptRaised = false
+                        let source = index == 2 || index == 3 ? index + 30 : index
+                        heathrow.setInterrupt(source, true, edge: true)
+                        heathrow.setInterrupt(source, false)
+                    }
                 }
             }
             updateInterrupts()

@@ -180,6 +180,9 @@ public final class PowerPC750 {
 
     /// The block compiler, once `enableJIT()` has made one; nil runs everything interpreted.
     var jit: JITEngine?
+    /// The same compiler for the instruction loop, which uses it without counting the
+    /// reference (`jit` keeps it alive).
+    var jitReference: Unmanaged<JITEngine>?
     /// While a compiled block runs: how many of its instructions' cycles have already been
     /// added to guest time (a device access brings time up to date first), and the host
     /// memory its code was compiled from (a store into it ends the block).

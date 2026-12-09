@@ -30,6 +30,41 @@ final class ATIEngineTests: XCTestCase {
         try set(0x10C, x << 16 | y); try set(0x118, width << 16 | height)
     }
 
+    func testCardSwitchDisablesEngineButPreservesFramebufferAndCanReenable() throws {
+        XCTAssertTrue(video.mach64Enabled)
+        video.mach64Enabled = false
+        try solidFill(x: 0, y: 0, width: 4, height: 1, color: 0x77)
+        XCTAssertEqual(video.rectangleCount, 0)
+        XCTAssertEqual(pixel(0, 0), 0)
+        try video.memoryWrite(0x8100_0000 + UInt32(screen), width: 1, value: 0x55)
+        XCTAssertEqual(pixel(0, 0), 0x55)
+        video.mach64Enabled = true
+        try solidFill(x: 0, y: 0, width: 4, height: 1, color: 0x77)
+        XCTAssertEqual(pixel(0, 0), 0x77)
+        XCTAssertEqual(video.rectangleCount, 1)
+        video.mach64Enabled = false
+        video.reset()
+        XCTAssertFalse(video.mach64Enabled)
+    }
+
+    func testCardSwitchCancelsPendingHostUploadsAcrossApertures() throws {
+        try video.write(offset: 0x18, width: 4, value: UInt32(0x8080_0000).byteSwapped)
+        try set(0x1B4, 0); try set(0x2D4, 0x0007_0007); try set(0x2D8, 0x200)
+        try set(0x330, 3); try set(0x240, 2)
+        try set(0x10C, 0); try set(0x118, 8 << 16 | 1)
+        XCTAssertNotNil(video.hostTransfer)
+        video.mach64Enabled = false
+        XCTAssertNil(video.hostTransfer)
+        let before = video.drawCount
+        for aperture: UInt32 in [0x817F_FE00, 0x81FF_FE00, 0x8080_0E00] {
+            try video.memoryWrite(aperture, width: 4, value: 0xFFFF_FFFF)
+        }
+        video.mach64Enabled = true
+        try host(0xFFFF_FFFF)
+        XCTAssertEqual(video.drawCount, before)
+        XCTAssertEqual((0..<8).map { pixel($0, 0) }, Array(repeating: 0, count: 8))
+    }
+
     func testSolidFillStaysInsideRectangleAndScissors() throws {
         try solidFill(x: 240, y: 338, width: 160, height: 2, color: 0xFFFF_FFFF)
         for (x, y, expected) in [(240, 338, 0xFF), (399, 339, 0xFF), (239, 338, 0), (400, 338, 0), (240, 337, 0), (240, 340, 0)] {

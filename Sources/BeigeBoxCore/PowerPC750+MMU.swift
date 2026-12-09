@@ -32,7 +32,15 @@ extension PowerPC750 {
             for k in 0..<width { value = value << 8 | (try bus.read(translate(ea &+ UInt32(k), kind: .read), width: 1)) }
             return value
         }
-        return try bus.read(translate(ea, kind: .read), width: width)
+        let physical = try translate(ea, kind: .read)
+        let value = try bus.read(physical, width: width)
+        if softwareDrawing && ((width == 2 && value == 0x600A) || (width == 4 && value == 0x600A0000)),
+           UInt64(physical) + UInt64(SoftwareDrawingPatch.length) <= UInt64(bus.ramSize) {
+            let patched = SoftwareDrawingPatch.patch(ram: bus.ramPointer + Int(physical), size: SoftwareDrawingPatch.length)
+            softwareDrawingPatches += patched
+            if patched > 0 { return try bus.read(physical, width: width) }
+        }
+        return value
     }
 
     @inline(__always)

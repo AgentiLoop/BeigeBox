@@ -106,6 +106,8 @@ public final class PowerPC750 {
     public var exceptionHook: ((UInt32, UInt32, UInt32) -> Void)?
     /// When set, illegal/unimplemented instructions stop instead of raising a program exception.
     public var stopOnIllegal = false
+    public var softwareDrawing = false
+    public internal(set) var softwareDrawingPatches = 0
 
     var reservation: UInt32? = nil
     var reservationGeneration: UInt64 = 0

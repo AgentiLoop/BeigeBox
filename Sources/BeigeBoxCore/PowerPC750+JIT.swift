@@ -166,7 +166,7 @@ extension PowerPC750 {
     /// A load for compiled code: the value, or bit 32 set if the interpreter must run the
     /// instruction (it faults, or cannot be done here). `info` is the width and, above bit
     /// 8, the instruction's index in its block.
-    func jitLoad(_ ea: UInt32, _ info: UInt32) -> UInt64 {
+    @inline(__always) func jitLoad(_ ea: UInt32, _ info: UInt32) -> UInt64 {
         let width = Int(info & 7), index = Int(info >> 8)
         do {
             if width == 1 || (ea & 0xFFF) <= UInt32(0x1000 - width) {
@@ -191,7 +191,7 @@ extension PowerPC750 {
     /// A store for compiled code: 0 done, 1 the interpreter must run the instruction, 2 done
     /// and the block must end here (it wrote into its own code, or it was not worth
     /// deciding whether it had).
-    func jitStore(_ ea: UInt32, _ value: UInt32, _ info: UInt32) -> UInt32 {
+    @inline(__always) func jitStore(_ ea: UInt32, _ value: UInt32, _ info: UInt32) -> UInt32 {
         let width = Int(info & 7), index = Int(info >> 8)
         do {
             if width == 1 || (ea & 0xFFF) <= UInt32(0x1000 - width) {

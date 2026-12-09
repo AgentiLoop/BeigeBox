@@ -55,6 +55,26 @@ final class ExecutionThroughputTests: XCTestCase {
         try report("branch only", [0x4800_0000])
     }
 
+func testPrintCompiledArithmeticAndMemoryThroughput() throws {
+        let machine = try machine([0x3863_0001, 0x9060_1000, 0x8080_1000, 0x4BFF_FFF4])
+        guard machine.cpu.enableJIT() else { throw XCTSkip("JIT unavailable") }
+        let steps = 20_000_000
+        try machine.run(steps / 10)
+        var best = Double.infinity
+        for _ in 0..<5 {
+            let started = ProcessInfo.processInfo.systemUptime
+            try machine.run(steps)
+            best = min(best, ProcessInfo.processInfo.systemUptime - started)
+        }
+        print("THROUGHPUT compiled add/store/load/branch \(Double(steps) / best / 1e6) M steps/s (best of 5)")
+        XCTAssertEqual(machine.cpu.retired, 102_000_000)
+        XCTAssertEqual(machine.cpu.elapsedCycles, 102_000_000)
+        XCTAssertEqual(machine.cpu.gpr[3], 25_500_000)
+        XCTAssertEqual(machine.cpu.gpr[4], machine.cpu.gpr[3])
+    }
+
+    
+
     /// Skipped guest time, which is what a rested guest costs the host.
     func testPrintIdleThroughput() throws {
         let machine = try machine([0x4800_0000])

@@ -132,10 +132,22 @@ public final class Machine {
 
     public private(set) var serialOutput: [UInt8] = []
 
+    /// Request the verified software QuickDraw path without changing guest media.
+    public var softwareDrawing = false
+    public private(set) var softwareDrawingPatches = 0
+    private var drawingScanCountdown = 0
+
     /// Run up to `count` instructions; throws on emulator-level stops.
     public func run(_ count: Int, perInstruction: ((PowerPC750) -> Void)? = nil) throws {
         var remaining = count
         while remaining > 0 && !poweredOff {
+            if softwareDrawing {
+                if drawingScanCountdown <= 0 {
+                    softwareDrawingPatches += SoftwareDrawingPatch.patch(ram: bus.ramPointer, size: bus.ramSize)
+                    drawingScanCountdown = 400_000
+                }
+                drawingScanCountdown -= min(remaining, 64)
+            }
             let slice = min(remaining, 64)
             let startCycles = cpu.elapsedCycles
             for _ in 0..<slice {

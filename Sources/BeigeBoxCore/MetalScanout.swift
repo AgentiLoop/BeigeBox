@@ -1,25 +1,39 @@
+import Foundation
 import Metal
 
-/// The card's scanout on the GPU. Video memory is handed to Metal as it stands and the
-/// fragment shader does the colour-table lookup, the 4/8/15/16/24/32-bit unpacking and the
-/// hardware cursor for every pixel it draws, so a picture reaches the screen without the
-/// processor touching one.
+/// The card's scanout on the GPU. The fragment shader does the colour-table lookup, the
+/// 4/8/15/16/24/32-bit unpacking and the hardware cursor for every pixel it draws, straight
+/// from the bytes of video memory, so no RGBA picture is ever built on the processor.
 ///
-/// One pipeline serves both ways of looking at the guest's screen: the live window
-/// (`GuestDisplay`) encodes into its drawable, and `render(...)` draws into an offscreen
-/// texture and reads it back — a GPU path that needs no window, which `--screenshot` uses and
-/// which the tests compare against `ATIRage.snapshot()`, the processor's version of the same
-/// scanout. Two implementations of one picture are only safe while something checks that they
-/// agree, which is what those tests are for.
-public final class MetalScanout {
+/// One pipeline serves both ways of looking at the guest's screen. The live window
+/// (`GuestDisplay`) draws a captured frame: the emulation thread copies what the CRTC is
+/// showing into a buffer that belongs to the GPU (`capture`), and the window draws from that
+/// copy (`encodeCaptured`), never from memory the guest is still writing. `render(...)` draws
+/// video memory itself into an offscreen texture and reads it back — a GPU path that needs no
+/// window, which `--screenshot` uses and which the tests compare against `ATIRage.snapshot()`,
+/// the processor's version of the same scanout. Two implementations of one picture are only
+/// safe while something checks that they agree, which is what those tests are for.
+public final class MetalScanout: @unchecked Sendable {
     public let device: MTLDevice
     public let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
-    /// Video memory as the GPU sees it: one buffer over the emulation's own pages, so a frame
-    /// costs no copy (`ATIRage.vramAlignment` is what makes the pages mappable). The guest may
-    /// write while the GPU reads, which is what a real card's display does too.
+    /// Video memory itself as a Metal buffer, over the emulation's own pages
+    /// (`ATIRage.vramAlignment` is what makes the pages mappable). Only `render` draws from
+    /// it, and it waits for the GPU before it returns, so nothing writes while the GPU reads.
     private let vram: MTLBuffer
     private let vramSize: Int
+    /// A frame for the window: a copy of video memory laid out as video memory is, and how
+    /// many command buffers still draw from it.
+    private final class Frame: @unchecked Sendable {
+        let buffer: MTLBuffer
+        var inFlight = 0
+        init(_ buffer: MTLBuffer) { self.buffer = buffer }
+    }
+    /// Three, so that one can be with the GPU and one waiting to be drawn while the
+    /// emulation fills the third.
+    private let frames: [Frame]
+    private let lock = NSLock()
+    private var latest: (frame: Int, state: DisplayState)?
 
     public init(device: MTLDevice, vram pointer: UnsafeMutablePointer<UInt8>, size: Int) throws {
         self.device = device
@@ -33,6 +47,14 @@ public final class MetalScanout {
             throw EmulationError.configuration("No Metal buffer over the card's video memory")
         }
         self.vram = vram
+        var frames: [Frame] = []
+        for _ in 0..<3 {
+            guard let buffer = device.makeBuffer(length: size, options: .storageModeShared) else {
+                throw EmulationError.configuration("No Metal buffer for the window's frames")
+            }
+            frames.append(Frame(buffer))
+        }
+        self.frames = frames
         let library = try device.makeLibrary(source: Self.shader(vramSize: size), options: nil)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "guestVertex")
@@ -46,12 +68,48 @@ public final class MetalScanout {
         try self.init(device: device, vram: video.vram, size: ATIRage.vramSize)
     }
 
-    /// Draw the guest's screen into `pass`, centred in a target of `width` × `height` points
-    /// at the largest whole multiple-free scale that keeps its shape (a window whose aspect
-    /// ratio already matches gets the whole drawable; a mode change the window has not caught
-    /// up with is letterboxed rather than stretched).
-    public func encode(_ state: DisplayState, pass: MTLRenderPassDescriptor,
-                       command: MTLCommandBuffer, width: Int, height: Int) {
+    /// Copy what the CRTC is showing — the picture and the cursor's image — into a frame the
+    /// GPU owns, and make it the one the window draws next. Called by the thread that writes
+    /// video memory, between its writes, so the copy is one moment of the guest's screen.
+    /// Returns false, having copied nothing, while every other frame is still being drawn
+    /// from; the caller tries again later rather than wait for the GPU.
+    public func capture(_ state: DisplayState) -> Bool {
+        let free = lock.withLock { frames.indices.first { $0 != latest?.frame && frames[$0].inFlight == 0 } }
+        guard let free else { return false }
+        let source = UnsafeRawPointer(vram.contents()), target = frames[free].buffer.contents()
+        func copy(_ offset: Int, _ count: Int) {
+            let from = min(max(0, offset), vramSize), length = min(max(0, count), vramSize - from)
+            (target + from).copyMemory(from: source + from, byteCount: length)
+        }
+        copy(state.start, state.pitch * state.height)
+        if state.cursorVisible { copy(state.cursorBase, 1024) } // 64 rows of 16 bytes
+        lock.withLock { latest = (free, state) }
+        return true
+    }
+
+    /// Draw the frame last captured into `pass`, and return the state it was captured with;
+    /// nil, having drawn nothing, before the first capture. The frame is kept from being
+    /// captured over until `command` has completed, so the caller must commit `command`.
+    public func encodeCaptured(pass: MTLRenderPassDescriptor, command: MTLCommandBuffer,
+                               width: Int, height: Int) -> DisplayState? {
+        let taken: (frame: Frame, state: DisplayState)? = lock.withLock {
+            guard let latest else { return nil }
+            frames[latest.frame].inFlight += 1
+            return (frames[latest.frame], latest.state)
+        }
+        guard let taken else { return nil }
+        let frame = taken.frame
+        command.addCompletedHandler { [lock] _ in lock.withLock { frame.inFlight -= 1 } }
+        encode(taken.state, from: frame.buffer, pass: pass, command: command, width: width, height: height)
+        return taken.state
+    }
+
+    /// Draw a screen held in `memory` into `pass`, centred in a target of `width` × `height`
+    /// points at the largest scale that keeps its shape (a window whose aspect ratio already
+    /// matches gets the whole drawable; a mode change the window has not caught up with is
+    /// letterboxed rather than stretched).
+    private func encode(_ state: DisplayState, from memory: MTLBuffer, pass: MTLRenderPassDescriptor,
+                        command: MTLCommandBuffer, width: Int, height: Int) {
         guard state.width > 0, state.height > 0, width > 0, height > 0,
               let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
         let scale = min(Double(width) / Double(state.width), Double(height) / Double(state.height))
@@ -61,18 +119,34 @@ public final class MetalScanout {
                                         width: shown.width, height: shown.height, znear: 0, zfar: 1))
         var screen = Self.parameters(state)
         encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentBuffer(vram, offset: 0, index: 0)
+        encoder.setFragmentBuffer(memory, offset: 0, index: 0)
         encoder.setFragmentBytes(&screen, length: screen.count * 4, index: 1)
         encoder.setFragmentBytes(state.palette, length: state.palette.count, index: 2)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
     }
 
-    /// The guest's screen as BGRA8 bytes, drawn by the GPU into an offscreen texture of
-    /// `width` × `height` (the guest's own size by default) and read back. Same pipeline as
-    /// the window, no window needed.
+    /// The guest's screen as BGRA8 bytes, drawn by the GPU from video memory as it stands
+    /// into an offscreen texture of `width` × `height` (the guest's own size by default) and
+    /// read back. Same pipeline as the window, no window needed.
     public func render(_ state: DisplayState, width: Int? = nil, height: Int? = nil) throws -> (width: Int, height: Int, pixels: [UInt8]) {
         let w = max(1, width ?? state.width), h = max(1, height ?? state.height)
+        return try offscreen(width: w, height: h) { pass, command in
+            encode(state, from: vram, pass: pass, command: command, width: w, height: h)
+        }
+    }
+
+    /// The frame last captured as BGRA8 bytes at the guest's own size — the picture the
+    /// window shows — or nil before the first capture.
+    public func renderCaptured() throws -> (width: Int, height: Int, pixels: [UInt8])? {
+        guard let state = lock.withLock({ latest?.state }) else { return nil }
+        return try offscreen(width: state.width, height: state.height) { pass, command in
+            _ = encodeCaptured(pass: pass, command: command, width: state.width, height: state.height)
+        }
+    }
+
+    private func offscreen(width w: Int, height h: Int,
+                           _ draw: (MTLRenderPassDescriptor, MTLCommandBuffer) -> Void) throws -> (width: Int, height: Int, pixels: [UInt8]) {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
                                                                   width: w, height: h, mipmapped: false)
         descriptor.storageMode = .shared
@@ -86,7 +160,7 @@ public final class MetalScanout {
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
-        encode(state, pass: pass, command: command, width: w, height: h)
+        draw(pass, command)
         command.commit()
         command.waitUntilCompleted()
         if let error = command.error { throw error }
@@ -97,6 +171,7 @@ public final class MetalScanout {
         }
         return (w, h, pixels)
     }
+
 
     /// The CRTC and cursor registers the shader reads, in the order of its `Screen` structure.
     private static func parameters(_ state: DisplayState) -> [UInt32] {

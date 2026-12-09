@@ -132,6 +132,64 @@ final class MetalScanoutTests: XCTestCase {
         }
     }
 
+    /// What the live window draws is the frame captured for it, not video memory as it stands:
+    /// the guest goes on drawing while the GPU reads the copy, and nothing it writes may reach
+    /// a picture already captured. The cursor's image, kept outside the picture, is part of
+    /// the frame. The next capture shows what was written since.
+    func testWindowDrawsTheCapturedFrameWhateverIsWrittenAfterwards() throws {
+        XCTAssertNil(try scanout.renderCaptured(), "nothing to draw before the first capture")
+        programCRTC(depthCode: 6)
+        set(0x14, UInt32(width / 8 + 3) << 22 | 0x90) // screen at 0x480, pitch 24 pixels wider
+        let cursor = 0x8000                           // past the last row of the picture
+        for k in 0..<1024 { video.vram[cursor + k] = UInt8(truncatingIfNeeded: k &* 11) }
+        set(0x60, 0x1122_3300); set(0x64, 0xFFEE_DD00)
+        set(0x68, UInt32(cursor / 8)); set(0xD0, 0x80)
+        set(0x6C, 4 << 16 | 10)
+        let state = try XCTUnwrap(video.displayState())
+        let captured = try XCTUnwrap(video.snapshot())
+        XCTAssertTrue(scanout.capture(state))
+        for k in 0..<(cursor + 1024) { video.vram[k] = ~video.vram[k] }
+        XCTAssertEqual(try XCTUnwrap(try scanout.renderCaptured()).pixels, captured.pixels,
+                       "a write after the capture reached the window's frame")
+        let later = try XCTUnwrap(video.snapshot())
+        XCTAssertNotEqual(later.pixels, captured.pixels)
+        XCTAssertTrue(scanout.capture(state))
+        XCTAssertEqual(try XCTUnwrap(try scanout.renderCaptured()).pixels, later.pixels)
+    }
+
+    /// A frame the GPU has not finished drawing from is never captured over. With each of the
+    /// three held by a command buffer that has not run, a capture is refused; once those
+    /// buffers have completed it succeeds again.
+    func testCaptureNeverOverwritesAFrameTheGPUStillDrawsFrom() throws {
+        programCRTC(depthCode: 2)
+        let state = try XCTUnwrap(video.displayState())
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
+                                                                  width: width, height: height, mipmapped: false)
+        descriptor.usage = .renderTarget
+        var held: [MTLCommandBuffer] = []
+        for _ in 0..<3 {
+            XCTAssertTrue(scanout.capture(state))
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = try XCTUnwrap(scanout.device.makeTexture(descriptor: descriptor))
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            let command = try XCTUnwrap(scanout.queue.makeCommandBuffer())
+            XCTAssertNotNil(scanout.encodeCaptured(pass: pass, command: command, width: width, height: height))
+            held.append(command)
+        }
+        XCTAssertFalse(scanout.capture(state), "captured over a frame a command buffer still draws from")
+        for command in held { command.commit() }
+        for command in held { command.waitUntilCompleted() }
+        // Metal reports a completed buffer on a thread of its own.
+        let deadline = Date() + 5
+        var captured = false
+        while !captured && Date() < deadline {
+            captured = scanout.capture(state)
+            if !captured { usleep(1000) }
+        }
+        XCTAssertTrue(captured, "no frame was released after its command buffer completed")
+    }
+
     /// A CRTC that is off has no state to draw: the window, the screenshot and the tests all
     /// stop at the same place rather than showing a stale picture.
     func testDisabledCRTCHasNothingToDraw() throws {

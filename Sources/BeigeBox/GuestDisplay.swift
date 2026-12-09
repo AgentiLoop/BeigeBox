@@ -7,13 +7,15 @@ import BeigeBoxCore
 /// the emulated ATI Rage CRTC image in a Metal window (nearest-neighbour,
 /// aspect-preserving). Closing the window or Command-Q stops emulation.
 ///
-/// Nothing about the picture is computed on the processor: the window maps the card's
-/// video memory as a Metal buffer, and the fragment shader does the colour-table lookup,
-/// the 15/16/24/32-bit unpacking and the hardware cursor for each pixel it draws. The
-/// emulation thread only publishes `DisplayState` — where the picture is and what the
-/// palette and cursor registers say — once a guest frame, and says whether anything was
-/// drawn. The window is not animated: it redraws only when that says the picture moved,
-/// so a guest sitting at an idle desktop costs the main thread nothing at all.
+/// The picture is unpacked on the GPU: the fragment shader does the colour-table lookup,
+/// the 15/16/24/32-bit unpacking and the hardware cursor for each pixel it draws. What it
+/// draws from is a captured frame, never the card's live video memory: once a guest frame
+/// the emulation thread publishes `DisplayState` — where the picture is and what the
+/// palette and cursor registers say — and, when anything moved, copies the picture's bytes
+/// into a buffer the GPU owns (`MetalScanout.capture`). The guest goes on writing video
+/// memory while the window draws the copy. The window is not animated: it redraws only
+/// when a new frame was captured, so a guest sitting at an idle desktop costs the main
+/// thread nothing at all.
 final class GuestFrame: @unchecked Sendable {
     private let lock = NSLock()
     private var state: DisplayState?
@@ -32,14 +34,34 @@ final class GuestFrame: @unchecked Sendable {
     private var changed = true
     /// The window asks to be redrawn through this; set once the view exists.
     var needsDisplay: (() -> Void)?
+    /// Copies the guest's picture into a frame for the window, and says whether it could
+    /// (`MetalScanout.capture`). The window sets it after the emulation thread has started.
+    private var capture: (@Sendable (DisplayState) -> Bool)?
+    /// Emulation thread only: a picture that moved has still to be captured.
+    private var uncaptured = false
 
+    func captures(with capture: @escaping @Sendable (DisplayState) -> Bool) {
+        lock.lock(); self.capture = capture; lock.unlock()
+    }
+
+    /// Emulation thread, once a guest frame. A picture that moved is captured here, between
+    /// the guest's writes, before the window is told of it; one that could not be captured
+    /// (no window yet, or every frame still with the GPU) is tried again at the next call.
     func publish(_ s: DisplayState?, drew: Bool) {
         lock.lock()
-        let moved = drew || s != state
-        state = s
-        if moved { changed = true }
+        let moved = drew || uncaptured || s != state
+        let capture = self.capture
         lock.unlock()
-        if moved { needsDisplay?() }
+        guard moved else { return }
+        if let s {
+            uncaptured = capture?(s) != true
+            if uncaptured { return }
+        }
+        lock.lock()
+        state = s
+        changed = true
+        lock.unlock()
+        needsDisplay?()
     }
 
     /// The state to draw, and false when nothing has moved since the last call.
@@ -74,7 +96,10 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     init(device: MTLDevice, shared: GuestFrame, video: ATIRage) throws {
         self.device = device
         self.shared = shared
-        self.scanout = try MetalScanout(device: device, video: video)
+        let scanout = try MetalScanout(device: device, video: video)
+        self.scanout = scanout
+        super.init()
+        shared.captures { scanout.capture($0) }
     }
 
 
@@ -143,17 +168,16 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { view.needsDisplay = true }
 
-    /// Draw one host frame: hand the GPU the card's video memory, the CRTC registers and
-    /// the colour table. The processor touches no pixels here.
+    /// Draw one host frame: hand the GPU the frame last captured, with the CRTC registers
+    /// and the colour table it was captured with. The processor touches no pixels here.
     func draw(in view: MTKView) {
-        let state = shared.take().state
+        let enabled = shared.take().state != nil
         guard let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
               let command = scanout.queue.makeCommandBuffer() else { return }
-        if let state, state.width > 0 {
+        if enabled, let state = scanout.encodeCaptured(pass: pass, command: command,
+                                                       width: drawable.texture.width, height: drawable.texture.height) {
             let size = CGSize(width: state.width, height: state.height)
             if size != shownSize { shownSize = size; self.view?.guestSize = size; takeShape(of: size) }
-            scanout.encode(state, pass: pass, command: command,
-                           width: drawable.texture.width, height: drawable.texture.height)
         } else {
             // A disabled CRTC still needs a presented frame: returning here retains the
             // previous desktop throughout reset, until the ROM enables video again.

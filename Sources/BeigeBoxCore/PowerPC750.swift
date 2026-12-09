@@ -201,7 +201,7 @@ public final class PowerPC750 {
         lastInstruction = last
     }
 
-    private func advanceTime() {
+    @inline(__always) private func advanceTime() {
         elapsedCycles += 1
         if usesCoreClock {
             cyclePhase += 1

@@ -37,6 +37,8 @@ final class QuickDrawAccelerationTests: XCTestCase {
             XCTAssertEqual(Array(UnsafeBufferPointer(start: fast.video.vram, count: 1024)),
                            Array(UnsafeBufferPointer(start: slow.video.vram, count: 1024)))
             XCTAssertEqual(fast.video.drawCount, slow.video.drawCount)
+            XCTAssertEqual(fast.bus.writeGeneration, slow.bus.writeGeneration)
+            XCTAssertEqual(fast.bus.writtenPages, slow.bus.writtenPages)
         }
         XCTAssertEqual(fast.video.rectangleCount, 0)
     }
@@ -60,5 +62,61 @@ final class QuickDrawAccelerationTests: XCTestCase {
         m.cpu.decrementer = .max
         try m.bus.write(4, value: 0x60000000)
         XCTAssertEqual(QuickDrawAcceleration.run(cpu: m.cpu, video: m.video, budget: 18), 0)
+    }
+
+    func testMachineDispatchAcrossDepthsAndApertures() throws {
+        for depth: UInt32 in [2, 3, 4, 6] {
+            for aperture: UInt32 in [0x81000000, 0x81800000] {
+                let fast = try machine(), slow = try machine()
+                for m in [fast, slow] {
+                    m.video.registers[0x1C / 4] = depth << 8
+                    m.video.mach64Enabled = false
+                    m.video.requireSoftwareDrawing = true
+                    m.cpu.msr = PowerPC750.msrFP // untranslated data must work too
+                    m.cpu.gpr[12] = aperture + 0x100
+                    m.cpu.ctr = 3
+                }
+                fast.standardDrawing = true
+                try fast.run(54)
+                try slow.run(54)
+                XCTAssertEqual(fast.acceleratedSpans, 3)
+                XCTAssertEqual(fast.cpu.pc, slow.cpu.pc)
+                XCTAssertEqual(fast.cpu.timeBase, slow.cpu.timeBase)
+                XCTAssertEqual(fast.cpu.elapsedCycles, slow.cpu.elapsedCycles)
+                XCTAssertEqual(fast.bus.writeGeneration, slow.bus.writeGeneration)
+                XCTAssertEqual(fast.bus.writtenPages, slow.bus.writtenPages)
+                XCTAssertEqual(Array(UnsafeBufferPointer(start: fast.video.vram, count: 1024)),
+                               Array(UnsafeBufferPointer(start: slow.video.vram, count: 1024)))
+                XCTAssertEqual(fast.video.rectangleCount, 0)
+            }
+        }
+    }
+
+    func testTracingAndRegisterOverlaysUseInterpreter() throws {
+        let m = try machine()
+        m.standardDrawing = true
+        var writes = 0
+        m.bus.accessHook = { _, _, write, _ in if write { writes += 1 } }
+        try m.run(18)
+        XCTAssertEqual(m.acceleratedSpans, 0)
+        XCTAssertEqual(writes, 32)
+        m.bus.accessHook = nil
+        try m.video.write(offset: 0x18, width: 4, value: UInt32(0x81800000).byteSwapped)
+        XCTAssertEqual(QuickDrawAcceleration.run(cpu: m.cpu, video: m.video, budget: 18), 0)
+        try m.video.write(offset: 0x18, width: 4, value: 0)
+        try m.video.write(offset: 0x30, width: 4, value: UInt32(0x81800001).byteSwapped)
+        XCTAssertEqual(QuickDrawAcceleration.run(cpu: m.cpu, video: m.video, budget: 18), 0)
+    }
+
+    func testUnknownAcceleratorCannotSilentlyDropCommands() throws {
+        let m = try machine()
+        m.video.mach64Enabled = false
+        m.video.requireSoftwareDrawing = true
+        try m.video.write(offset: 0x18, width: 4, value: UInt32(0x80800000).byteSwapped)
+        for base: UInt32 in [0x817FFC00, 0x81FFFC00, 0x80800400] {
+            XCTAssertThrowsError(try m.video.memoryWrite(base + 0x118, width: 4, value: 0x00010001))
+            XCTAssertThrowsError(try m.video.memoryWrite(base + 0x2EC, width: 4, value: 0x00010001))
+        }
+        XCTAssertEqual(m.video.rectangleCount, 0)
     }
 }

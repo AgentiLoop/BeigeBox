@@ -26,8 +26,10 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     /// the second 8 MiB has no aperture address (model choice: the reference does not say where
     /// a 16 MiB card shows it) and is reached by the drawing engine and the CRTC, whose offsets
     /// start in the first 8 MiB and whose surfaces may run past it. The Mac OS ROM's driver
-    /// does not take the size from MEM_CNTL: it tests 0.5, 1, 2, 4, 6 and 8 MiB through the
-    /// aperture and leaves size code 11 (8 MiB) there, so it uses 8 MiB (trace of 2026-12-09).
+    /// does not take the size from MEM_CNTL: it tests the sizes in its own tables, which end at
+    /// 8 MiB, through the aperture. `VideoMemoryPatch` gives the last entry of those tables, in
+    /// guest RAM, this size; the driver then tests 8 KiB below the top of the aperture, which
+    /// here is the same memory as 8 KiB below 8 MiB, and records 16 MiB (traces of 2026-12-09).
     public static let vramSize = 16 * 1024 * 1024
     /// Page-aligned, so that Metal can map it as a buffer the GPU reads the picture from
     /// without the processor copying or converting anything (GuestDisplay.swift).
@@ -121,6 +123,11 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     /// Instruction counter supplied by the machine for raster timing.
     public var clock: () -> UInt64 = { 0 }
     public var instructionsPerFrame: UInt64 = 2_000_000
+    /// The MEM_SIZE code MEM_CNTL holds at reset: the one for `vramSize`.
+    public static let memorySizeCode: UInt8 = 15
+    /// Called when the guest reads MEM_CNTL's size byte, before it gets the value: a driver
+    /// that sizes video memory reads it first (VideoMemoryPatch).
+    public var memorySizeRead: (() -> Void)?
 
     public init() {
         vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: Self.vramAlignment)
@@ -140,7 +147,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         memoryBase = 0; ioBase = 0; registerBase = 0; command = 0; romBase = 0
         hostTransfer = nil
         configMisc = [UInt8](repeating: 0, count: 256)
-        registers[0xB0 / 4] = 0x0000_000F           // MEM_CNTL: 16 MiB (size code of the GT-B and later; matches vramSize)
+        registers[0xB0 / 4] = UInt32(Self.memorySizeCode) // MEM_CNTL: 16 MiB (size code of the GT-B and later; matches vramSize)
         registers[0xE0 / 4] = 0x7C00_4750           // CONFIG_CHIP_ID: GT-C (Rage Pro), revision byte 0x7C (model choice)
         registers[0xE4 / 4] = 0x0000_0205           // CONFIG_STAT0: SGRAM (model choice)
         registers[0xC4 / 4] = 0x0000_0100           // DAC_CNTL: 8-bit DAC
@@ -389,6 +396,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
             default: return UInt8(dacReadIndex)
             }
         case 0x78 / 4: value = (value & ~0x3100) | senseLines
+        case 0xB0 / 4: if shift == 0 { memorySizeRead?() }
         case 0x310 / 4: value = 0 // FIFO_STAT: empty
         // GUI_STAT: engine idle. Bits 16–23 = free FIFO entries: before a mode change the Mac OS
         // driver loops until enough are free, so 0 here hung it on a grey screen.

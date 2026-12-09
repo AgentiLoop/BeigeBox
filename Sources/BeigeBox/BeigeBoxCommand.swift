@@ -259,6 +259,11 @@ struct BeigeBoxCommand {
                 // Guest time actually elapsed, against host time, so a host that cannot keep
                 // up is reported as a measured ratio instead of silently running slow.
                 var guestCycles = UInt64(0)
+                // A run of passes in which the guest drew, ended by three passes in which it
+                // did not. One that lasts several frames is a redraw the window shows in
+                // progress, so it is reported with what it was made of.
+                var burst = (passes: 0, fromCycles: UInt64(0), toCycles: UInt64(0), fromHost: 0.0, toHost: 0.0,
+                             writes: UInt64(0), rectangles: 0, slowest: 0.0), quiet = 0
                 let pacingFrom = ProcessInfo.processInfo.systemUptime
                 log("START live display, budget \(budget) instructions, "
                     + (turbo ? "UNTHROTTLED: no real-time target (BEIGEBOX_TURBO)"
@@ -274,6 +279,7 @@ struct BeigeBoxCommand {
                     diskCommands = commands
                     let diskActive = started < diskActiveUntil
                     let work = m.video.drawCount &+ UInt64(m.video.rectangleCount)
+                    let writesBefore = m.video.drawCount, rectanglesBefore = m.video.rectangleCount
                     let drew = work != activity
                     let typed = shared.inputCount != inputs
                     if idleFrames > 0 {
@@ -343,6 +349,26 @@ struct BeigeBoxCommand {
                     if resting { m.idle(frame - instructions) }
                     let elapsedGuest = m.cpu.elapsedCycles - cyclesBefore
                     guestCycles += elapsedGuest
+                    let hostPass = ProcessInfo.processInfo.systemUptime - started
+                    let wrote = m.video.drawCount >= writesBefore ? m.video.drawCount - writesBefore : 0
+                    let rectangles = max(0, m.video.rectangleCount - rectanglesBefore)
+                    if wrote > 0 || rectangles > 0 {
+                        if burst.passes == 0 { burst.fromCycles = guestCycles - elapsedGuest; burst.fromHost = started }
+                        burst.passes += 1; burst.toCycles = guestCycles; burst.toHost = started + hostPass
+                        burst.writes += wrote; burst.rectangles += rectangles
+                        burst.slowest = max(burst.slowest, hostPass)
+                        quiet = 0
+                    } else if burst.passes > 0 {
+                        quiet += 1
+                        if quiet == 3 {
+                            let frames = Double(burst.toCycles - burst.fromCycles) / Double(frame)
+                            if frames >= 6 {
+                                log(String(format: "DRAW: %.0f frames of guest time (%.2f s host), drawing in %d passes: %llu framebuffer writes, %d engine rectangles, slowest pass %.1f ms host",
+                                           frames, burst.toHost - burst.fromHost, burst.passes, burst.writes, burst.rectangles, burst.slowest * 1000))
+                            }
+                            burst = (0, 0, 0, 0, 0, 0, 0, 0)
+                        }
+                    }
                     shared.publish(m.video.displayState(), drew: m.video.drawCount &+ UInt64(m.video.rectangleCount) != work)
                     if m.heathrow.sound.framesPlayed != audioFrames {
                         audioFrames = m.heathrow.sound.framesPlayed

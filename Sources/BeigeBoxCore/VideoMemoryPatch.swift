@@ -44,4 +44,32 @@ public enum VideoMemoryPatch {
         }
         return found
     }
+
+    /// The driver's limit on colour depth, which is not the memory's size: for each memory
+    /// type (CONFIG_STAT0 bits 2–0) the largest product of pixel clock, in 10 kHz, and bytes
+    /// per pixel it will run. A mode's deepest pixel is the smaller of (size − 4 KiB) / (width ×
+    /// height) and limit / clock bytes (disassembly of 2026-12-09: 0x5361C, table at TOC + 0xF94
+    /// in a `78F57389` boot). The three SGRAM types have 75600, which is 189 MHz in millions
+    /// of colours, so 1600×1200 at 75 Hz (202.50 MHz) stopped at thousands whatever the size.
+    static let bandwidths: [UInt32] = [0, 23200, 23200, 23200, 75600, 75600, 75600, 43200]
+    static let bandwidthSignature: [UInt8] = bandwidths.flatMap { [UInt8($0 >> 24), UInt8($0 >> 16 & 0xFF), UInt8($0 >> 8 & 0xFF), UInt8($0 & 0xFF)] }
+
+    /// Millions of colours at the fastest pixel clock in the driver's mode table, 216.00 MHz:
+    /// the emulated memory has no bandwidth to run out of.
+    public static let bandwidth: UInt32 = 4 * 21600
+
+    /// Gives the entry for `memoryType` in every copy of the limit table in `ram` the value
+    /// `bandwidth`. Returns where each copy was found; each is changed once.
+    public static func patchBandwidth(ram: UnsafeMutablePointer<UInt8>, size: Int, memoryType: Int) -> [Int] {
+        guard (0..<8).contains(memoryType), bandwidths[memoryType] < bandwidth else { return [] }
+        var found: [Int] = [], from = 0
+        while size - from >= bandwidthSignature.count,
+              let match = bandwidthSignature.withUnsafeBytes({ memmem(ram + from, size - from, $0.baseAddress!, $0.count) }) {
+            let at = UnsafeRawPointer(match) - UnsafeRawPointer(ram)
+            for k in 0..<4 { ram[at + memoryType * 4 + k] = UInt8(truncatingIfNeeded: bandwidth >> UInt32((3 - k) * 8)) }
+            found.append(at)
+            from = at + bandwidthSignature.count
+        }
+        return found
+    }
 }

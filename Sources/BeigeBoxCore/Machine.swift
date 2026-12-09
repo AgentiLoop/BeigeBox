@@ -36,6 +36,8 @@ public final class Machine {
     /// Where in guest RAM the video driver's memory-size tables were found and given the
     /// card's real size (VideoMemoryPatch), one address for each time it happened.
     public private(set) var videoMemoryPatches: [Int] = []
+    /// Where its colour-depth limit table was found and raised (VideoMemoryPatch.patchBandwidth).
+    public private(set) var videoBandwidthPatches: [Int] = []
 
     public init(rom: [UInt8], ramSize: Int, machineID: UInt16 = 0x00EC) throws {
         bus = try MemoryBus(ramSize: ramSize, rom: rom)
@@ -61,6 +63,8 @@ public final class Machine {
         video.memorySizeRead = { [unowned self] in
             videoMemoryPatches += VideoMemoryPatch.patch(ram: bus.ramPointer, size: bus.ramSize,
                                                          videoMemory: ATIRage.vramSize, code: ATIRage.memorySizeCode)
+            videoBandwidthPatches += VideoMemoryPatch.patchBandwidth(ram: bus.ramPointer, size: bus.ramSize,
+                                                                     memoryType: Int(video.registers[0xE4 / 4] & 7))
         }
         cuda.onReset = { [unowned self] in self.resetRequested = true }
         cuda.onPowerDown = { [unowned self] in self.poweredOff = true }

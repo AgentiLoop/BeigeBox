@@ -65,4 +65,34 @@ final class VideoMemoryPatchTests: XCTestCase {
         XCTAssertEqual(machine.bus.ramPointer[0x62938 + 37], 15)
         XCTAssertTrue(machine.diagnostics().contains("driver size tables patched at 0x00062938"))
     }
+
+    /// The driver's depth limit by memory type, as found at RAM 0x62764 in a `78F57389` boot:
+    /// pixel clock (10 kHz) × bytes per pixel. SGRAM's 75600 allows millions of colours up to
+    /// 189 MHz, which leaves 1600×1200 at 75 Hz (202.50 MHz) at thousands.
+    private let limits: [UInt8] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5A, 0xA0, 0x00, 0x00, 0x5A, 0xA0, 0x00, 0x00, 0x5A, 0xA0,
+        0x00, 0x01, 0x27, 0x50, 0x00, 0x01, 0x27, 0x50, 0x00, 0x01, 0x27, 0x50, 0x00, 0x00, 0xA8, 0xC0,
+    ]
+
+    func testDepthLimitOfTheCardsMemoryTypeAllowsMillionsAtEveryPixelClock() throws {
+        let rom = (0..<(MemoryBus.romSize / 4)).flatMap { _ in [UInt8]([0x48, 0, 0, 0]) }
+        let machine = try Machine(rom: rom, ramSize: 1 << 20)
+        try machine.video.write(offset: 0x10, width: 4, value: UInt32(0x8100_0000).byteSwapped)
+        try machine.video.write(offset: 0x04, width: 2, value: 0x0200) // memory space
+        for (k, byte) in limits.enumerated() { machine.bus.ramPointer[0x62764 + k] = byte }
+        XCTAssertEqual(try machine.video.memoryRead(0x817F_FCE4, width: 1) & 7, 5) // CONFIG_STAT0: SGRAM
+        _ = try machine.video.memoryRead(0x817F_FCB0, width: 1)
+        XCTAssertEqual(machine.videoBandwidthPatches, [0x62764])
+        // Only type 5's entry changes, and 1600×1200 at 75 Hz now gets four bytes a pixel.
+        for type in 0..<8 where type != 5 {
+            XCTAssertEqual((0..<4).map { machine.bus.ramPointer[0x62764 + type * 4 + $0] }, Array(limits[(type * 4)..<(type * 4 + 4)]))
+        }
+        let limit = try machine.bus.read(0x62764 + 5 * 4)
+        XCTAssertEqual(limit, 86400)
+        XCTAssertEqual(75600 / 20250, 3)
+        XCTAssertGreaterThanOrEqual(limit / 20250, 4)
+        _ = try machine.video.memoryRead(0x817F_FCB0, width: 1)
+        XCTAssertEqual(machine.videoBandwidthPatches, [0x62764])
+        XCTAssertTrue(machine.diagnostics().contains("depth limit table at 0x00062764"))
+    }
 }

@@ -27,7 +27,8 @@ extension Machine {
         lines.append("DIAG Heathrow: events \(hex(h.interruptEvents[0]))/\(hex(h.interruptEvents[1])) enables \(hex(h.interruptEnables[0]))/\(hex(h.interruptEnables[1])) levels \(hex(h.interruptLevels[0]))/\(hex(h.interruptLevels[1])) output latch \(h.outputLatch) previousActive \(hex(h.previousActive[0]))/\(hex(h.previousActive[1]))")
         lines.append("DIAG ATI: CRTC_INT_CNTL \(hex(video.registers[0x18 / 4])) low-byte writes \(video.intControlWrites)")
         lines.append("DIAG ATI engine: \(video.rectangleCount) rectangles; not implemented: " + video.unsupportedDraws.sorted { $0.value > $1.value }.map { "\($0.key)×\($0.value)" }.joined(separator: ", "))
-        lines.append("DIAG ATI memory: \(ATIRage.vramSize >> 20) MiB, MEM_CNTL \(hex(video.registers[0xB0 / 4])), driver size tables patched at " + videoMemoryPatches.map { hex(UInt32($0)) }.joined(separator: " "))
+        lines.append("DIAG ATI memory: \(ATIRage.vramSize >> 20) MiB, MEM_CNTL \(hex(video.registers[0xB0 / 4])), driver size tables patched at " + videoMemoryPatches.map { hex(UInt32($0)) }.joined(separator: " ")
+                     + ", depth limit table at " + videoBandwidthPatches.map { hex(UInt32($0)) }.joined(separator: " "))
         lines.append("DIAG ATI cursor: GEN_TEST_CNTL/CLR0/CLR1/OFFSET/POSN/OFF " + video.cursorRegisters.map { hex($0) }.joined(separator: " "))
         var detail: [String] = []
         for (key, n) in h.unmodeledDetail.sorted(by: { $0.value > $1.value }).prefix(20) {

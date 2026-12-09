@@ -44,6 +44,61 @@ final class ExecutionPerformanceTests: XCTestCase {
         XCTAssertEqual(machine.cpu.exceptionCounts[0x900], 1)
         XCTAssertEqual(machine.cpu.timeBase, 1)
     }
+    func testMSRTranslationChangesInvalidateEveryCachedEntry() throws {
+        let cpu = try machine().cpu
+        for bit in [PowerPC750.msrPR, PowerPC750.msrIR, PowerPC750.msrDR] {
+            for index in 0..<PowerPC750.tlbSize {
+                cpu.iTag[index] = UInt32(index + 1)
+                cpu.rTag[index] = UInt32(index + 2)
+                cpu.wTag[index] = UInt32(index + 3)
+            }
+            cpu.fetchPage = 0
+            cpu.fetchBase = cpu.bus.ramPointer
+            cpu.msr ^= bit
+            XCTAssertEqual(cpu.fetchPage, 1)
+            XCTAssertNil(cpu.fetchBase)
+            XCTAssertTrue(cpu.iTag.values.allSatisfy { $0 == 0 })
+            XCTAssertTrue(cpu.rTag.values.allSatisfy { $0 == 0 })
+            XCTAssertTrue(cpu.wTag.values.allSatisfy { $0 == 0 })
+        }
+    }
+
+    func testMSRUnrelatedChangesPreserveTranslationsAndCountDozeEdges() throws {
+        let cpu = try machine().cpu
+        cpu.iTag[0] = 1; cpu.rTag[0] = 2; cpu.wTag[0] = 3
+        cpu.fetchPage = 0
+        cpu.fetchBase = cpu.bus.ramPointer
+        cpu.msr |= PowerPC750.msrEE | PowerPC750.msrPOW
+        cpu.msr |= PowerPC750.msrFP
+        XCTAssertEqual(cpu.dozeCount, 1)
+        XCTAssertEqual(cpu.iTag[0], 1)
+        XCTAssertEqual(cpu.rTag[0], 2)
+        XCTAssertEqual(cpu.wTag[0], 3)
+        XCTAssertEqual(cpu.fetchPage, 0)
+        XCTAssertEqual(cpu.fetchBase, cpu.bus.ramPointer)
+        cpu.msr &= ~PowerPC750.msrPOW
+        cpu.msr |= PowerPC750.msrPOW
+        XCTAssertEqual(cpu.dozeCount, 2)
+    }
+
+    func testPrintMSRTranslationSwitchThroughput() throws {
+        #if DEBUG
+        throw XCTSkip("throughput is only meaningful in a release build")
+        #else
+        let cpu = try machine().cpu
+        let switches = 200_000
+        var best = Double.infinity
+        for _ in 0..<5 {
+            let started = ProcessInfo.processInfo.systemUptime
+            for _ in 0..<switches { cpu.msr ^= PowerPC750.msrIR | PowerPC750.msrDR }
+            best = min(best, ProcessInfo.processInfo.systemUptime - started)
+        }
+        print("MSR translation switches: \(Double(switches) / best / 1e6) M/s (best of 5)")
+        XCTAssertEqual(cpu.msr, PowerPC750.msrIP)
+        #endif
+    }
+
+
 
     func testHookCanAssertInterruptBeforeInstruction() throws {
         let machine = try machine()

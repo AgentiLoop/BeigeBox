@@ -266,7 +266,7 @@ struct BeigeBoxCommand {
                     + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)"))
                 while done < budget && !shared.stop {
                     let started = ProcessInfo.processInfo.systemUptime
-                    let cyclesBefore = m.cpu.elapsedCycles
+                    var cyclesBefore = m.cpu.elapsedCycles
                     let commands = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
                         &+ UInt64(m.heathrow.mesh.cdbCount)
                     let pendingDisk = m.heathrow.ide.contains { $0.read(register: 22, width: 1) & 0x88 != 0 }
@@ -306,6 +306,7 @@ struct BeigeBoxCommand {
                             try m.run(instructions / 8 + (part == 0 ? instructions % 8 : 0))
                             if m.resetCount != resets {
                                 resets = m.resetCount
+                                cyclesBefore = 0 // the reset restarted the guest's cycle counter
                                 lastTicks = 0
                                 idleFrames = 0
                                 diskActiveUntil = 0

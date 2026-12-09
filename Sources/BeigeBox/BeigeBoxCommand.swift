@@ -40,6 +40,8 @@ struct BeigeBoxCommand {
                            INIT in RAM; unsupported drivers requesting Mach64 stop explicitly.
                            No extensions or disk settings are changed.
               --mach64 on|off  legacy alias for --graphics mach|direct.
+              --jit on|off  compile guest code to host code instead of interpreting it,
+                           default off. Same guest behaviour, instruction for instruction.
               --cpu-speed 1|1.5|2  guest processor speed, default 1: 33.41 million instructions
                            a guest second; 2 is 66.82 million. The guest's clock, sound and
                            devices keep real time; the host does the extra work.
@@ -97,7 +99,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -146,6 +148,11 @@ struct BeigeBoxCommand {
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024, instructionsPerTimeBaseTick: perTick)
         if let speed = options["--cpu-speed"] {
             print("Guest CPU speed: \(speed)x, \(machine.cuda.instructionsPerSecond) instructions per guest second")
+        }
+        if let jit = options["--jit"] {
+            guard ["on", "off"].contains(jit) else { throw EmulationError.configuration("--jit requires on|off") }
+            machine.compilesBlocks = jit == "on"
+            print(jit == "off" ? "JIT: off" : machine.compilesBlocks ? "JIT: on" : "JIT: not available on this host; interpreting")
         }
         machine.video.mach64Enabled = graphics == "mach"
         machine.video.requireSoftwareDrawing = graphics != "mach"
@@ -880,6 +887,10 @@ struct BeigeBoxCommand {
 
     static func dump(_ cpu: PowerPC750) {
         print("Retired: \(cpu.retired) | PC=\(hex(cpu.pc)) MSR=\(hex(cpu.msr)) CR=\(hex(cpu.cr))")
+        let jit = cpu.jitCounts
+        if jit.compiled > 0 {
+            print("JIT: \(jit.compiled) blocks compiled, \(jit.runs) runs, \(jit.instructions) instructions (\(String(format: "%.1f", Double(jit.instructions) * 100 / Double(max(1, cpu.retired))))% of those retired)")
+        }
         print("LR=\(hex(cpu.lr)) CTR=\(hex(cpu.ctr)) XER=\(hex(cpu.xer))")
         for row in stride(from: 0, to: 32, by: 4) {
             print((row..<(row + 4)).map { "r\($0)=\(hex(cpu.gpr[$0]))" }.joined(separator: " "))

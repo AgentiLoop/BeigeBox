@@ -1,0 +1,236 @@
+import XCTest
+@testable import BeigeBoxCore
+
+/// Compiled blocks against the interpreter. The block compiler (PowerPC750+JIT.swift) is
+/// only allowed to be faster: two machines are given the same program, one interprets it
+/// and one compiles it, and after every stretch of instructions everything the guest could
+/// observe must be the same in both — registers, the pc, guest time, the counters and
+/// memory. The stretches have random lengths so that slices end in the middle of blocks.
+final class JITDifferentialTests: XCTestCase {
+    private struct Random {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+        mutating func below(_ n: Int) -> Int { Int(next() % UInt64(n)) }
+        mutating func word() -> UInt32 { UInt32(truncatingIfNeeded: next()) }
+        /// A register the program may write: not the two data pointers or the index.
+        mutating func target() -> UInt32 { UInt32(4 + below(24)) }
+        mutating func any() -> UInt32 { UInt32(below(28)) }
+    }
+
+    private static let programAt: UInt32 = 0x2000
+    private static let ramSize = 1 << 20
+
+    private func d(_ op: UInt32, _ rd: UInt32, _ ra: UInt32, _ imm: Int) -> UInt32 {
+        op << 26 | rd << 21 | ra << 16 | UInt32(truncatingIfNeeded: imm) & 0xFFFF
+    }
+    private func x(_ rd: UInt32, _ ra: UInt32, _ rb: UInt32, _ xo: UInt32, rc: UInt32 = 0) -> UInt32 {
+        31 << 26 | rd << 21 | ra << 16 | rb << 11 | xo << 1 | rc
+    }
+    private func spr(_ xo: UInt32, _ register: UInt32, _ number: UInt32) -> UInt32 {
+        31 << 26 | register << 21 | (number & 31) << 16 | (number >> 5) << 11 | xo << 1
+    }
+
+    /// A random program of about `length` instructions: every kind the compiler has its
+    /// own code for, the register-only ones it hands to the interpreter one at a time, some
+    /// it refuses, branches both ways, stores into the code that is running and writes to
+    /// the decrementer. r1 and r2 point at data and r3 is a small index.
+    private func program(_ random: inout Random, length: Int) -> [UInt32] {
+        var code: [UInt32] = []
+        func here() -> Int { Int(Self.programAt) + code.count * 4 }
+        while code.count < length {
+            let base = UInt32(1 + random.below(2)), t = random.target(), s = random.any()
+            switch random.below(40) {
+            case 0: code.append(d(14, t, random.below(3) == 0 ? 0 : random.any(), random.below(65536)))          // addi, li
+            case 1: code.append(d(15, t, random.below(3) == 0 ? 0 : random.any(), random.below(65536)))          // addis, lis
+            case 2: code.append(d(UInt32(24 + random.below(4)), s, t, random.below(65536)))                      // ori, oris, xori, xoris
+            case 3: code.append(d(UInt32(28 + random.below(2)), s, t, random.below(65536)))                      // andi., andis.
+            case 4, 5: // rlwinm, rlwimi, rlwnm, with and without Rc
+                let op: UInt32 = [20, 21, 21, 23][random.below(4)]
+                code.append(op << 26 | s << 21 | t << 16 | UInt32(random.below(32)) << 11
+                            | UInt32(random.below(32)) << 6 | UInt32(random.below(32)) << 1 | UInt32(random.below(4) == 0 ? 1 : 0))
+            case 6: code.append(d(UInt32(10 + random.below(2)), UInt32(random.below(8)) << 2, s, random.below(65536)))  // cmpli, cmpi
+            case 7: code.append(x(UInt32(random.below(8)) << 2, s, random.any(), random.below(2) == 0 ? 0 : 32))         // cmp, cmpl
+            case 8, 9, 10: // lwz, lbz, lhz, lha
+                code.append(d([32, 34, 40, 42][random.below(4)], t, base, random.below(0x1000) - 0x800))
+            case 11: // their update forms, the pointer moving a little
+                code.append(d([33, 35, 41, 43][random.below(4)], t, base, random.below(128) - 64))
+            case 12, 13, 14: code.append(d([36, 38, 44][random.below(3)], s, base, random.below(0x1000) - 0x800))  // stw, stb, sth
+            case 15: code.append(d([37, 39, 45][random.below(3)], s, base, random.below(128) - 64))                 // stwu, stbu, sthu
+            case 16, 17: code.append(x(t, base, 3, [23, 87, 279, 343][random.below(4)]))                             // lwzx, lbzx, lhzx, lhax
+            case 18: code.append(x(s, base, 3, [151, 215, 407][random.below(3)]))                                    // stwx, stbx, sthx
+            case 19: code.append(x(t, base, 3, [55, 119, 311, 375][random.below(4)]))                                // lwzux and the others
+            case 20: code.append(x(s, base, 3, [183, 247, 439][random.below(3)]))                                    // stwux and the others
+            case 21, 22: // add, addc, adde, subf, subfc, subfe, mullw, divw, divwu, neg, addze, with OE and Rc
+                let xo: UInt32 = [266, 10, 138, 40, 8, 136, 235, 491, 459, 104, 202][random.below(11)]
+                code.append(x(t, s, random.any(), xo | (random.below(4) == 0 ? 512 : 0), rc: UInt32(random.below(3) == 0 ? 1 : 0)))
+            case 23, 24: // and, or, xor, nand, nor, andc, slw, srw, sraw, srawi, extsh, extsb, cntlzw
+                let xo: UInt32 = [28, 444, 316, 476, 124, 60, 24, 536, 792, 824, 922, 954, 26][random.below(13)]
+                code.append(x(s, t, random.any(), xo, rc: UInt32(random.below(3) == 0 ? 1 : 0)))
+            case 25: code.append(x(t, 0, 0, 19))                                                     // mfcr
+            case 26: code.append(31 << 26 | s << 21 | UInt32(random.below(256)) << 12 | 144 << 1)   // mtcrf
+            case 27: // cr logic
+                code.append(19 << 26 | UInt32(random.below(32)) << 21 | UInt32(random.below(32)) << 16
+                            | UInt32(random.below(32)) << 11 | [33, 129, 193, 225, 257, 289, 417, 449][random.below(8)] << 1)
+            case 28: code.append(spr(339, t, [1, 8, 9][random.below(3)]))  // mfxer, mflr, mfctr
+            case 29: code.append(spr(467, s, [1, 8, 9][random.below(3)]))  // mtxer, mtlr, mtctr
+            case 30: code.append(spr(371, t, 268))                         // mftb
+            case 31: code.append(31 << 26 | UInt32(random.below(8)) << 23 | 512 << 1) // mcrxr
+            case 32, 33: // a conditional branch over the next instruction, counting or not
+                code.append(16 << 26 | [12, 4, 20, 16, 18, 8, 0, 10][random.below(8)] << 21 | UInt32(random.below(32)) << 16 | 8)
+            case 34: code.append(18 << 26 | 8 | UInt32(random.below(2)))   // b or bl over the next instruction
+            case 35: // blr, conditional or not, over one instruction
+                code += [18 << 26 | 4 | 1, spr(339, 28, 8), d(14, 28, 28, 20), spr(467, 28, 8),
+                         19 << 26 | [20, 12, 4, 16][random.below(4)] << 21 | UInt32(random.below(32)) << 16 | 16 << 1 | UInt32(random.below(2))]
+            case 36: // bctr the same way
+                let landing = here() + 5 * 4
+                code += [d(15, 28, 0, landing >> 16), d(24, 28, 28, landing & 0xFFFF), spr(467, 28, 9),
+                         19 << 26 | [20, 12, 4][random.below(3)] << 21 | UInt32(random.below(32)) << 16 | 528 << 1, d(14, 29, 29, 1)]
+            case 37: // a store into the block that is running: the second instruction after it
+                let replacement = d(14, 29, 29, 7)
+                code += [d(15, 30, 0, Int(replacement >> 16)), d(24, 30, 30, Int(replacement & 0xFFFF)),
+                         d(36, 30, 0, here() + 4 * 4), d(14, 29, 29, 1), d(14, 29, 29, 1)]
+            case 38: // a decrementer about to run out, with interrupts on
+                code += [d(14, 31, 0, 1 + random.below(40)), spr(467, 31, 22)]
+            default: code.append(19 << 26 | 150 << 1) // isync
+            }
+        }
+        code += [UInt32](repeating: 0x6000_0000, count: 4) // nops for a last branch to land on
+        code.append(0x4800_0000)                           // and then: b .
+        return code
+    }
+
+    private func machine(_ code: [UInt32], seed: UInt64, translated: Bool, compiled: Bool) throws -> Machine {
+        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: Self.ramSize)
+        var random = Random(state: seed ^ 0x5EED)
+        for index in 0..<32 { machine.cpu.gpr[index] = random.word() }
+        machine.cpu.gpr[1] = 0x40000; machine.cpu.gpr[2] = 0x48001; machine.cpu.gpr[3] = UInt32(random.below(200))
+        machine.cpu.cr = random.word(); machine.cpu.xer = random.word() & 0xE000_007F
+        machine.cpu.lr = random.word(); machine.cpu.ctr = UInt32(random.below(6))
+        for offset in stride(from: 0x38000, to: 0x50000, by: 4) { try machine.bus.write(UInt32(offset), value: random.word()) }
+        for (index, word) in code.enumerated() { try machine.bus.write(Self.programAt + UInt32(index * 4), value: word) }
+        try machine.bus.write(0x900, value: 19 << 26 | 50 << 1) // the decrementer's handler: rfi
+        if translated {
+            // One block translation over the first 256 MiB for code and for data.
+            machine.cpu.ibat = [0x0000_1FFE, 0x0000_0002] + [UInt32](repeating: 0, count: 6)
+            machine.cpu.dbat = [0x0000_1FFE, 0x0000_0002] + [UInt32](repeating: 0, count: 6)
+        }
+        machine.cpu.msr = PowerPC750.msrEE | (translated ? PowerPC750.msrIR | PowerPC750.msrDR : 0)
+        machine.cpu.pc = Self.programAt
+        machine.compilesBlocks = compiled
+        return machine
+    }
+
+    /// Everything of the two machines that must agree, as the names of what does not.
+    private func differences(_ a: Machine, _ b: Machine) -> [String] {
+        var found: [String] = []
+        let p = a.cpu, q = b.cpu
+        func check<T: Equatable>(_ name: String, _ left: T, _ right: T) {
+            if left != right { found.append("\(name) \(left) != \(right)") }
+        }
+        for index in 0..<32 { check("r\(index)", p.gpr[index], q.gpr[index]) }
+        check("pc", p.pc, q.pc); check("cr", p.cr, q.cr); check("xer", p.xer, q.xer)
+        check("lr", p.lr, q.lr); check("ctr", p.ctr, q.ctr); check("msr", p.msr, q.msr)
+        check("srr0", p.srr0, q.srr0); check("srr1", p.srr1, q.srr1)
+        check("retired", p.retired, q.retired); check("attempted", p.attemptedSteps, q.attemptedSteps)
+        check("cycles", p.elapsedCycles, q.elapsedCycles); check("time base", p.timeBase, q.timeBase)
+        check("decrementer", p.decrementer, q.decrementer); check("decrementer pending", p.decrementerPending, q.decrementerPending)
+        if memcmp(a.bus.ramPointer, b.bus.ramPointer, Self.ramSize) != 0 { found.append("memory") }
+        return found
+    }
+
+    private func compare(seeds: Range<UInt64>, translated: Bool) throws {
+        var compiledInstructions: UInt64 = 0, retired: UInt64 = 0
+        for seed in seeds {
+            var random = Random(state: seed)
+            let code = program(&random, length: 300)
+            let interpreted = try machine(code, seed: seed, translated: translated, compiled: false)
+            let compiled = try machine(code, seed: seed, translated: translated, compiled: true)
+            guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+            var remaining = code.count * 3, stretch = 0
+            while remaining > 0 {
+                let count = min(remaining, 1 + random.below(150))
+                var stopped: [String] = []
+                for machine in [interpreted, compiled] {
+                    do { try machine.run(count) } catch { stopped.append("\(error)") }
+                }
+                if stopped.count == 1 || (stopped.count == 2 && stopped[0] != stopped[1]) {
+                    return XCTFail("seed \(seed), stretch \(stretch): one stopped and the other did not, or differently: \(stopped)")
+                }
+                let found = differences(interpreted, compiled)
+                if !found.isEmpty {
+                    return XCTFail("seed \(seed), translated \(translated), stretch \(stretch) of \(count) instructions ending at pc \(hex(interpreted.cpu.pc)): " + found.prefix(8).joined(separator: "; "))
+                }
+                if !stopped.isEmpty { break }
+                remaining -= count
+                stretch += 1
+            }
+            compiledInstructions += compiled.cpu.jitCounts.instructions
+            retired += compiled.cpu.retired
+        }
+        XCTAssertGreaterThan(compiledInstructions, retired / 2, "the compiler ran less than half of the instructions: nothing was tested")
+    }
+
+    func testCompiledBlocksMatchTheInterpreterInRealMode() throws {
+        try compare(seeds: 0..<400, translated: false)
+    }
+
+    func testCompiledBlocksMatchTheInterpreterWithTranslationOn() throws {
+        try compare(seeds: 1000..<1400, translated: true)
+    }
+
+    /// A load from an address nothing answers at stops the emulator. Compiled or not, it
+    /// stops at the same instruction with the same counts and the same guest time.
+    func testAStopInsideABlockIsTheInterpretersStop() throws {
+        let code: [UInt32] = [d(14, 5, 5, 1), d(14, 5, 5, 1), d(15, 6, 0, 0x7000), d(14, 5, 5, 1),
+                              d(32, 7, 6, 0), d(14, 5, 5, 1), 0x4800_0000]
+        var messages: [String] = []
+        var machines: [Machine] = []
+        for compiled in [false, true] {
+            let machine = try machine(code, seed: 7, translated: false, compiled: compiled)
+            if compiled && !machine.compilesBlocks { throw XCTSkip("no block compiler on this host") }
+            XCTAssertThrowsError(try machine.run(64)) { messages.append("\($0)") }
+            machines.append(machine)
+        }
+        XCTAssertEqual(messages[0], messages[1])
+        XCTAssertEqual(differences(machines[0], machines[1]), [])
+        XCTAssertEqual(machines[1].cpu.pc, Self.programAt + 16)
+    }
+
+    /// The real thing, when the ROM is there: the first 150 million instructions of a boot
+    /// with no disk, compared every million. Set BEIGEBOX_ROM, or keep the ROM in roms/.
+    func testCompiledBootMatchesTheInterpretedBoot() throws {
+        #if DEBUG
+        throw XCTSkip("a boot is only worth the time in a release build")
+        #else
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let path = ProcessInfo.processInfo.environment["BEIGEBOX_ROM"]
+            ?? root.appendingPathComponent("roms/1997-11 - 78F57389 - Power Mac G3 (v3).ROM").path
+        guard let data = FileManager.default.contents(atPath: path), data.count == MemoryBus.romSize else {
+            throw XCTSkip("no ROM at \(path)")
+        }
+        let interpreted = try Machine(rom: [UInt8](data), ramSize: 64 << 20)
+        let compiled = try Machine(rom: [UInt8](data), ramSize: 64 << 20)
+        compiled.compilesBlocks = true
+        guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+        for stretch in 0..<150 {
+            try interpreted.run(1_000_003)
+            try compiled.run(1_000_003)
+            var found: [String] = []
+            let p = interpreted.cpu, q = compiled.cpu
+            for index in 0..<32 where p.gpr[index] != q.gpr[index] { found.append("r\(index)") }
+            if p.pc != q.pc { found.append("pc \(hex(p.pc)) != \(hex(q.pc))") }
+            if p.cr != q.cr || p.xer != q.xer || p.lr != q.lr || p.ctr != q.ctr || p.msr != q.msr { found.append("cr/xer/lr/ctr/msr") }
+            if p.retired != q.retired || p.elapsedCycles != q.elapsedCycles || p.timeBase != q.timeBase { found.append("counts or time") }
+            if !found.isEmpty { return XCTFail("after \(stretch + 1) million instructions: " + found.joined(separator: ", ")) }
+        }
+        XCTAssertEqual(memcmp(interpreted.bus.ramPointer, compiled.bus.ramPointer, 64 << 20), 0, "memory differs after the boot")
+        XCTAssertGreaterThan(compiled.cpu.jitCounts.instructions, compiled.cpu.retired / 2)
+        #endif
+    }
+}

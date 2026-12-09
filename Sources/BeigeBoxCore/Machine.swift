@@ -164,11 +164,20 @@ public final class Machine {
     }
     public var softwareDrawingPatches: Int { cpu.softwareDrawingPatches }
     public var standardDrawing = false
+    /// Run straight-line guest code as compiled host code (PowerPC750+JIT.swift) instead of
+    /// interpreting it. Setting it has no effect on a host that cannot do that.
+    public var compilesBlocks: Bool {
+        get { cpu.jit != nil }
+        set { if newValue { cpu.enableJIT() } else { cpu.disableJIT() } }
+    }
     public private(set) var acceleratedSpans: UInt64 = 0
 
     /// Run up to `count` instructions; throws on emulator-level stops.
     public func run(_ count: Int, perInstruction: ((PowerPC750) -> Void)? = nil) throws {
         var remaining = count
+        // Compiled blocks stand in for the interpreter only when nothing watches single
+        // instructions or device accesses.
+        let compiled = cpu.jit != nil && perInstruction == nil && bus.accessHook == nil
         while remaining > 0 && !poweredOff {
             let slice = min(remaining, 64)
             let startCycles = cpu.elapsedCycles
@@ -187,6 +196,11 @@ public final class Machine {
                             continue
                         }
                     }
+                }
+                if compiled {
+                    let count = cpu.runCompiled(limit: slice - executed)
+                    if let fault = cpu.jitFault { cpu.jitFault = nil; throw fault }
+                    if count > 0 { executed += count; continue }
                 }
                 perInstruction?(cpu)
                 try cpu.step()

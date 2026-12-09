@@ -20,13 +20,34 @@ public final class PowerPC750 {
     public static let msrME: UInt32 = 0x1000, msrIP: UInt32 = 0x40, msrIR: UInt32 = 0x20
     public static let msrDR: UInt32 = 0x10, msrRI: UInt32 = 0x2, msrLE: UInt32 = 0x1
 
-    public let gpr = RegisterFile<UInt32>(count: 32)
+    /// The registers compiled code works on, in one raw block it reaches through a single
+    /// base register (PowerPC750+JIT.swift): the 32 general registers, then pc, cr, xer, lr
+    /// and ctr, then the addresses of the helpers compiled code calls.
+    let state: UnsafeMutablePointer<UInt32>
+    static let stateWords = 56
+    static let pcSlot = 32, crSlot = 33, xerSlot = 34, lrSlot = 35, ctrSlot = 36
+    public let gpr: RegisterFile<UInt32>
     public let fpr = RegisterFile<UInt64>(count: 32)
-    public var pc: UInt32 = 0xFFF0_0100
-    public var cr: UInt32 = 0
-    public var xer: UInt32 = 0
-    public var lr: UInt32 = 0
-    public var ctr: UInt32 = 0
+    public var pc: UInt32 {
+        @inline(__always) get { state[Self.pcSlot] }
+        @inline(__always) set { state[Self.pcSlot] = newValue }
+    }
+    public var cr: UInt32 {
+        @inline(__always) get { state[Self.crSlot] }
+        @inline(__always) set { state[Self.crSlot] = newValue }
+    }
+    public var xer: UInt32 {
+        @inline(__always) get { state[Self.xerSlot] }
+        @inline(__always) set { state[Self.xerSlot] = newValue }
+    }
+    public var lr: UInt32 {
+        @inline(__always) get { state[Self.lrSlot] }
+        @inline(__always) set { state[Self.lrSlot] = newValue }
+    }
+    public var ctr: UInt32 {
+        @inline(__always) get { state[Self.ctrSlot] }
+        @inline(__always) set { state[Self.ctrSlot] = newValue }
+    }
     public var fpscr: UInt32 = 0
     public var msr: UInt32 = 0x40 {
         didSet {
@@ -86,7 +107,7 @@ public final class PowerPC750 {
     public var pvr: UInt32 = 0x0008_0202 // MPC750 (selected model; not a measured part)
 
     deinit {
-        gpr.deallocate(); fpr.deallocate()
+        state.deallocate(); fpr.deallocate()
         iTag.deallocate(); iPhys.deallocate(); rTag.deallocate(); rPhys.deallocate()
         wTag.deallocate(); wPhys.deallocate()
     }
@@ -149,6 +170,29 @@ public final class PowerPC750 {
     public init(bus: MemoryBus, usesCoreClock: Bool = false) {
         self.bus = bus
         self.usesCoreClock = usesCoreClock
+        state = .allocate(capacity: Self.stateWords)
+        state.initialize(repeating: 0, count: Self.stateWords)
+        gpr = RegisterFile(storage: state, count: 32)
+        state[Self.pcSlot] = 0xFFF0_0100
+    }
+
+    // MARK: - Compiled code (PowerPC750+JIT.swift)
+
+    /// The block compiler, once `enableJIT()` has made one; nil runs everything interpreted.
+    var jit: JITEngine?
+    /// While a compiled block runs: how many of its instructions' cycles have already been
+    /// added to guest time (a device access brings time up to date first), and the host
+    /// memory its code was compiled from (a store into it ends the block).
+    var jitSynced = 0
+    /// An emulator-level stop (an unmapped device, say) met by compiled code. `Machine.run`
+    /// throws it where the interpreter would have.
+    var jitFault: Error?
+    var jitCodeLow: UnsafeMutablePointer<UInt8>? = nil, jitCodeHigh: UnsafeMutablePointer<UInt8>? = nil
+
+    /// `count` instructions were completed by compiled code: what `step` counts for each.
+    @inline(__always) func countCompiled(_ count: Int, attempted: Int) {
+        attemptedSteps += UInt64(attempted)
+        retired &+= UInt64(count)
     }
 
     var fetchPage: UInt32 = 1 // never page-aligned: invalid

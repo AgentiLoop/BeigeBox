@@ -24,6 +24,12 @@ public struct RegisterFile<Value: FixedWidthInteger> {
         storage.initialize(repeating: 0, count: count)
     }
 
+    /// A view of `count` values of storage someone else owns and gives back.
+    init(storage: UnsafeMutablePointer<Value>, count: Int) {
+        self.storage = storage
+        self.count = count
+    }
+
     /// Gives the storage back. The owner calls this once, from its own `deinit`.
     public func deallocate() { storage.deallocate() }
 

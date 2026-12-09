@@ -1,0 +1,641 @@
+import Foundation
+import Darwin
+
+// A block compiler for the interpreter in PowerPC750.swift: straight-line runs of guest
+// instructions are turned into AArch64 code that works directly on the register block
+// (`PowerPC750.state`), so a guest `add` costs a few host instructions instead of a trip
+// through fetch, decode and dispatch.
+//
+// The compiled code is held to exactly what the interpreter does, instruction for
+// instruction, so that a boot retires the same instructions and draws the same picture
+// either way (that comparison is the test of it):
+//
+// - A block is the instructions at consecutive addresses in one page, up to and including
+//   the first branch. It is found by the host address of its first instruction together
+//   with the guest address it runs at (the ROM and shared pages are mapped at more than one,
+//   and a block has its own address compiled in), and its words are compared with memory
+//   every time before it runs, so code the guest rewrote is simply compiled again. A store
+//   into the block that is running ends it at once.
+// - A block runs only when the interpreter would have run all of it without interruption:
+//   no interrupt deliverable now, the decrementer not about to cross zero with interrupts
+//   on, and enough of the machine's 64-instruction slice left.
+// - Guest time is added once, after the block, for the instructions it completed. Anything
+//   that could observe time from inside (a device access, mftb) first brings time up to the
+//   instruction that is asking.
+// - Loads and stores go through helpers that use the interpreter's own translation and bus
+//   code. One that faults leaves the block with the pc at that instruction and nothing of
+//   it done; the interpreter then runs it and takes the exception.
+// - Only instructions that cannot change how code is fetched or interrupts are taken are
+//   compiled. The commonest get their own code; other register-only instructions are run
+//   by calling the interpreter's `execute` for that one instruction; everything else ends
+//   the block before it and is interpreted.
+
+#if arch(arm64)
+
+/// AArch64 machine code, a word at a time, with forward branches to labels.
+struct ARM64Assembler {
+    var code: [UInt32] = []
+    private var labels: [Int] = []
+    private var fixups: [(at: Int, label: Int, bits: Int)] = []
+
+    // Condition codes.
+    static let eq: UInt32 = 0, lo: UInt32 = 3, hi: UInt32 = 8, lt: UInt32 = 11, gt: UInt32 = 12
+
+    mutating func label() -> Int { labels.append(-1); return labels.count - 1 }
+    mutating func bind(_ label: Int) { labels[label] = code.count }
+    mutating func emit(_ word: UInt32) { code.append(word) }
+
+    mutating func movImm(_ rd: UInt32, _ value: UInt32) {
+        emit(0x5280_0000 | (value & 0xFFFF) << 5 | rd)
+        if value >> 16 != 0 { emit(0x72A0_0000 | (value >> 16) << 5 | rd) }
+    }
+    mutating func ldr(_ rt: UInt32, _ base: UInt32, _ offset: Int) { emit(0xB940_0000 | UInt32(offset / 4) << 10 | base << 5 | rt) }
+    mutating func str(_ rt: UInt32, _ base: UInt32, _ offset: Int) { emit(0xB900_0000 | UInt32(offset / 4) << 10 | base << 5 | rt) }
+    mutating func ldrX(_ rt: UInt32, _ base: UInt32, _ offset: Int) { emit(0xF940_0000 | UInt32(offset / 8) << 10 | base << 5 | rt) }
+    mutating func addReg(_ rd: UInt32, _ rn: UInt32, _ rm: UInt32) { emit(0x0B00_0000 | rm << 16 | rn << 5 | rd) }
+    mutating func cmpReg(_ rn: UInt32, _ rm: UInt32) { emit(0x6B00_0000 | rm << 16 | rn << 5 | 31) }
+    mutating func addImm(_ rd: UInt32, _ rn: UInt32, _ imm: UInt32) { emit(0x1100_0000 | imm << 10 | rn << 5 | rd) }
+    mutating func subImm(_ rd: UInt32, _ rn: UInt32, _ imm: UInt32) { emit(0x5100_0000 | imm << 10 | rn << 5 | rd) }
+    mutating func cmpImm(_ rn: UInt32, _ imm: UInt32) { emit(0x7100_0000 | imm << 10 | rn << 5 | 31) }
+    mutating func andReg(_ rd: UInt32, _ rn: UInt32, _ rm: UInt32) { emit(0x0A00_0000 | rm << 16 | rn << 5 | rd) }
+    mutating func bicReg(_ rd: UInt32, _ rn: UInt32, _ rm: UInt32) { emit(0x0A20_0000 | rm << 16 | rn << 5 | rd) }
+    mutating func orrReg(_ rd: UInt32, _ rn: UInt32, _ rm: UInt32) { emit(0x2A00_0000 | rm << 16 | rn << 5 | rd) }
+    mutating func eorReg(_ rd: UInt32, _ rn: UInt32, _ rm: UInt32) { emit(0x4A00_0000 | rm << 16 | rn << 5 | rd) }
+    mutating func orrLsl(_ rd: UInt32, _ rn: UInt32, _ rm: UInt32, _ shift: UInt32) { emit(0x2A00_0000 | rm << 16 | shift << 10 | rn << 5 | rd) }
+    mutating func orrLsr(_ rd: UInt32, _ rn: UInt32, _ rm: UInt32, _ shift: UInt32) { emit(0x2A40_0000 | rm << 16 | shift << 10 | rn << 5 | rd) }
+    mutating func movReg(_ rd: UInt32, _ rm: UInt32) { emit(0x2A00_03E0 | rm << 16 | rd) }
+    mutating func movX(_ rd: UInt32, _ rm: UInt32) { emit(0xAA00_03E0 | rm << 16 | rd) }
+    mutating func rorImm(_ rd: UInt32, _ rn: UInt32, _ amount: UInt32) { emit(0x1380_0000 | rn << 16 | amount << 10 | rn << 5 | rd) }
+    mutating func lslImm(_ rd: UInt32, _ rn: UInt32, _ shift: UInt32) { emit(0x5300_0000 | ((32 - shift) & 31) << 16 | (31 - shift) << 10 | rn << 5 | rd) }
+    mutating func lsrImm(_ rd: UInt32, _ rn: UInt32, _ shift: UInt32) { emit(0x5300_0000 | shift << 16 | 31 << 10 | rn << 5 | rd) }
+    mutating func sxth(_ rd: UInt32, _ rn: UInt32) { emit(0x1300_3C00 | rn << 5 | rd) }
+    mutating func csel(_ rd: UInt32, _ rn: UInt32, _ rm: UInt32, _ condition: UInt32) { emit(0x1A80_0000 | rm << 16 | condition << 12 | rn << 5 | rd) }
+    mutating func blr(_ rn: UInt32) { emit(0xD63F_0000 | rn << 5) }
+
+    mutating func b(_ label: Int) { fixups.append((code.count, label, 26)); emit(0x1400_0000) }
+    mutating func bCond(_ condition: UInt32, _ label: Int) { fixups.append((code.count, label, 19)); emit(0x5400_0000 | condition) }
+    mutating func cbz(_ rt: UInt32, _ label: Int) { fixups.append((code.count, label, 19)); emit(0x3400_0000 | rt) }
+    mutating func cbnz(_ rt: UInt32, _ label: Int) { fixups.append((code.count, label, 19)); emit(0x3500_0000 | rt) }
+    /// Tests bit `bit` (0...63) of register `rt`.
+    mutating func tbz(_ rt: UInt32, _ bit: UInt32, _ label: Int) { fixups.append((code.count, label, 14)); emit(0x3600_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | rt) }
+    mutating func tbnz(_ rt: UInt32, _ bit: UInt32, _ label: Int) { fixups.append((code.count, label, 14)); emit(0x3700_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | rt) }
+
+    /// Fill in the branches once every label is bound.
+    mutating func resolve() {
+        for fixup in fixups {
+            let distance = UInt32(truncatingIfNeeded: labels[fixup.label] - fixup.at)
+            switch fixup.bits {
+            case 26: code[fixup.at] |= distance & 0x03FF_FFFF
+            case 19: code[fixup.at] |= (distance & 0x7FFFF) << 5
+            default: code[fixup.at] |= (distance & 0x3FFF) << 5
+            }
+        }
+    }
+}
+
+// Entry points compiled code calls (C calling convention). Each gets the processor back
+// from the pointer the block was called with.
+private func processor(_ raw: UnsafeMutableRawPointer) -> PowerPC750 {
+    Unmanaged<PowerPC750>.fromOpaque(raw).takeUnretainedValue()
+}
+private let jitLoadEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> UInt64 = { raw, ea, info in
+    processor(raw).jitLoad(ea, info)
+}
+private let jitStoreEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32, UInt32) -> UInt32 = { raw, ea, value, info in
+    processor(raw).jitStore(ea, value, info)
+}
+private let jitExecuteEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> Void = { raw, instruction, pc in
+    let cpu = processor(raw)
+    cpu.pc = pc
+    try? cpu.execute(instruction) // only instructions that cannot throw are compiled this way
+}
+private let jitTimeBaseEntry: @convention(c) (UnsafeMutableRawPointer, UInt32) -> UInt32 = { raw, index in
+    let cpu = processor(raw)
+    cpu.jitSync(Int(index) + 1)
+    return UInt32(truncatingIfNeeded: cpu.timeBase)
+}
+
+extension PowerPC750 {
+    /// Turn the block compiler on. False (and nothing changes) when the host gives no
+    /// memory that can be both written and executed.
+    @discardableResult
+    public func enableJIT() -> Bool {
+        if jit != nil { return true }
+        guard let engine = JITEngine() else { return false }
+        let helpers = UnsafeMutableRawPointer(state + JITEngine.helperSlot)
+        helpers.storeBytes(of: unsafeBitCast(jitLoadEntry, to: UInt.self), toByteOffset: 0, as: UInt.self)
+        helpers.storeBytes(of: unsafeBitCast(jitStoreEntry, to: UInt.self), toByteOffset: 8, as: UInt.self)
+        helpers.storeBytes(of: unsafeBitCast(jitExecuteEntry, to: UInt.self), toByteOffset: 16, as: UInt.self)
+        helpers.storeBytes(of: unsafeBitCast(jitTimeBaseEntry, to: UInt.self), toByteOffset: 24, as: UInt.self)
+        jit = engine
+        return true
+    }
+
+    public func disableJIT() { jit = nil }
+
+    /// Blocks compiled, blocks run and instructions completed by compiled code so far.
+    public var jitCounts: (compiled: Int, runs: UInt64, instructions: UInt64) {
+        jit.map { ($0.compiled, $0.runs, $0.instructions) } ?? (0, 0, 0)
+    }
+
+    /// Run the compiled block at the pc, if there is one that may run now, for at most
+    /// `limit` instructions. The result is how many instructions it completed; 0 means
+    /// nothing was done and the caller interprets one instruction instead — unless
+    /// `jitFault` is set, which the caller throws.
+    @inline(__always)
+    func runCompiled(limit: Int) -> Int {
+        let pc = self.pc
+        guard let jit, pc & ~0xFFF == fetchPage, let base = fetchBase, pc & 3 == 0 else { return 0 }
+        return jit.run(self, host: base + Int(pc & 0xFFF), pc: pc, limit: limit)
+    }
+
+    /// Guest time is brought up to the first `count` instructions of the running block.
+    @inline(__always)
+    func jitSync(_ count: Int) {
+        if count > jitSynced { skipTime(count - jitSynced); jitSynced = count }
+    }
+
+    /// A load for compiled code: the value, or bit 32 set if the interpreter must run the
+    /// instruction (it faults, or cannot be done here). `info` is the width and, above bit
+    /// 8, the instruction's index in its block.
+    func jitLoad(_ ea: UInt32, _ info: UInt32) -> UInt64 {
+        let width = Int(info & 7), index = Int(info >> 8)
+        do {
+            if width == 1 || (ea & 0xFFF) <= UInt32(0x1000 - width) {
+                let physical = try translate(ea, kind: .read)
+                if Int(physical) + width <= bus.ramSize {
+                    if !softwareDrawing { return UInt64(MemoryBus.load(bus.ramPointer + Int(physical), width)) }
+                } else if physical >= MemoryBus.romBase && UInt64(physical) + UInt64(width) <= 0x1_0000_0000 {
+                    return UInt64(MemoryBus.load(bus.romPointer + Int(physical - MemoryBus.romBase), width))
+                }
+            } else {
+                // Across a page boundary: let either page fault before time is touched.
+                for byte in 0..<width { _ = try translate(ea &+ UInt32(byte), kind: .read) }
+            }
+            jitSync(index + 1) // a device may read the time
+            return UInt64(try load(ea, width))
+        } catch {
+            if !(error is PPCInterrupt) { jitFault = error }
+            return 1 << 32
+        }
+    }
+
+    /// A store for compiled code: 0 done, 1 the interpreter must run the instruction, 2 done
+    /// and the block must end here (it wrote into its own code, or it was not worth
+    /// deciding whether it had).
+    func jitStore(_ ea: UInt32, _ value: UInt32, _ info: UInt32) -> UInt32 {
+        let width = Int(info & 7), index = Int(info >> 8)
+        do {
+            if width == 1 || (ea & 0xFFF) <= UInt32(0x1000 - width) {
+                let physical = try translate(ea, kind: .write)
+                if Int(physical) + width <= bus.ramSize {
+                    try bus.write(physical, width: width, value: width == 4 ? value : value & ((1 << UInt32(width * 8)) - 1))
+                    let host = bus.ramPointer + Int(physical)
+                    if let low = jitCodeLow, let high = jitCodeHigh, host + width > low, host < high { return 2 }
+                    return 0
+                }
+                jitSync(index + 1) // a device may read the time
+                try store(ea, width, value)
+                return 0
+            }
+            for byte in 0..<width { _ = try translate(ea &+ UInt32(byte), kind: .write) }
+            jitSync(index + 1)
+            try store(ea, width, value)
+            return 2
+        } catch {
+            if !(error is PPCInterrupt) { jitFault = error }
+            return 1
+        }
+    }
+}
+
+/// The compiled blocks of one processor and the memory they live in.
+final class JITEngine {
+    static let slots = 1 << 17, maxBlock = 16
+    /// Offsets into `PowerPC750.state`, in bytes, as compiled code addresses them.
+    static let pcOffset = PowerPC750.pcSlot * 4, crOffset = PowerPC750.crSlot * 4, xerOffset = PowerPC750.xerSlot * 4
+    static let lrOffset = PowerPC750.lrSlot * 4, ctrOffset = PowerPC750.ctrSlot * 4
+    /// Word index of the four helper addresses (load, store, execute, time base).
+    static let helperSlot = 40
+    static let loadHelper = helperSlot * 4, storeHelper = loadHelper + 8, executeHelper = loadHelper + 16, timeBaseHelper = loadHelper + 24
+
+    // One slot per block, found by the host address of its first instruction and the guest
+    // address it runs at: those two, where its code is (0: nothing here can be compiled),
+    // how many instructions it covers and the words it was compiled from.
+    private let keys: UnsafeMutablePointer<UInt>
+    private let pcs: UnsafeMutablePointer<UInt32>
+    private let codes: UnsafeMutablePointer<UInt>
+    private let counts: UnsafeMutablePointer<UInt8>
+    private let words: UnsafeMutablePointer<UInt32>
+    private let buffer: UnsafeMutableRawPointer
+    private let capacity = 96 << 20
+    private var used = 0
+    private(set) var compiled = 0
+    private(set) var runs: UInt64 = 0, instructions: UInt64 = 0
+
+    init?() {
+        guard let memory = mmap(nil, capacity, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0),
+              memory != MAP_FAILED else { return nil }
+        buffer = memory
+        keys = .allocate(capacity: Self.slots); keys.initialize(repeating: 0, count: Self.slots)
+        pcs = .allocate(capacity: Self.slots); pcs.initialize(repeating: 0, count: Self.slots)
+        codes = .allocate(capacity: Self.slots); codes.initialize(repeating: 0, count: Self.slots)
+        counts = .allocate(capacity: Self.slots); counts.initialize(repeating: 0, count: Self.slots)
+        words = .allocate(capacity: Self.slots * Self.maxBlock); words.initialize(repeating: 0, count: Self.slots * Self.maxBlock)
+    }
+
+    deinit {
+        munmap(buffer, capacity)
+        keys.deallocate(); pcs.deallocate(); codes.deallocate(); counts.deallocate(); words.deallocate()
+    }
+
+    @inline(__always) private static func word(_ host: UnsafeMutablePointer<UInt8>, _ index: Int) -> UInt32 {
+        UInt32(bigEndian: UnsafeRawPointer(host + index * 4).loadUnaligned(as: UInt32.self))
+    }
+
+    func run(_ cpu: PowerPC750, host: UnsafeMutablePointer<UInt8>, pc: UInt32, limit: Int) -> Int {
+        // What `step` checks before every instruction, checked once for the block.
+        let msr = cpu.msr
+        if msr & PowerPC750.msrEE != 0 {
+            if cpu.externalInterrupt || cpu.decrementerPending || cpu.decrementer < UInt32(Self.maxBlock) { return 0 }
+        }
+        if msr & PowerPC750.msrLE != 0 { return 0 }
+        let key = UInt(bitPattern: host)
+        let slot = Int(((key >> 2) ^ UInt(pc >> 12) &* 0x9E37_79B1) & UInt(Self.slots - 1))
+        let stored = words + slot * Self.maxBlock
+        if keys[slot] != key || pcs[slot] != pc || stored[0] != Self.word(host, 0) {
+            // Compile only when a whole block could then run: the tail of a slice would
+            // otherwise compile a block for every address it steps through.
+            guard limit >= Self.maxBlock else { return 0 }
+            compile(slot: slot, host: host, pc: pc)
+        }
+        let count = Int(counts[slot])
+        guard count > 0, count <= limit else { return 0 }
+        var index = 1
+        while index < count {
+            if stored[index] != Self.word(host, index) { keys[slot] = 0; return 0 } // rewritten: compile again next time
+            index += 1
+        }
+        cpu.jitSynced = 0
+        cpu.jitCodeLow = host
+        cpu.jitCodeHigh = host + count * 4
+        let block = unsafeBitCast(codes[slot], to: (@convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutableRawPointer) -> UInt32).self)
+        let done = Int(block(cpu.state, Unmanaged.passUnretained(cpu).toOpaque()))
+        if done > cpu.jitSynced { cpu.skipTime(done - cpu.jitSynced) }
+        // A stop was met in instruction `done`: the interpreter would have counted the
+        // attempt and its cycle (which the device access already brought time up to).
+        cpu.countCompiled(done, attempted: cpu.jitFault == nil ? done : done + 1)
+        runs &+= 1
+        instructions &+= UInt64(done)
+        return done
+    }
+
+    // MARK: - Compiling
+
+    private struct Stub {
+        let label: Int
+        let index: Int, pc: UInt32
+        /// A store's stub: the register `ea` is written back to when the store was done
+        /// and the block has to end after it (-1: no update), or nil for a load's stub.
+        let update: Int?
+    }
+
+    private func compile(slot: Int, host: UnsafeMutablePointer<UInt8>, pc: UInt32) {
+        var a = ARM64Assembler()
+        var stubs: [Stub] = []
+        let leave = a.label()
+        // x19 = the register block, x20 = the processor, x21 = an effective address kept
+        // across a helper call.
+        a.emit(0xA9BF_7BFD) // stp x29, x30, [sp, #-16]!
+        a.emit(0xA9BF_53F3) // stp x19, x20, [sp, #-16]!
+        a.emit(0xA9BF_5BF5) // stp x21, x22, [sp, #-16]!
+        a.movX(19, 0)
+        a.movX(20, 1)
+        let stored = words + slot * Self.maxBlock
+        let most = min(Self.maxBlock, (0x1000 - Int(pc & 0xFFF)) / 4)
+        var count = 0, address = pc, ended = false
+        while count < most && !ended {
+            let instruction = Self.word(host, count)
+            guard let goesOn = emit(instruction, index: count, pc: address, &a, &stubs, leave) else { break }
+            stored[count] = instruction
+            count += 1
+            address &+= 4
+            ended = !goesOn
+        }
+        keys[slot] = UInt(bitPattern: host)
+        pcs[slot] = pc
+        counts[slot] = UInt8(count)
+        guard count > 0 else {
+            stored[0] = Self.word(host, 0)
+            codes[slot] = 0
+            return
+        }
+        if !ended { leaveBlock(&a, count: count, pc: address, leave) }
+        for stub in stubs {
+            a.bind(stub.label)
+            if let update = stub.update {
+                // The store helper said 1 (not done: interpret it) or 2 (done: end here).
+                let done = a.label()
+                a.cmpImm(0, 1)
+                a.bCond(1, done) // ne
+                leaveBlock(&a, count: stub.index, pc: stub.pc, leave)
+                a.bind(done)
+                if update >= 0 { a.str(21, 19, update * 4) }
+                leaveBlock(&a, count: stub.index + 1, pc: stub.pc &+ 4, leave)
+            } else {
+                leaveBlock(&a, count: stub.index, pc: stub.pc, leave)
+            }
+        }
+        a.bind(leave)
+        a.emit(0xA8C1_5BF5) // ldp x21, x22, [sp], #16
+        a.emit(0xA8C1_53F3) // ldp x19, x20, [sp], #16
+        a.emit(0xA8C1_7BFD) // ldp x29, x30, [sp], #16
+        a.emit(0xD65F_03C0) // ret
+        a.resolve()
+
+        let bytes = a.code.count * 4
+        if used + bytes > capacity {
+            // Full: forget every block and start again.
+            keys.update(repeating: 0, count: Self.slots)
+            used = 0
+            keys[slot] = UInt(bitPattern: host)
+        }
+        let target = buffer + used
+        pthread_jit_write_protect_np(0)
+        a.code.withUnsafeBytes { target.copyMemory(from: $0.baseAddress!, byteCount: bytes) }
+        pthread_jit_write_protect_np(1)
+        sys_icache_invalidate(target, bytes)
+        codes[slot] = UInt(bitPattern: target)
+        used += bytes
+        compiled += 1
+    }
+
+    /// Set the pc, report `count` instructions completed and return.
+    private func leaveBlock(_ a: inout ARM64Assembler, count: Int, pc: UInt32, _ leave: Int) {
+        a.movImm(8, pc)
+        a.str(8, 19, Self.pcOffset)
+        a.movImm(0, UInt32(count))
+        a.b(leave)
+    }
+
+    /// Instructions with no effect beyond registers, cr and xer and no way to raise an
+    /// exception: these may be run by calling the interpreter's `execute` from a block.
+    private static func registerOnly(_ i: UInt32) -> Bool {
+        let xo = (i >> 1) & 1023
+        switch i >> 26 {
+        case 7, 8, 10, 11, 12, 13, 14, 15, 20, 21, 23, 24, 25, 26, 27, 28, 29: return true
+        case 19: return [0, 33, 129, 193, 225, 257, 289, 417, 449].contains(xo)
+        case 31:
+            switch xo & 511 {
+            case 8, 10, 40, 104, 136, 138, 200, 202, 232, 234, 235, 266, 459, 491: return true
+            default: break
+            }
+            switch xo {
+            case 0, 32, 11, 75, 19, 144, 24, 26, 28, 60, 124, 284, 316, 412, 444, 476, 536, 792, 824, 922, 954, 512: return true
+            case 339, 467: return [1, 8, 9].contains(((i >> 16) & 31) | ((i >> 11) & 31) << 5)
+            default: return false
+            }
+        default: return false
+        }
+    }
+
+    /// w`register` += a constant.
+    private func add(_ a: inout ARM64Assembler, _ register: UInt32, _ constant: UInt32) {
+        let signed = Int32(bitPattern: constant)
+        if signed == 0 { return }
+        if signed > 0 && signed < 4096 { a.addImm(register, register, constant) }
+        else if signed < 0 && signed > -4096 { a.subImm(register, register, UInt32(-signed)) }
+        else { a.movImm(9, constant); a.addReg(register, register, 9) }
+    }
+
+    /// The cr field for a comparison whose flags are set: less 8, greater 4, equal 2, with
+    /// xer's summary overflow bit beside them.
+    private func setField(_ a: inout ARM64Assembler, _ field: Int, signed: Bool) {
+        let shift = UInt32(28 - field * 4)
+        a.movImm(10, 2); a.movImm(11, 4); a.movImm(12, 8)
+        a.csel(10, 11, 10, signed ? ARM64Assembler.gt : ARM64Assembler.hi)
+        a.csel(10, 12, 10, signed ? ARM64Assembler.lt : ARM64Assembler.lo)
+        a.ldr(11, 19, Self.xerOffset)
+        a.orrLsr(10, 10, 11, 31)
+        a.ldr(11, 19, Self.crOffset)
+        a.movImm(12, ~(UInt32(15) << shift))
+        a.andReg(11, 11, 12)
+        a.orrLsl(11, 11, 10, shift)
+        a.str(11, 19, Self.crOffset)
+    }
+
+    /// A load of `width` bytes at the address in w21 into register `d`.
+    private func load(_ a: inout ARM64Assembler, _ stubs: inout [Stub], index: Int, pc: UInt32,
+                      width: UInt32, signed: Bool, d: Int, update: Int?) {
+        let stub = Stub(label: a.label(), index: index, pc: pc, update: nil)
+        stubs.append(stub)
+        a.movX(0, 20)
+        a.movReg(1, 21)
+        a.movImm(2, width | UInt32(index) << 8)
+        a.ldrX(16, 19, Self.loadHelper)
+        a.blr(16)
+        a.tbnz(0, 32, stub.label)
+        if signed { a.sxth(0, 0) }
+        a.str(0, 19, d * 4)
+        if let update { a.str(21, 19, update * 4) }
+    }
+
+    /// A store of the low `width` bytes of register `s` at the address in w21.
+    private func store(_ a: inout ARM64Assembler, _ stubs: inout [Stub], index: Int, pc: UInt32,
+                       width: UInt32, s: Int, update: Int?) {
+        let stub = Stub(label: a.label(), index: index, pc: pc, update: update ?? -1)
+        stubs.append(stub)
+        a.movX(0, 20)
+        a.movReg(1, 21)
+        a.ldr(2, 19, s * 4)
+        a.movImm(3, width | UInt32(index) << 8)
+        a.ldrX(16, 19, Self.storeHelper)
+        a.blr(16)
+        a.cbnz(0, stub.label)
+        if let update { a.str(21, 19, update * 4) }
+    }
+
+    /// The condition of a conditional branch, as `PowerPC750.branchCondition` decides it:
+    /// falls through when the branch is taken, goes to `notTaken` otherwise.
+    private func condition(_ a: inout ARM64Assembler, bo: Int, bi: Int, _ notTaken: Int) {
+        if bo & 4 == 0 {
+            a.ldr(8, 19, Self.ctrOffset)
+            a.subImm(8, 8, 1)
+            a.str(8, 19, Self.ctrOffset)
+            if bo & 2 != 0 { a.cbnz(8, notTaken) } else { a.cbz(8, notTaken) }
+        }
+        if bo & 16 == 0 {
+            a.ldr(9, 19, Self.crOffset)
+            if bo & 8 != 0 { a.tbz(9, UInt32(31 - bi), notTaken) } else { a.tbnz(9, UInt32(31 - bi), notTaken) }
+        }
+    }
+
+    /// Code for one instruction. True: the block goes on; false: this ended it (a branch);
+    /// nil: it is not compiled, and the block ends before it.
+    private func emit(_ i: UInt32, index: Int, pc: UInt32, _ a: inout ARM64Assembler,
+                      _ stubs: inout [Stub], _ leave: Int) -> Bool? {
+        let op = i >> 26
+        let d = Int((i >> 21) & 31), ra = Int((i >> 16) & 31), rb = Int((i >> 11) & 31)
+        let uimm = i & 0xFFFF
+        let simm = UInt32(bitPattern: Int32(Int16(bitPattern: UInt16(uimm))))
+        let xo = (i >> 1) & 1023
+        let next = pc &+ 4
+
+        switch op {
+        case 14, 15: // addi, addis
+            let constant = op == 14 ? simm : uimm << 16
+            if ra == 0 { a.movImm(8, constant) } else { a.ldr(8, 19, ra * 4); add(&a, 8, constant) }
+            a.str(8, 19, d * 4)
+            return true
+        case 24, 25, 26, 27: // ori, oris, xori, xoris
+            let constant = op & 1 == 0 ? uimm : uimm << 16
+            a.ldr(8, 19, d * 4)
+            if constant != 0 {
+                a.movImm(9, constant)
+                if op < 26 { a.orrReg(8, 8, 9) } else { a.eorReg(8, 8, 9) }
+            }
+            a.str(8, 19, ra * 4)
+            return true
+        case 20 where i & 1 == 0, 21 where i & 1 == 0: // rlwimi, rlwinm
+            let shift = UInt32(rb)
+            let mask = PowerPC750.mask(begin: Int((i >> 6) & 31), end: Int((i >> 1) & 31))
+            a.ldr(8, 19, d * 4)
+            if shift != 0 { a.rorImm(8, 8, 32 - shift) }
+            a.movImm(9, mask)
+            a.andReg(8, 8, 9)
+            if op == 20 {
+                a.ldr(10, 19, ra * 4)
+                a.bicReg(10, 10, 9)
+                a.orrReg(8, 8, 10)
+            }
+            a.str(8, 19, ra * 4)
+            return true
+        case 10, 11: // cmpli, cmpi
+            a.ldr(8, 19, ra * 4)
+            a.movImm(9, op == 10 ? uimm : simm)
+            a.cmpReg(8, 9)
+            setField(&a, d >> 2, signed: op == 11)
+            return true
+        case 32, 33, 34, 35, 40, 41, 42, 43: // lwz, lbz, lhz, lha and their update forms
+            let update = op & 1 != 0
+            if update && (ra == 0 || ra == d) { return nil }
+            if ra == 0 { a.movImm(21, simm) } else { a.ldr(21, 19, ra * 4); add(&a, 21, simm) }
+            load(&a, &stubs, index: index, pc: pc, width: op < 34 ? 4 : op < 36 ? 1 : 2, signed: op >= 42,
+                 d: d, update: update ? ra : nil)
+            return true
+        case 36, 37, 38, 39, 44, 45: // stw, stb, sth and their update forms
+            let update = op & 1 != 0
+            if update && ra == 0 { return nil }
+            if ra == 0 { a.movImm(21, simm) } else { a.ldr(21, 19, ra * 4); add(&a, 21, simm) }
+            store(&a, &stubs, index: index, pc: pc, width: op < 38 ? 4 : op < 40 ? 1 : 2, s: d, update: update ? ra : nil)
+            return true
+        case 18: // b
+            let displacement = UInt32(bitPattern: Int32(bitPattern: (i & 0x03FF_FFFC) << 6) >> 6)
+            if i & 1 != 0 { a.movImm(8, next); a.str(8, 19, Self.lrOffset) }
+            leaveBlock(&a, count: index + 1, pc: i & 2 == 0 ? pc &+ displacement : displacement, leave)
+            return false
+        case 16: // bc
+            let notTaken = a.label()
+            if i & 1 != 0 { a.movImm(8, next); a.str(8, 19, Self.lrOffset) }
+            condition(&a, bo: d, bi: ra, notTaken)
+            let displacement = UInt32(bitPattern: Int32(Int16(bitPattern: UInt16(uimm & 0xFFFC))))
+            leaveBlock(&a, count: index + 1, pc: i & 2 == 0 ? pc &+ displacement : displacement, leave)
+            a.bind(notTaken)
+            leaveBlock(&a, count: index + 1, pc: next, leave)
+            return false
+        case 19:
+            switch xo {
+            case 16, 528: // bclr, bcctr
+                if xo == 528 && d & 4 == 0 { return nil }
+                let notTaken = a.label()
+                a.ldr(13, 19, xo == 16 ? Self.lrOffset : Self.ctrOffset)
+                a.lsrImm(13, 13, 2)
+                a.lslImm(13, 13, 2)
+                if i & 1 != 0 { a.movImm(8, next); a.str(8, 19, Self.lrOffset) }
+                condition(&a, bo: d, bi: ra, notTaken)
+                a.str(13, 19, Self.pcOffset)
+                a.movImm(0, UInt32(index + 1))
+                a.b(leave)
+                a.bind(notTaken)
+                leaveBlock(&a, count: index + 1, pc: next, leave)
+                return false
+            case 150: return true // isync
+            default: break
+            }
+        case 31:
+            let spr = ((i >> 16) & 31) | ((i >> 11) & 31) << 5
+            switch xo {
+            case 467 where spr == 8 || spr == 9: // mtlr, mtctr
+                a.ldr(8, 19, d * 4)
+                a.str(8, 19, spr == 8 ? Self.lrOffset : Self.ctrOffset)
+                return true
+            case 339 where spr == 8 || spr == 9: // mflr, mfctr
+                a.ldr(8, 19, spr == 8 ? Self.lrOffset : Self.ctrOffset)
+                a.str(8, 19, d * 4)
+                return true
+            case 371 where spr == 268: // mftb
+                a.movX(0, 20)
+                a.movImm(1, UInt32(index))
+                a.ldrX(16, 19, Self.timeBaseHelper)
+                a.blr(16)
+                a.str(0, 19, d * 4)
+                return true
+            case 444 where i & 1 == 0: // or
+                a.ldr(8, 19, d * 4)
+                if rb != d { a.ldr(9, 19, rb * 4); a.orrReg(8, 8, 9) }
+                a.str(8, 19, ra * 4)
+                return true
+            case 266 where i & 1 == 0: // add
+                a.ldr(8, 19, ra * 4)
+                a.ldr(9, 19, rb * 4)
+                a.addReg(8, 8, 9)
+                a.str(8, 19, d * 4)
+                return true
+            case 0, 32: // cmp, cmpl
+                a.ldr(8, 19, ra * 4)
+                a.ldr(9, 19, rb * 4)
+                a.cmpReg(8, 9)
+                setField(&a, d >> 2, signed: xo == 0)
+                return true
+            case 598, 854: return true // sync, eieio
+            case 23, 55, 87, 119, 279, 311, 343, 375: // lwzx, lbzx, lhzx, lhax and their update forms
+                let update = xo & 32 != 0
+                if update && (ra == 0 || ra == d) { return nil }
+                a.ldr(21, 19, rb * 4)
+                if ra != 0 { a.ldr(8, 19, ra * 4); a.addReg(21, 21, 8) }
+                load(&a, &stubs, index: index, pc: pc, width: xo < 64 ? 4 : xo < 128 ? 1 : 2, signed: xo >= 343,
+                     d: d, update: update ? ra : nil)
+                return true
+            case 151, 183, 215, 247, 407, 439: // stwx, stbx, sthx and their update forms
+                let update = xo & 32 != 0
+                if update && ra == 0 { return nil }
+                a.ldr(21, 19, rb * 4)
+                if ra != 0 { a.ldr(8, 19, ra * 4); a.addReg(21, 21, 8) }
+                store(&a, &stubs, index: index, pc: pc, width: xo < 200 ? 4 : xo < 256 ? 1 : 2, s: d, update: update ? ra : nil)
+                return true
+            default: break
+            }
+        default: break
+        }
+        guard Self.registerOnly(i) else { return nil }
+        a.movX(0, 20)
+        a.movImm(1, i)
+        a.movImm(2, pc)
+        a.ldrX(16, 19, Self.executeHelper)
+        a.blr(16)
+        return true
+    }
+}
+
+#else
+
+final class JITEngine {}
+
+extension PowerPC750 {
+    @discardableResult public func enableJIT() -> Bool { false }
+    public func disableJIT() {}
+    public var jitCounts: (compiled: Int, runs: UInt64, instructions: UInt64) { (0, 0, 0) }
+    @inline(__always) func runCompiled(limit: Int) -> Int { 0 }
+}
+
+#endif

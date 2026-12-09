@@ -19,7 +19,7 @@ public final class Heathrow: MemoryMappedDevice {
     public internal(set) var interruptEvents: [UInt32] = [0, 0]   // [irq 0–31, irq 32–63]
     public internal(set) var interruptEnables: [UInt32] = [0, 0]
     public var interruptLevels: [UInt32] = [0, 0]
-    var outputLatch = false
+    var outputLatch = [false, false]                              // per bank, as the registers are
     var previousActive: [UInt32] = [0, 0]
     public internal(set) var featureControl: [UInt32] = [0, 0, 0, 0] // 0x30–0x3C
     public let dbdma = (0..<13).map { _ in DBDMAChannel() }
@@ -46,7 +46,7 @@ public final class Heathrow: MemoryMappedDevice {
         for channel in dbdma { channel.reset() }
         for channel in ide { channel.hardReset() }
         interruptEvents = [0, 0]; interruptEnables = [0, 0]; interruptLevels = [0, 0]
-        outputLatch = false; previousActive = [0, 0]
+        outputLatch = [false, false]; previousActive = [0, 0]
         featureControl = [0, 0, 0, 0]
         sound.reset()
         scratch = [:]

@@ -21,24 +21,36 @@ extension Heathrow: PCIMemoryTarget {
         (interruptEvents[bank] | interruptLevels[bank]) & interruptEnables[bank] & 0x7FFF_FFFF
     }
 
-    /// CPU external interrupt output. Modeled as a latch: it sets when an enabled
-    /// source becomes newly active and is cleared when the handler writes bit 31
-    /// to a clear register, as the Old World nanokernel does at 0xFFF168D4 before
-    /// reading enables & levels to find the cause. This assumption avoids an
-    /// interrupt livelock with level sources still asserted until the 68k-level
-    /// handler services them.
+    /// CPU external interrupt output. Modeled as a latch for each bank of sources: a
+    /// bank's latch sets when one of its enabled sources becomes newly active and is cleared
+    /// when the handler writes bit 31 to that bank's clear register, as the nanokernel does
+    /// before reading enables & levels to find the cause (the ROM's at 0xFFF168D4, Mac OS
+    /// 9.2.1's own at 0x001BCDB4: clear, enables and levels of sources 0–31, then the same
+    /// for sources 32–63). This assumption avoids an interrupt livelock with level sources
+    /// still asserted until the 68k-level handler services them.
+    ///
+    /// The latches are separate because the handler is not atomic. With one latch for both
+    /// banks, a source of the first bank that asserted after the handler had read that bank's
+    /// levels and before it wrote the second bank's clear register lost its interrupt to that
+    /// write: the handler had not seen it, nothing would raise the output for it again, and a
+    /// source that stays asserted until it is serviced never makes another edge. Mac OS 9.2.1
+    /// froze that way on 2026-12-09, the VIA and the display both asserted and the processor
+    /// idling with interrupts enabled; Mac OS 8.5 runs the same sequence. What the chip does
+    /// with bit 31 of each clear register is not documented here: per bank is a model choice.
     public var interruptPending: Bool {
-        let now = [activeSources(0), activeSources(1)]
-        if now[0] & ~previousActive[0] != 0 || now[1] & ~previousActive[1] != 0 { outputLatch = true }
-        previousActive = now
-        return outputLatch
+        for bank in 0..<2 {
+            let now = activeSources(bank)
+            if now & ~previousActive[bank] != 0 { outputLatch[bank] = true }
+            previousActive[bank] = now
+        }
+        return outputLatch[0] || outputLatch[1]
     }
 
-    /// Clear the CPU output; sources still active re-raise it only on a new edge,
-    /// except that anything active is remembered so a later re-enable re-raises.
-    func rearmOutput() {
-        outputLatch = false
-        previousActive = [activeSources(0), activeSources(1)]
+    /// Clear one bank's part of the CPU output; its sources still active re-raise it only on
+    /// a new edge, except that anything active is remembered so a later re-enable re-raises.
+    func rearmOutput(bank: Int) {
+        outputLatch[bank] = false
+        previousActive[bank] = activeSources(bank)
     }
 
     /// Drive interrupt source `number` (0–63). Edge sources (DMA) latch into the
@@ -143,7 +155,7 @@ extension Heathrow: PCIMemoryTarget {
                 case 0x4: interruptEnables[bank] = (interruptEnables[bank] & ~laneMask) | raw
                 case 0x8:
                     interruptEvents[bank] &= ~raw
-                    if raw & 0x8000_0000 != 0 { rearmOutput() }
+                    if raw & 0x8000_0000 != 0 { rearmOutput(bank: bank) }
                 default: break
                 }
             }
@@ -156,7 +168,7 @@ extension Heathrow: PCIMemoryTarget {
             case 0x4: interruptEnables[bank] = raw
             case 0x8:
                 interruptEvents[bank] &= ~raw
-                if raw & 0x8000_0000 != 0 { rearmOutput() }
+                if raw & 0x8000_0000 != 0 { rearmOutput(bank: bank) }
             default: return // events and levels are read-only
             }
         case 0x30..<0x40 where width == 4 && offset & 3 == 0:

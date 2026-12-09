@@ -70,6 +70,67 @@ final class HeathrowTests: XCTestCase {
         XCTAssertThrowsError(try chip.memoryRead(0xF3040000, width: 4)) // unmodeled block stops
     }
 
+    /// The nanokernel's interrupt handler, as traced under Mac OS 9.2.1 (0x001BCDB4) and read in
+    /// the ROM (0xFFF168D4): clear, enables and levels of sources 0–31, then of sources 32–63.
+    private func handler(_ chip: Heathrow, between: () -> Void = {}) throws -> (UInt32, UInt32) {
+        try chip.memoryWrite(0xF3000028, width: 4, value: UInt32(0x80000000).byteSwapped)
+        let first = try chip.memoryRead(0xF3000024, width: 4).byteSwapped & chip.memoryRead(0xF300002C, width: 4).byteSwapped
+        between()
+        try chip.memoryWrite(0xF3000018, width: 4, value: UInt32(0x80000000).byteSwapped)
+        let second = try chip.memoryRead(0xF3000014, width: 4).byteSwapped & chip.memoryRead(0xF300001C, width: 4).byteSwapped
+        return (first, second)
+    }
+
+    /// A source that asserts after the handler has read its bank's levels and before the
+    /// handler clears the other bank must still interrupt: the handler did not see it, and a
+    /// level source makes no second edge. Mac OS 9.2.1 froze here on 2026-12-09 with the VIA
+    /// (18) and the display (22) both asserted and the output clear for good.
+    func testSourceAssertedBetweenTheHandlersTwoBanksIsNotLost() throws {
+        let chip = Heathrow()
+        try chip.write(offset: 0x10, width: 4, value: UInt32(0xF3000000).byteSwapped)
+        try chip.write(offset: 4, width: 2, value: UInt32(UInt16(0x2).byteSwapped))
+        try chip.memoryWrite(0xF3000024, width: 4, value: UInt32(0x8457B804).byteSwapped) // Mac OS 9.2.1's enables
+        try chip.memoryWrite(0xF3000014, width: 4, value: UInt32(0x00000402).byteSwapped)
+        XCTAssertFalse(chip.interruptPending)
+        let seen = try handler(chip) {
+            chip.setInterrupt(18, true); chip.setInterrupt(22, true)
+            XCTAssertTrue(chip.interruptPending) // the machine evaluates the output between two instructions
+        }
+        XCTAssertEqual(seen.0, 0)
+        XCTAssertEqual(seen.1, 0)
+        XCTAssertTrue(chip.interruptPending, "the handler saw neither source, so the output must still be raised")
+        // The interrupt that follows finds both; the output then stays clear while they wait for
+        // their own handlers, and a source of the second bank raises it again.
+        let next = try handler(chip)
+        XCTAssertEqual(next.0, 0x0044_0000)
+        XCTAssertFalse(chip.interruptPending)
+        chip.setInterrupt(42, true)
+        XCTAssertTrue(chip.interruptPending)
+        XCTAssertEqual(try handler(chip).1, 0x0000_0400)
+        XCTAssertFalse(chip.interruptPending)
+    }
+
+    /// Clearing one bank does not drop the other bank's interrupt, in either order.
+    func testEachBankClearsOnlyItsOwnPartOfTheOutput() throws {
+        let chip = Heathrow()
+        try chip.write(offset: 0x10, width: 4, value: UInt32(0xF3000000).byteSwapped)
+        try chip.write(offset: 4, width: 2, value: UInt32(UInt16(0x2).byteSwapped))
+        try chip.memoryWrite(0xF3000024, width: 4, value: UInt32(0x00040000).byteSwapped)
+        try chip.memoryWrite(0xF3000014, width: 4, value: UInt32(0x00000400).byteSwapped)
+        chip.setInterrupt(42, true)
+        XCTAssertTrue(chip.interruptPending)
+        try chip.memoryWrite(0xF3000028, width: 4, value: UInt32(0x80000000).byteSwapped)
+        XCTAssertTrue(chip.interruptPending)
+        try chip.memoryWrite(0xF3000018, width: 4, value: UInt32(0x80000000).byteSwapped)
+        XCTAssertFalse(chip.interruptPending)
+        chip.setInterrupt(18, true)
+        XCTAssertTrue(chip.interruptPending)
+        try chip.memoryWrite(0xF3000018, width: 4, value: UInt32(0x80000000).byteSwapped)
+        XCTAssertTrue(chip.interruptPending)
+        try chip.memoryWrite(0xF3000028, width: 4, value: UInt32(0x80000000).byteSwapped)
+        XCTAssertFalse(chip.interruptPending)
+    }
+
     func testIdentityLanesAndReadOnlyFields() throws {
         let chip = Heathrow()
         for (offset, bytes) in [(UInt32(0), [UInt32(0x6B), 0x10, 0x10, 0]),

@@ -45,7 +45,11 @@ public final class Machine {
     /// A line for each mode record re-aimed so far, with the address it was found at.
     public private(set) var displayModePatches: [String] = []
 
-    public init(rom: [UInt8], ramSize: Int, machineID: UInt16 = 0x00EC) throws {
+    /// `instructionsPerTimeBaseTick` is the guest processor's speed. The time base ticks
+    /// 16,705,000 times a guest second whatever it is, so 2 (the default) is 33,410,000
+    /// instructions a guest second, 3 is half as many again and 4 is twice as many. Every
+    /// device clock is derived from that rate, so guest time itself does not change.
+    public init(rom: [UInt8], ramSize: Int, machineID: UInt16 = 0x00EC, instructionsPerTimeBaseTick: UInt32 = 2) throws {
         bus = try MemoryBus(ramSize: ramSize, rom: rom)
         board = BoardRegisters(machineID: machineID)
         cpu = PowerPC750(bus: bus)
@@ -59,6 +63,7 @@ public final class Machine {
         try bus.map(base: PCIMemorySpace.base, size: PCIMemorySpace.size, device: pciMemory)
         try bus.map(base: Grackle.base, size: Grackle.size, device: grackle)
         try bus.map(base: BoardRegisters.base, size: BoardRegisters.size, device: board)
+        cpu.timeBaseDivider = instructionsPerTimeBaseTick
         cuda.instructionsPerSecond = 16_705_000 * Int(cpu.timeBaseDivider)
         // Keep the legacy CPU rate until all peripheral clocks and pacing have migrated.
         guestCyclesPerSecond = UInt64(cuda.instructionsPerSecond)

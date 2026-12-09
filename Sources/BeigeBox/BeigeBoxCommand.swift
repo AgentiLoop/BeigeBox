@@ -40,6 +40,9 @@ struct BeigeBoxCommand {
                            INIT in RAM; unsupported drivers requesting Mach64 stop explicitly.
                            No extensions or disk settings are changed.
               --mach64 on|off  legacy alias for --graphics mach|direct.
+              --cpu-speed 1|1.5|2  guest processor speed, default 1: 33.41 million instructions
+                           a guest second; 2 is 66.82 million. The guest's clock, sound and
+                           devices keep real time; the host does the extra work.
               --new-disk-mib N  with --disk: if PATH does not exist, create a blank N MiB image
                            there first (16...8192); an existing image is never overwritten
               --display    open a live Metal window showing the emulated ATI display; click it to
@@ -94,7 +97,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -135,7 +138,15 @@ struct BeigeBoxCommand {
         }
         let data = try Data(contentsOf: url)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024)
+        // The time base ticks 16,705,000 times a guest second; the instructions the guest
+        // runs between two ticks are its speed.
+        guard let perTick = ["1": UInt32(2), "1.5": 3, "2": 4][options["--cpu-speed"] ?? "1"] else {
+            throw EmulationError.configuration("--cpu-speed requires 1|1.5|2")
+        }
+        let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024, instructionsPerTimeBaseTick: perTick)
+        if let speed = options["--cpu-speed"] {
+            print("Guest CPU speed: \(speed)x, \(machine.cuda.instructionsPerSecond) instructions per guest second")
+        }
         machine.video.mach64Enabled = graphics == "mach"
         machine.video.requireSoftwareDrawing = graphics != "mach"
         machine.softwareDrawing = graphics != "mach"
@@ -242,7 +253,9 @@ struct BeigeBoxCommand {
             let emulation = Thread {
                 let m = box.machine
                 var done = 0
-                // Health log: one line per 100M instructions. A guest whose 60 Hz Ticks stopped, or
+                // Health log: one line per three guest seconds (100M instructions at the default
+                // CPU speed; the firmware's memory test alone lasts half of that, so a shorter
+                // stretch would flag it). A guest whose 60 Hz Ticks stopped, or
                 // whose sampled PC never left one 256-byte page, is flagged "LOOP?" with diagnostics.
                 var lastTicks: UInt32 = 0, pages: [UInt32: Int] = [:], flagged = false, resets = 0
                 var reportedFailures = 0, reportedFrames = 0, hdScanned = 0
@@ -253,6 +266,7 @@ struct BeigeBoxCommand {
                 // BEIGEBOX_TURBO=1 bypasses pacing and idle skipping.
                 let rate = Double(m.cuda.instructionsPerSecond)
                 let frame = m.cuda.instructionsPerSecond / 60
+                let healthEvery = 50_000_000 * Int(m.cpu.timeBaseDivider)
                 let turbo = ProcessInfo.processInfo.environment["BEIGEBOX_TURBO"] == "1"
                 let deepest = max(1, min(60, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE"] ?? "") ?? 48))
                 let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
@@ -475,7 +489,7 @@ struct BeigeBoxCommand {
                     shared.status = "\(m.cpu.retired / 1_000_000)M instructions"
                     let c = m.cpu
                     pages[(c.pc >> 24 == 0x68 ? c.gpr[24] : c.pc) & ~0xFF, default: 0] += 1
-                    if done - logged >= 100_000_000 {
+                    if done - logged >= healthEvery {
                         logged = done
                         let failures = m.heathrow.mesh.failedCommands
                         for failure in failures[reportedFailures...] { log("SCSI command failed (the guest sees a drive error): \(failure)") }

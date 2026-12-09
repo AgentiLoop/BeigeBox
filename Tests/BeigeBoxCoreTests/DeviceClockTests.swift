@@ -134,4 +134,49 @@ final class DeviceClockTests: XCTestCase {
         XCTAssertEqual(machine.heathrow.sound.framesPlayed, 44_100)
         XCTAssertEqual(machine.cpu.retired, 0, "skipped time must not be counted as work")
     }
+
+    /// The guest processor's speed (`--cpu-speed`) is the number of instructions between two
+    /// ticks of the time base. A faster guest does more work in a guest second; the second
+    /// itself stays a second for everything that keeps time: the time base, the VIA timers,
+    /// the raster, CUDA and the sound channel.
+    func testAGuestSecondIsASecondAtEveryProcessorSpeed() throws {
+        for perTick: UInt32 in [2, 3, 4] {
+            let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 1 << 20,
+                                      instructionsPerTimeBaseTick: perTick)
+            let second = 16_705_000 * Int(perTick)
+            XCTAssertEqual(machine.cuda.instructionsPerSecond, second)
+            XCTAssertEqual(machine.video.instructionsPerFrame, UInt64(second / 60))
+            // Executed instructions: a branch to itself, 1,000 ticks' worth.
+            try machine.bus.write(0, value: 0x4800_0000)
+            machine.cpu.pc = 0
+            machine.cpu.msr = 0
+            try machine.run(1000 * Int(perTick))
+            XCTAssertEqual(machine.cpu.timeBase, 1000, "\(perTick) instructions a tick")
+            // Sound: ten 100 ms blocks of 44.1 kHz stereo frames, then STOP.
+            try machine.heathrow.write(offset: 0x10, width: 4, value: UInt32(0xF300_0000).byteSwapped)
+            try machine.heathrow.write(offset: 0x04, width: 2, value: 0x0600)
+            func set(_ offset: UInt32, _ value: UInt32) throws {
+                try machine.heathrow.memoryWrite(0xF300_0000 + offset, width: 4, value: value.byteSwapped)
+            }
+            for block in 0..<11 {
+                let words: [UInt32] = block < 10 ? [4410 * 4, 0x4000, 0, 0] : [0x7000_0000, 0, 0, 0]
+                for (k, w) in words.enumerated() {
+                    try machine.bus.write(0x1000 + UInt32(block * 16 + k * 4), value: w.byteSwapped)
+                }
+            }
+            try set(0x14000, 0x11); try set(0x880C, 0x1000); try set(0x8800, 0x8000_8000)
+            // Both VIA timers, counting down from 0xFFFF at 783,360 Hz.
+            let via = machine.heathrow.via
+            for register: UInt32 in [4, 5, 8, 9] { try via.write(offset: register, width: 1, value: 0xFF) }
+            let ticksBefore = machine.cpu.timeBase
+            machine.idle(second)
+            XCTAssertEqual(machine.cpu.timeBase - ticksBefore, 16_705_000, "\(perTick) instructions a tick")
+            XCTAssertEqual(machine.heathrow.sound.framesPlayed, 44_100, "\(perTick) instructions a tick")
+            let expected = UInt32(UInt16.max &- UInt16(truncatingIfNeeded: 783_360))
+            for low: UInt32 in [4, 8] {
+                let counter = try via.read(offset: low + 1, width: 1) << 8 | via.read(offset: low, width: 1)
+                XCTAssertEqual(counter, expected, "VIA timer at \(low), \(perTick) instructions a tick")
+            }
+        }
+    }
 }

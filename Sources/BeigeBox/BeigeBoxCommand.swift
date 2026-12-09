@@ -250,10 +250,22 @@ struct BeigeBoxCommand {
                 let turbo = ProcessInfo.processInfo.environment["BEIGEBOX_TURBO"] == "1"
                 let deepest = max(1, min(60, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE"] ?? "") ?? 48))
                 let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
-                // BEIGEBOX_HOLD=milliseconds: how long the window keeps its last picture while
-                // the guest is in the middle of a redraw (FrameHold). 0 shows every frame.
-                let holdMilliseconds = max(0, min(1000, Int(ProcessInfo.processInfo.environment["BEIGEBOX_HOLD"] ?? "") ?? 100))
-                shared.hold = FrameHold(longest: Double(holdMilliseconds) / 1000)
+                // The window's picture is taken when the guest has finished drawing: when it
+                // has not written video memory for a quarter of a frame (FrameHold; the rule is
+                // ../MacXT's). The figure is measured: Mac OS 8.5 repainting a 1600x1200 screen
+                // in millions pauses for 3,000 to 24,000 cycles all the time and for up to
+                // 127,000 between the parts of one repaint, where NeXTSTEP's 10,000 took four
+                // pictures of it; whatever is drawn once a tick leaves more than that between
+                // steps. BEIGEBOX_HOLD=milliseconds of guest time: how long a redraw that does
+                // not finish may keep the last picture on screen; after that it is shown
+                // every 100 ms. 0 shows everything as it is drawn.
+                let holdMilliseconds = max(0, min(5000, Int(ProcessInfo.processInfo.environment["BEIGEBOX_HOLD"] ?? "") ?? 1000))
+                var redraw = FrameHold(settled: UInt64(frame) / 4, longest: UInt64(holdMilliseconds) * UInt64(m.cuda.instructionsPerSecond) / 1000,
+                                       interval: holdMilliseconds == 0 ? 0 : UInt64(m.cuda.instructionsPerSecond) / 10)
+                // What the guest had drawn when it was last looked at, when the last picture
+                // was taken (host time), and whether one is owed that was not taken then.
+                var drawn = m.video.drawCount &+ UInt64(m.video.rectangleCount)
+                var pictureAt = 0.0, pictureDue = false
                 var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0)
                 var audioFrames = 0, audioActiveUntil = 0.0
                 var diskCommands = UInt64(0), diskActiveUntil = 0.0
@@ -277,7 +289,7 @@ struct BeigeBoxCommand {
                     + (turbo ? "UNTHROTTLED: no real-time target (BEIGEBOX_TURBO)"
                              : "real-time target: guest-time deadline pacing at \(Int(rate)) cycles/sec")
                     + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)")
-                    + (holdMilliseconds == 0 ? ", every frame shown" : ", unfinished redraws held up to \(holdMilliseconds) ms"))
+                    + (holdMilliseconds == 0 ? ", drawing shown as it happens" : ", picture taken when the guest stops drawing, or after \(holdMilliseconds) ms"))
                 while done < budget && !shared.stop {
                     let started = ProcessInfo.processInfo.systemUptime
                     var cyclesBefore = m.cpu.elapsedCycles
@@ -315,26 +327,52 @@ struct BeigeBoxCommand {
                     var page = m.cpu.pc & ~0xFFF
                     var narrowest = 64
                     var paths = Set<UInt64>()
-                    // What had been drawn before the last eighth of the pass: a guest that drew
-                    // during it is taken to be in the middle of a redraw when the pass ends.
-                    var workBeforeLastPart = work
+                    // Guest time of this pass spent on a redraw whose picture is held back.
+                    var heldCycles = UInt64(0)
                     do {
                         for part in 0..<8 {
                             m.bus.forgetWrittenPages()
                             m.forgetPath()
-                            if part == 7 { workBeforeLastPart = m.video.drawCount &+ UInt64(m.video.rectangleCount) }
-                            try m.run(instructions / 8 + (part == 0 ? instructions % 8 : 0))
-                            if m.resetCount != resets {
-                                resets = m.resetCount
-                                cyclesBefore = 0 // the reset restarted the guest's cycle counter
-                                lastTicks = 0
-                                idleFrames = 0
-                                diskActiveUntil = 0
-                                commandsAtStart = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
-                                    &+ UInt64(m.heathrow.mesh.cdbCount)
-                                deadline = ProcessInfo.processInfo.systemUptime
-                                shared.publish(m.video.displayState(), drew: true)
-                                log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far")
+                            var left = instructions / 8 + (part == 0 ? instructions % 8 : 0)
+                            while left > 0 {
+                                // A guest that is drawing is run a little at a time, to see
+                                // the moment it stops.
+                                let piece = redraw.isDrawing ? min(left, 1024) : left
+                                let from = m.cpu.elapsedCycles, wasHolding = redraw.isHolding
+                                try m.run(piece)
+                                left -= piece
+                                if m.resetCount != resets {
+                                    resets = m.resetCount
+                                    cyclesBefore = 0 // the reset restarted the guest's cycle counter
+                                    lastTicks = 0
+                                    idleFrames = 0
+                                    diskActiveUntil = 0
+                                    commandsAtStart = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
+                                        &+ UInt64(m.heathrow.mesh.cdbCount)
+                                    deadline = ProcessInfo.processInfo.systemUptime
+                                    redraw.reset()
+                                    heldCycles = 0
+                                    pictureDue = false
+                                    drawn = m.video.drawCount &+ UInt64(m.video.rectangleCount)
+                                    shared.publish(m.video.displayState(), drew: true)
+                                    log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far")
+                                    continue
+                                }
+                                let to = m.cpu.elapsedCycles
+                                let seen = m.video.drawCount &+ UInt64(m.video.rectangleCount)
+                                let finished = redraw.ran(from: from, to: to, wrote: seen != drawn)
+                                drawn = seen
+                                if wasHolding || redraw.isHolding { heldCycles += to - from }
+                                if finished {
+                                    // A picture is a copy of the whole screen: 120 a second at most.
+                                    // One left out here is taken at the end of the pass.
+                                    let host = ProcessInfo.processInfo.systemUptime
+                                    pictureDue = host - pictureAt < 1.0 / 120
+                                    if !pictureDue {
+                                        pictureAt = host
+                                        shared.publish(m.video.displayState(), drew: true)
+                                    }
+                                }
                             }
                             narrowest = min(narrowest, m.bus.writtenPages.nonzeroBitCount)
                             paths.insert(m.path)
@@ -389,22 +427,31 @@ struct BeigeBoxCommand {
                             burst = (0, 0, 0, 0, 0, 0, 0, 0, 0)
                         }
                     }
-                    let workAfter = m.video.drawCount &+ UInt64(m.video.rectangleCount)
-                    shared.publish(m.video.displayState(), drew: workAfter != work, drawing: workAfter != workBeforeLastPart)
+                    // Between redraws the picture follows the pointer and the colour table. In
+                    // the middle of one the window keeps what it has.
+                    if !redraw.isDrawing {
+                        if pictureDue { pictureAt = ProcessInfo.processInfo.systemUptime }
+                        shared.publish(m.video.displayState(), drew: pictureDue)
+                        pictureDue = false
+                    }
                     if m.heathrow.sound.framesPlayed != audioFrames {
                         audioFrames = m.heathrow.sound.framesPlayed
                         audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25
                     }
                     let now = ProcessInfo.processInfo.systemUptime
-                    if turbo || diskWorking || now < audioActiveUntil {
+                    if turbo || diskWorking || now < audioActiveUntil || heldCycles >= elapsedGuest {
                         // Disk work may burst at full speed; reset the deadline so pacing
                         // resumes without catch-up when the disk activity window expires.
                         // AudioOutput.play supplies backpressure; never add another sleep.
+                        // A redraw the window is waiting for is likewise done as fast as the
+                        // host can do it: the wait is what the user sees. A guest that draws
+                        // without a pause is hurried only until its first picture (FrameHold).
                         deadline = now
                     } else {
                         // Bound catch-up after host stalls. Unlike a duty budget, time
                         // spent executing is subtracted, not multiplied into more sleep.
-                        deadline = max(deadline, started - 0.03) + Double(elapsedGuest) / rate
+                        // Guest time spent on a held redraw is not slept for.
+                        deadline = max(deadline, started - 0.03) + Double(elapsedGuest - heldCycles) / rate
                         let wait = deadline - now
                         if wait > 0 { Thread.sleep(forTimeInterval: wait) }
                     }

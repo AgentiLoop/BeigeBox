@@ -9,13 +9,15 @@ import BeigeBoxCore
 ///
 /// The picture is unpacked on the GPU: the fragment shader does the colour-table lookup,
 /// the 15/16/24/32-bit unpacking and the hardware cursor for each pixel it draws. What it
-/// draws from is a captured frame, never the card's live video memory: once a guest frame
-/// the emulation thread publishes `DisplayState` — where the picture is and what the
-/// palette and cursor registers say — and, when anything moved, copies the picture's bytes
-/// into a buffer the GPU owns (`MetalScanout.capture`). The guest goes on writing video
-/// memory while the window draws the copy. The window is not animated: it redraws only
-/// when a new frame was captured, so a guest sitting at an idle desktop costs the main
-/// thread nothing at all.
+/// draws from is a captured frame, never the card's live video memory: the emulation thread
+/// publishes `DisplayState` — where the picture is and what the palette and cursor
+/// registers say — and copies the picture's bytes into a buffer the GPU owns
+/// (`MetalScanout.capture`). It does so when the guest has finished drawing, not at a
+/// moment of the display's choosing (`FrameHold`, in the emulation loop), so the window
+/// does not show a redraw half done. The guest goes on writing video memory while the
+/// window draws the copy. The main thread converts and copies no pixels; it only encodes
+/// the draw. The window is not animated: it redraws only when a new frame was captured, so
+/// a guest sitting at an idle desktop costs the main thread nothing at all.
 final class GuestFrame: @unchecked Sendable {
     private let lock = NSLock()
     private var state: DisplayState?
@@ -39,31 +41,26 @@ final class GuestFrame: @unchecked Sendable {
     private var capture: (@Sendable (DisplayState) -> Bool)?
     /// Emulation thread only: a picture that moved has still to be captured.
     private var uncaptured = false
-    /// Emulation thread only: keeps a redraw the guest has not finished out of the window
-    /// (`FrameHold`), and how many pictures were captured for it.
-    var hold = FrameHold(longest: 0.1)
+    /// Emulation thread only: how many pictures were captured for the window.
     private(set) var captured: UInt64 = 0
 
     func captures(with capture: @escaping @Sendable (DisplayState) -> Bool) {
         lock.lock(); self.capture = capture; lock.unlock()
     }
 
-    /// Emulation thread, once a guest frame. A picture that moved is captured here, between
-    /// the guest's writes, before the window is told of it; one that could not be captured
-    /// (no window yet, or every frame still with the GPU) is tried again at the next call.
-    /// So is one the guest was still `drawing` when the frame ended: the window keeps the
-    /// last picture until the redraw is finished, or has been held for as long as `hold` lets it.
-    func publish(_ s: DisplayState?, drew: Bool, drawing: Bool = false) {
+    /// Emulation thread. A picture that moved is captured here, between the guest's
+    /// writes, before the window is told of it; one that could not be captured (no window
+    /// yet, or every frame still with the GPU) is tried again at the next call. The caller
+    /// chooses the moment: it does not call while the guest is in the middle of a redraw.
+    func publish(_ s: DisplayState?, drew: Bool) {
         lock.lock()
         let moved = drew || uncaptured || s != state
         let capture = self.capture
         lock.unlock()
         guard moved else { return }
         if let s {
-            uncaptured = true
-            guard hold.takes(drawing: drawing, now: ProcessInfo.processInfo.systemUptime),
-                  capture?(s) == true else { return }
-            uncaptured = false
+            uncaptured = capture?(s) != true
+            if uncaptured { return }
             captured &+= 1
         }
         lock.lock()

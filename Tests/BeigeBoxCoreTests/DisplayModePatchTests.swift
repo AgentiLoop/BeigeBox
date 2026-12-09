@@ -66,7 +66,7 @@ final class DisplayModePatchTests: XCTestCase {
         let rom = (0..<(MemoryBus.romSize / 4)).flatMap { _ in [UInt8]([0x48, 0, 0, 0]) }
         for hd in [false, true] {
             let machine = try Machine(rom: rom, ramSize: 1 << 20)
-            machine.hdDisplay = hd
+            machine.displayModes = hd ? DisplayModePatch.hd : []
             try machine.video.write(offset: 0x10, width: 4, value: UInt32(0x8100_0000).byteSwapped)
             try machine.video.write(offset: 0x04, width: 2, value: 0x0200) // memory space
             for (b, byte) in records[2].enumerated() { machine.bus.ramPointer[0x6224C + b] = byte }
@@ -76,5 +76,54 @@ final class DisplayModePatchTests: XCTestCase {
             XCTAssertEqual(try machine.bus.read(0x6224C + 28, width: 2), hd ? 1080 : 1200)
             XCTAssertEqual(machine.diagnostics().contains("DIAG HD mode: 1920x1080"), hd)
         }
+    }
+
+    /// A mode record as the driver holds it: mode, Apple timing ID, refresh, flags, pixel clock
+    /// (10 kHz), then hActive, hTotal, hSyncOffset, hSyncWidth and the same four vertically.
+    private func record(mode: Int, id: Int, refresh: Int, flag: UInt8, _ timing: [Int]) -> [UInt8] {
+        [0, 0, 0, UInt8(mode), 0, 0, UInt8(id >> 8), UInt8(id & 0xFF), 0, UInt8(refresh), 0, 0, 0, flag, 0, 0, 0, 0]
+            + timing.flatMap { [UInt8($0 >> 8), UInt8($0 & 0xFF)] }
+    }
+
+    /// The XHD display keeps 1024×768, 1280×1024 and 1600×1200 and borrows four records whose
+    /// size stays available at another rate. Records as found in a `78F57389` boot
+    /// (RAM 0x6212C–0x622B8, 2026-12-09).
+    func testXHDBorrowsOnlyRatesItsSizesCanSpare() {
+        let kept = [record(mode: 70, id: 204, refresh: 75, flag: 3, [7875, 1024, 1312, 16, 96, 768, 800, 1, 3]),
+                    record(mode: 85, id: 262, refresh: 75, flag: 3, [13500, 1280, 1688, 16, 144, 1024, 1066, 1, 3]),
+                    record(mode: 90, id: 280, refresh: 60, flag: 0, [16200, 1600, 2160, 64, 192, 1200, 1250, 1, 3]),
+                    record(mode: 105, id: 286, refresh: 75, flag: 0, [20250, 1600, 2160, 64, 192, 1200, 1250, 1, 3])]
+        let borrowed = [record(mode: 155, id: 208, refresh: 85, flag: 3, [9450, 1024, 1376, 48, 96, 768, 808, 1, 3]),
+                        record(mode: 80, id: 260, refresh: 60, flag: 3, [10800, 1280, 1688, 48, 112, 1024, 1066, 1, 3]),
+                        record(mode: 95, id: 282, refresh: 65, flag: 0, [17550, 1600, 2160, 64, 192, 1200, 1250, 1, 3]),
+                        record(mode: 100, id: 284, refresh: 70, flag: 0, [18900, 1600, 2160, 64, 192, 1200, 1250, 1, 3])]
+        let size = 1 << 16
+        let ram = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
+        defer { ram.deallocate() }
+        ram.initialize(repeating: 0xEE, count: size)
+        for (k, bytes) in (kept + borrowed).enumerated() { for (b, byte) in bytes.enumerated() { ram[0x2000 + k * 36 + b] = byte } }
+        // The HD display's records are none of the borrowed ones, and the reverse.
+        XCTAssertEqual(DisplayModePatch.patch(ram: ram, size: size, modes: DisplayModePatch.xhd).count, 4)
+        for (k, bytes) in kept.enumerated() { XCTAssertEqual((0..<36).map { ram[0x2000 + k * 36 + $0] }, bytes) }
+        let expected = [(960, 540), (1280, 720), (1920, 1080), (1920, 1200)]
+        for (k, bytes) in borrowed.enumerated() {
+            let at = 0x2000 + (kept.count + k) * 36
+            XCTAssertEqual((0..<8).map { ram[at + $0] }, Array(bytes[0..<8]))   // mode and timing ID
+            XCTAssertEqual(field(ram, at + 8), 60)
+            XCTAssertEqual([field(ram, at + 20), field(ram, at + 28)], [expected[k].0, expected[k].1])
+            XCTAssertGreaterThan(field(ram, at + 22), expected[k].0)
+            XCTAssertGreaterThan(field(ram, at + 30), expected[k].1)
+            // The clock is what the timing makes it, to a part in a thousand: hTotal × vTotal × 60 Hz.
+            let clock = Double(field(ram, at + 22) * field(ram, at + 30) * 60) / 10_000
+            XCTAssertEqual(Double(field(ram, at + 18)), clock, accuracy: clock / 1000)
+        }
+        // 1920×1200 would need 8.8 MiB in millions, more than the processor can address, so
+        // its clock is past the driver's limit for four bytes a pixel and within it for two;
+        // 1920×1080 (7.9 MiB) is within the limit for four.
+        let wide = 0x2000 + 7 * 36, full = 0x2000 + 6 * 36
+        XCTAssertGreaterThan(1920 * 1200 * 4, 8 << 20)
+        XCTAssertEqual(Int(VideoMemoryPatch.bandwidth) / field(ram, wide + 18), 3)
+        XCTAssertGreaterThanOrEqual(Int(VideoMemoryPatch.bandwidth) / field(ram, full + 18), 4)
+        XCTAssertEqual(DisplayModePatch.patch(ram: ram, size: size, modes: DisplayModePatch.xhd), [])
     }
 }

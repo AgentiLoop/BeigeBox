@@ -81,6 +81,35 @@ final class ATIDisplayTests: XCTestCase {
         XCTAssertEqual(video.edid, inch21)
     }
 
+    /// The XHD display is a third block: its own name, product code and 16:10 shape, with the
+    /// 4:3 and 5:4 timings it means literally and the four whose records carry its wide sizes.
+    func testXHDDisplayIsAThirdBlock() {
+        let xhd = ATIRage.xhdDisplayEDID
+        XCTAssertEqual(xhd.count, 128)
+        XCTAssertEqual(Array(xhd[0..<8]), [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00])
+        XCTAssertEqual(Array(xhd[18..<20]), [1, 3])                       // EDID 1.3
+        XCTAssertEqual(xhd.reduce(0) { ($0 + Int($1)) & 0xFF }, 0)        // checksum
+        XCTAssertNotEqual(xhd, ATIRage.hdDisplayEDID)
+        XCTAssertNotEqual(xhd, ATIRage.displayEDID)
+        XCTAssertEqual(Array(xhd[10..<12]), [0x03, 0x00])                 // product 3
+        XCTAssertEqual(Array(xhd[21..<23]), [52, 32])                     // 16:10
+        // Established timings include 1024×768 at 60/70/75, 1280×1024 at 75 and 1152×870 at 75.
+        XCTAssertEqual(Array(xhd[35..<38]), [0x3F, 0xEF, 0x80])
+        // Standard timings: 1600×1200 at 60 and 75 Hz and 1280×960 at 75 Hz as themselves; then
+        // 1600×1200 at 65 and 70 Hz, 1280×1024 at 60 Hz and 1024×768 at 85 Hz, whose records
+        // run 1920×1080, 1920×1200, 1280×720 and 960×540 (DisplayModePatch.xhd).
+        for timing: [UInt8] in [[0xA9, 0x40], [0xA9, 0x4F], [0x81, 0x4F], [0xA9, 0x45], [0xA9, 0x4A], [0x81, 0x80], [0x61, 0x59]] {
+            XCTAssertTrue(stride(from: 38, to: 54, by: 2).contains { Array(xhd[$0..<$0 + 2]) == timing },
+                          "standard timing \(timing) missing")
+        }
+        // First detailed timing: 1920×1200 at 60 Hz, reduced blanking, 154.00 MHz.
+        let detailed = Array(xhd[54..<72])
+        XCTAssertEqual(Int(detailed[0]) | Int(detailed[1]) << 8, 15400)
+        XCTAssertEqual(Int(detailed[2]) | Int(detailed[4] >> 4) << 8, 1920)
+        XCTAssertEqual(Int(detailed[5]) | Int(detailed[7] >> 4) << 8, 1200)
+        XCTAssertTrue(String(decoding: xhd[113..<126], as: UTF8.self).hasPrefix("BeigeBox XHD"))
+    }
+
     func testFCodePublishesTheEDIDPropertyAndDropsItWhenThereIsNone() {
         func contains(_ rom: [UInt8], _ pattern: [UInt8]) -> Bool {
             pattern.count <= rom.count && (0...(rom.count - pattern.count)).contains { Array(rom[$0..<$0 + pattern.count]) == pattern }

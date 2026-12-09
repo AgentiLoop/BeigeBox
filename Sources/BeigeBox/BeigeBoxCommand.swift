@@ -213,15 +213,20 @@ struct BeigeBoxCommand {
             machine.video.edid = edid == "none" ? [] : [UInt8](try Data(contentsOf: URL(fileURLWithPath: edid)))
             print("Display EDID: \(machine.video.edid.count) bytes from \(edid)")
         }
-        // BEIGEBOX_DISPLAY=hd: attach the separate "BeigeBox HD" display — its own EDID
-        // (ATIRage.hdDisplayEDID: 1920x1080, 1280x720, 960x540) together with the HD mode
-        // records that belong to it (DisplayModePatch), which are only written while it is
-        // the attached display. The 21-inch display is the default and is left alone.
-        let hdModes = ProcessInfo.processInfo.environment["BEIGEBOX_DISPLAY"]?.lowercased() == "hd"
-        machine.hdDisplay = hdModes
-        if hdModes && ProcessInfo.processInfo.environment["BEIGEBOX_EDID"] == nil {
-            machine.video.edid = ATIRage.hdDisplayEDID
-            print("Display: BeigeBox HD — 1920x1080, 1280x720 and 960x540, \(machine.video.edid.count)-byte EDID")
+        // BEIGEBOX_DISPLAY=hd or xhd: attach one of the separate wide displays — its own EDID
+        // (ATIRage.hdDisplayEDID: 1920x1080, 1280x720, 960x540; ATIRage.xhdDisplayEDID: those
+        // and 1920x1200 beside 1024x768 to 1600x1200) together with the mode records that
+        // belong to it (DisplayModePatch), which are only written while it is the attached
+        // display. The 21-inch display is the default and is left alone.
+        let wideDisplay = ProcessInfo.processInfo.environment["BEIGEBOX_DISPLAY"]?.lowercased()
+        if wideDisplay == "hd" || wideDisplay == "xhd" {
+            let xhd = wideDisplay == "xhd"
+            machine.displayModes = xhd ? DisplayModePatch.xhd : DisplayModePatch.hd
+            if ProcessInfo.processInfo.environment["BEIGEBOX_EDID"] == nil {
+                machine.video.edid = xhd ? ATIRage.xhdDisplayEDID : ATIRage.hdDisplayEDID
+                print(xhd ? "Display: BeigeBox XHD — 1024x768 to 1600x1200 with 1920x1200, 1920x1080, 1280x720 and 960x540, \(machine.video.edid.count)-byte EDID"
+                          : "Display: BeigeBox HD — 1920x1080, 1280x720 and 960x540, \(machine.video.edid.count)-byte EDID")
+            }
         }
         if live {
             guard let device = MTLCreateSystemDefaultDevice() else { throw EmulationError.configuration("No Metal device available") }

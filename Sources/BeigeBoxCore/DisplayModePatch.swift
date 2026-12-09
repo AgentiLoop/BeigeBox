@@ -35,16 +35,19 @@ import Foundation
 /// act is to size video memory, so `Machine` applies this when the guest reads MEM_CNTL
 /// (as it does `VideoMemoryPatch`) rather than searching guest RAM on a timer.
 ///
-/// None of this runs unless the separate "BeigeBox HD" display is the attached one
-/// (`BEIGEBOX_DISPLAY=hd`, `ATIRage.hdDisplayEDID`). The 21-inch display is a different
-/// display with a different EDID, and its list — 640×480 up to 1600×1200 at 60 and 75 Hz,
-/// each at its own true size — is left exactly as it was.
+/// None of this runs unless one of the two separate wide displays is the attached one:
+/// "BeigeBox HD" (`BEIGEBOX_DISPLAY=hd`, `ATIRage.hdDisplayEDID`, the three records above) or
+/// "BeigeBox XHD" (`BEIGEBOX_DISPLAY=xhd`, `ATIRage.xhdDisplayEDID`, the records in `xhd`,
+/// which keep 1600×1200, 1280×1024 and 1024×768 and borrow rates of theirs that a wide panel
+/// has no use for). The 21-inch display is a different display with a different EDID, and its
+/// list — 640×480 up to 1600×1200 at 60 and 75 Hz, each at its own true size — is left
+/// exactly as it was.
 public enum DisplayModePatch {
     /// A record to re-aim, by what it is in the ROM and what it becomes. `signature` and
     /// `replacement` are bytes 16–35 of the record: pixel clock (10 kHz), hActive, hTotal,
     /// hSyncOffset, hSyncWidth, vActive, vTotal, vSyncOffset, vSyncWidth. `refresh` goes into
     /// bytes 8–9, the rate the driver reports for the mode.
-    struct Mode {
+    public struct Mode: Sendable {
         let name: String, timingID: UInt32, refresh: UInt16, signature: [UInt8], replacement: [UInt8]
     }
 
@@ -59,7 +62,7 @@ public enum DisplayModePatch {
     /// 1920×1080 keeps the timings the ROM's own two 1920×1080 records use (180.00 MHz over
     /// 2560 × 1172). 1280×720 is CTA-861 720p at 60 Hz; 960×540 is half of 1080p's width and
     /// height at 60 Hz over 1280 × 562.
-    static let modes: [Mode] = [
+    public static let hd: [Mode] = [
         Mode(name: "1920x1080 (VESA 1600x1200 at 60 Hz)", timingID: 280, refresh: 60,
              signature: bytes(clock: 16200, hActive: 1600, hTotal: 2160, hSyncOffset: 64, hSyncWidth: 192,
                               vActive: 1200, vTotal: 1250, vSyncOffset: 1, vSyncWidth: 3),
@@ -77,10 +80,44 @@ public enum DisplayModePatch {
                                 vActive: 540, vTotal: 562, vSyncOffset: 3, vSyncWidth: 5)),
     ]
 
-    /// Finds the records in a block of guest memory and gives them their HD geometry.
+    /// The XHD display has the 4:3 and 5:4 sizes from 1024×768 to 1600×1200 at their own true
+    /// sizes and the wide ones beside them, so it borrows only records whose size stays
+    /// available at another rate: 1600×1200 at 65 and 70 Hz (60 and 75 Hz remain), 1280×1024
+    /// at 60 Hz (75 Hz remains) and 1024×768 at 85 Hz (60, 70 and 75 Hz remain).
+    ///
+    /// 1920×1200 in millions of colours would need 8.8 MiB, and the processor can address
+    /// only the first 8 MiB of video memory, less the register blocks (ATIRage.vramSize). The
+    /// driver allows a mode pixel clock × bytes per pixel up to 864.00 MHz
+    /// (VideoMemoryPatch.bandwidth), so this record's timing is 2720 × 1330 at 60 Hz,
+    /// 217.06 MHz: just past a quarter of that, which makes thousands of colours (4.4 MiB) the
+    /// deepest the driver offers for it.
+    public static let xhd: [Mode] = [
+        Mode(name: "1920x1080 (VESA 1600x1200 at 65 Hz)", timingID: 282, refresh: 60,
+             signature: bytes(clock: 17550, hActive: 1600, hTotal: 2160, hSyncOffset: 64, hSyncWidth: 192,
+                              vActive: 1200, vTotal: 1250, vSyncOffset: 1, vSyncWidth: 3),
+             replacement: bytes(clock: 18000, hActive: 1920, hTotal: 2560, hSyncOffset: 48, hSyncWidth: 216,
+                                vActive: 1080, vTotal: 1172, vSyncOffset: 3, vSyncWidth: 3)),
+        Mode(name: "1920x1200 (VESA 1600x1200 at 70 Hz)", timingID: 284, refresh: 60,
+             signature: bytes(clock: 18900, hActive: 1600, hTotal: 2160, hSyncOffset: 64, hSyncWidth: 192,
+                              vActive: 1200, vTotal: 1250, vSyncOffset: 1, vSyncWidth: 3),
+             replacement: bytes(clock: 21706, hActive: 1920, hTotal: 2720, hSyncOffset: 48, hSyncWidth: 216,
+                                vActive: 1200, vTotal: 1330, vSyncOffset: 3, vSyncWidth: 6)),
+        Mode(name: "1280x720 (VESA 1280x1024 at 60 Hz)", timingID: 260, refresh: 60,
+             signature: bytes(clock: 10800, hActive: 1280, hTotal: 1688, hSyncOffset: 48, hSyncWidth: 112,
+                              vActive: 1024, vTotal: 1066, vSyncOffset: 1, vSyncWidth: 3),
+             replacement: bytes(clock: 7425, hActive: 1280, hTotal: 1650, hSyncOffset: 110, hSyncWidth: 40,
+                                vActive: 720, vTotal: 750, vSyncOffset: 5, vSyncWidth: 5)),
+        Mode(name: "960x540 (VESA 1024x768 at 85 Hz)", timingID: 208, refresh: 60,
+             signature: bytes(clock: 9450, hActive: 1024, hTotal: 1376, hSyncOffset: 48, hSyncWidth: 96,
+                              vActive: 768, vTotal: 808, vSyncOffset: 1, vSyncWidth: 3),
+             replacement: bytes(clock: 4320, hActive: 960, hTotal: 1280, hSyncOffset: 32, hSyncWidth: 96,
+                                vActive: 540, vTotal: 562, vSyncOffset: 3, vSyncWidth: 5)),
+    ]
+
+    /// Finds the records of `modes` in a block of guest memory and gives them their new geometry.
     /// Returns a line for each record it changed, with the address it was found at. A
     /// patched record no longer matches its signature, so each copy is changed once.
-    public static func patch(ram: UnsafeMutablePointer<UInt8>, size: Int) -> [String] {
+    public static func patch(ram: UnsafeMutablePointer<UInt8>, size: Int, modes: [Mode] = hd) -> [String] {
         var report: [String] = []
         for mode in modes {
             var at = 0

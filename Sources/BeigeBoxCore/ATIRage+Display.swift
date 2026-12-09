@@ -134,6 +134,50 @@ extension ATIRage {
         e[127] = UInt8((256 - e.reduce(0) { ($0 + Int($1)) & 0xFF }) & 0xFF)
         return e
     }
+
+    /// A third display: "BeigeBox XHD", 16:10 and 52 × 32 cm. It has the 4:3 and 5:4 sizes from
+    /// 1024×768 to 1600×1200 at their own true sizes, and beside them 1920×1200, 1920×1080,
+    /// 1280×720 and 960×540. The wide sizes ride on four mode records whose own size stays
+    /// available at another rate (`DisplayModePatch.xhd`), so this block advertises the
+    /// timings of those four records as well as the ones it means literally. `displayEDID`
+    /// and `hdDisplayEDID` are separate blocks and are not touched by any of it.
+    public static let xhdDisplayEDID: [UInt8] = makeXHDEDID()
+
+    static func makeXHDEDID() -> [UInt8] {
+        var e: [UInt8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]
+        // Manufacturer "BBX", product 3, no serial number, week 1 of 1998.
+        let id = (2 << 10) | (2 << 5) | 24
+        e += [UInt8(id >> 8), UInt8(id & 0xFF), 0x03, 0x00, 0, 0, 0, 0, 1, 8]
+        // EDID 1.3; analogue input, 0.700 V, separate and composite sync; 52 × 32 cm (16:10);
+        // gamma 2.2; RGB colour display with a preferred timing and GTF support.
+        e += [0x01, 0x03, 0x0F, 52, 32, 0x78, 0x0B]
+        // Chromaticity of the sRGB primaries and white point.
+        e += [0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54]
+        // Established timings: 640×480 at 60/67/72/75, 800×600 at 56/60/72/75, 832×624 at 75,
+        // 1024×768 at 60/70/75, 1280×1024 at 75 and 1152×870 at 75.
+        e += [0x3F, 0xEF, 0x80]
+        // Standard timings: horizontal pixels / 8 - 31, then aspect (0 = 16:10, 1 = 4:3,
+        // 2 = 5:4, 3 = 16:9) and refresh - 60.
+        e += [0xA9, 0x40,  // 1600 × 1200 at 60 Hz
+              0xA9, 0x4F,  // 1600 × 1200 at 75 Hz
+              0x81, 0x4F,  // 1280 × 960 at 75 Hz
+              0xA9, 0x45,  // 1600 × 1200 at 65 Hz -> the 1920 × 1080 record
+              0xA9, 0x4A,  // 1600 × 1200 at 70 Hz -> the 1920 × 1200 record
+              0x81, 0x80,  // 1280 × 1024 at 60 Hz -> the 1280 × 720 record
+              0x61, 0x59,  // 1024 × 768 at 85 Hz  -> the 960 × 540 record
+              0xD1, 0xC0]  // 1920 × 1080 at 60 Hz, as itself (no system timing has this width)
+        // CVT reduced-blanking 1920×1200, CTA-861 1920×1080 and VESA 1600×1200, all at 60 Hz.
+        e += detailedTiming(clock: 15400, hActive: 1920, hBlank: 160, hFront: 48, hSync: 32,
+                            vActive: 1200, vBlank: 35, vFront: 3, vSync: 6, widthMM: 520, heightMM: 325)
+        e += detailedTiming(clock: 14850, hActive: 1920, hBlank: 280, hFront: 88, hSync: 44,
+                            vActive: 1080, vBlank: 45, vFront: 4, vSync: 5, widthMM: 520, heightMM: 293)
+        e += detailedTiming(clock: 16200, hActive: 1600, hBlank: 560, hFront: 64, hSync: 192,
+                            vActive: 1200, vBlank: 50, vFront: 1, vSync: 3, widthMM: 433, heightMM: 325)
+        e += textDescriptor(tag: 0xFC, "BeigeBox XHD")
+        e += [0, 0]                                     // no extension blocks, checksum below
+        e[127] = UInt8((256 - e.reduce(0) { ($0 + Int($1)) & 0xFF }) & 0xFF)
+        return e
+    }
 }
 
 /// What the CRTC is showing: where the picture is in video memory, how its pixels are

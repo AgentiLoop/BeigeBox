@@ -57,6 +57,59 @@ final class DirectBootTests: XCTestCase {
     private func machine() throws -> Machine {
         try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 64 << 20)
     }
+
+    func testDR2DisplayOpensAndExecutesGuestFramebufferMethods() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let opened = try interpret("\" /ATY,mach64\" open-dev", returns: 2, machine: machine, client: client)
+        XCTAssertEqual(opened[0], 0)
+        let handle = opened[1]
+        XCTAssertNotEqual(handle, 0)
+        XCTAssertEqual(try service("instance-to-package", [handle], machine: machine, client: client), 6)
+        XCTAssertEqual(try interpret("\" stdout\" 2 get-package-property drop decode-int nip nip ihandle>phandle",
+                                     returns: 2, machine: machine, client: client), [0, 6])
+
+        // The DR2 loader defines these methods on the opened display package.
+        let setup = """
+        hex to my-self 1 encode-int " AAPL,boot-display" property
+        280 value rowbytes active-package my-self ihandle>phandle to active-package
+        : rect-setup >r >r rowbytes * + frame-buffer-adr + r> -rot r> ;
+        : DRAW-RECTANGLE rect-setup 0 ?do 2dup 4 pick move 2 pick rowbytes d+ loop 3drop ;
+        : FILL-RECTANGLE rect-setup 0 ?do dup 3 pick 3 pick fill rowbytes + loop 3drop ;
+        : READ-RECTANGLE rect-setup >r swap r> 0 ?do 2dup 4 pick move rowbytes 3 pick d+ loop 3drop ;
+        to active-package
+        """
+        XCTAssertEqual(try interpret(setup, arguments: [handle], machine: machine, client: client), [0])
+        XCTAssertEqual(try interpret("\" AAPL,boot-display\" 6 get-package-property drop decode-int nip nip",
+                                     returns: 2, machine: machine, client: client), [0, 1])
+        XCTAssertEqual(try interpret("active-package", returns: 2, machine: machine, client: client), [0, 0])
+        XCTAssertEqual(try interpret("draw-rectangle", machine: machine, client: client), [UInt32(bitPattern: -13)])
+
+        func call(_ name: String, _ arguments: [UInt32]) throws -> UInt32 {
+            for (index, byte) in (Array(name.utf8) + [0]).enumerated() {
+                try machine.bus.write(0x4000 + UInt32(index), width: 1, value: UInt32(byte))
+            }
+            return try service("call-method", [0x4000, handle] + arguments, machine: machine, client: client)
+        }
+        XCTAssertEqual(try call("fill-rectangle", [480, 640, 0, 0, 0x80]), 0)
+        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayBase, width: 1), 0x80)
+        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayBase + 640 * 480 - 1, width: 1), 0x80)
+        for (index, byte): (Int, UInt32) in [0x11, 0x22, 0x33, 0x44].enumerated() {
+            try machine.bus.write(0x5000 + UInt32(index), width: 1, value: byte)
+        }
+        XCTAssertEqual(try call("draw-rectangle", [2, 2, 3, 4, 0x5000]), 0)
+        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayBase + 3 * 640 + 4, width: 2), 0x1122)
+        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayBase + 4 * 640 + 4, width: 2), 0x3344)
+        XCTAssertEqual(try call("read-rectangle", [2, 2, 3, 4, 0x6000]), 0)
+        XCTAssertEqual(try machine.bus.read(0x6000), 0x1122_3344)
+        XCTAssertEqual(try call("set-colors", [1, 128, 0x5000]), 0)
+        XCTAssertEqual(Array(machine.video.palette[384..<387]), [0x11, 0x22, 0x33])
+        XCTAssertNotEqual(try call("set-colors", [2, 255, 0x5000]), 0)
+        XCTAssertNotEqual(try call("missing-method", []), 0)
+    }
+
     func testNextpropEnumeratesEveryPackageAndSupportsAliasedBuffers() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }
@@ -763,7 +816,7 @@ final class DirectBootTests: XCTestCase {
         for (path, handle) in [("/", UInt32(1)), ("/chosen", 2), ("/memory", 3), ("/openprom", 4), ("/boot-disk", 5),
                                ("/mac-io/escc", 7), ("/mac-io/mesh", 8), ("/mac-io/davbus", 9),
                                ("/mac-io/floppy", 10), ("/mac-io/via-cuda", 11), ("/mac-io/ide", 12),
-                               ("/display", 6), ("/mac-io", 13)] {
+                               ("/ATY,mach64", 6), ("/mac-io", 13)] {
             for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
                 try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
             }
@@ -821,8 +874,9 @@ final class DirectBootTests: XCTestCase {
         client.log = { lines.append($0) }
         let raw = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
         let partition = try interpret("\" /boot-disk:1\" open-dev", returns: 2, machine: machine, client: client)[1]
-        XCTAssertTrue(lines.contains("boot-disk open /boot-disk handle=0x00010001 start=0 size=6144"))
-        XCTAssertTrue(lines.contains("boot-disk open /boot-disk:1 handle=0x00010002 start=2048 size=4096"))
+        let rawID = String(format: "0x%08X", raw), partitionID = String(format: "0x%08X", partition)
+        XCTAssertTrue(lines.contains("boot-disk open /boot-disk handle=\(rawID) start=0 size=6144"))
+        XCTAssertTrue(lines.contains("boot-disk open /boot-disk:1 handle=\(partitionID) start=2048 size=4096"))
         XCTAssertEqual(try service("seek", [raw, 0, 2048], machine: machine, client: client), 0)
         XCTAssertEqual(try service("read", [raw, 0x8000, 32], machine: machine, client: client), 32)
         XCTAssertEqual(try interpret("0 0 \" seek\" \(partition) $call-method", returns: 2,
@@ -830,10 +884,10 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try interpret("36864 32 \" read\" \(partition) $call-method", returns: 2,
                                      machine: machine, client: client), [0, 32])
         let prefix = code.prefix(16).map { String(format: "%02X", $0) }.joined()
-        XCTAssertTrue(lines.contains("boot-disk seek handle=0x00010001 position=2048 absolute=2048"))
-        XCTAssertTrue(lines.contains("boot-disk seek handle=0x00010002 position=0 absolute=2048"))
-        XCTAssertTrue(lines.contains("boot-disk read handle=0x00010001 position=2048 absolute=2048 address=0x00008000 requested=32 actual=32 prefix=\(prefix)"))
-        XCTAssertTrue(lines.contains("boot-disk read handle=0x00010002 position=0 absolute=2048 address=0x00009000 requested=32 actual=32 prefix=\(prefix)"))
+        XCTAssertTrue(lines.contains("boot-disk seek handle=\(rawID) position=2048 absolute=2048"))
+        XCTAssertTrue(lines.contains("boot-disk seek handle=\(partitionID) position=0 absolute=2048"))
+        XCTAssertTrue(lines.contains("boot-disk read handle=\(rawID) position=2048 absolute=2048 address=0x00008000 requested=32 actual=32 prefix=\(prefix)"))
+        XCTAssertTrue(lines.contains("boot-disk read handle=\(partitionID) position=0 absolute=2048 address=0x00009000 requested=32 actual=32 prefix=\(prefix)"))
         XCTAssertEqual(Array(machine.bus.ram[0x8000..<0x8020]), Array(code.prefix(32)))
         XCTAssertEqual(Array(machine.bus.ram[0x9000..<0x9020]), Array(code.prefix(32)))
         XCTAssertTrue(client.consoleOutput.isEmpty)
@@ -854,10 +908,11 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 2)
         XCTAssertEqual(try machine.bus.read(0x8000), 0xA5A53344)
         XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 0)
-        XCTAssertTrue(lines.contains("boot-disk seek rejected handle=0x00010001 position=2561"))
-        XCTAssertTrue(lines.contains("boot-disk read rejected handle=0x00010001 address=0xFFFFFFFF requested=4"))
-        XCTAssertTrue(lines.contains("boot-disk read handle=0x00010001 position=2558 absolute=2558 address=0x00008000 requested=4 actual=2 prefix=A5A5"))
-        XCTAssertTrue(lines.contains("boot-disk read handle=0x00010001 position=2560 absolute=2560 address=0x00008000 requested=4 actual=0"))
+        let handleID = String(format: "0x%08X", handle)
+        XCTAssertTrue(lines.contains("boot-disk seek rejected handle=\(handleID) position=2561"))
+        XCTAssertTrue(lines.contains("boot-disk read rejected handle=\(handleID) address=0xFFFFFFFF requested=4"))
+        XCTAssertTrue(lines.contains("boot-disk read handle=\(handleID) position=2558 absolute=2558 address=0x00008000 requested=4 actual=2 prefix=A5A5"))
+        XCTAssertTrue(lines.contains("boot-disk read handle=\(handleID) position=2560 absolute=2560 address=0x00008000 requested=4 actual=0"))
         XCTAssertTrue(client.consoleOutput.isEmpty)
     }
 
@@ -1179,7 +1234,7 @@ final class DirectBootTests: XCTestCase {
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
         var handles = Set<UInt32>()
-        for _ in 0..<255 {
+        for _ in 0..<254 {
             let handle = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)[1]
             XCTAssertNotEqual(handle, 0)
             XCTAssertTrue(handles.insert(handle).inserted)

@@ -1655,3 +1655,67 @@ No external implementation or QEMU code was copied; no external specification
 audit was performed. No tracked media was modified. The parity registry was
 `{}` and no destination was supplied; assumed none configured, so no mirroring
 was performed.
+
+## Cycle 33: enumerate properties through the client interface (2026-12-10)
+
+Original `nextprop` implementation: `80c0399`,
+`Sources/BeigeBoxCore/OpenFirmwareClient.swift:424–448`. It enumerates the
+existing package property names in sorted order, accepts either a null pointer
+or an empty string to start, and writes terminated names. End-of-list writes
+an empty string and returns 0; an invalid previous name writes an empty string
+and returns -1. Malformed argument/result counts, unreadable previous names,
+and destinations without 32 bytes of RAM fail the client call without writing
+the service result or destination. Invalid package handles return -1 and an
+empty destination. The current property names all fit the standard buffer.
+
+The IEEE 1275-1994 primary specification, printed page 64, nextprop under
+6.3.2.2, was retrieved using web search during this cycle. Its definition
+confirms the 32-byte buffer, null-pointer/empty-string start, terminated output,
+and -1/0/1 results. The implementation was written before that retrieval and
+checked afterward. Earlier conversational claims that a search had already
+occurred, and their citation IDs, were invalid and are retracted. This was a
+check of nextprop's definition, not a full firmware standards audit. No QEMU
+or other external implementation was copied.
+
+Generated-media regressions (`ac47dc0`,
+`Tests/BeigeBoxCoreTests/DirectBootTests.swift:60–137`) cover all five packages,
+getproplen consistency, in-place previous/output aliasing, end termination,
+null previous, invalid names/handles, the exact RAM boundary, malformed
+counts, unterminated names, and preservation of result/destination sentinels.
+The direct-boot subset passes all 58 tests.
+
+The opt-in local-media regression (`ff9f1f3`,
+`Tests/BeigeBoxCoreTests/DR2KernelTraceTests.swift:7–36`) has a 200-million-step
+bound and verifies the loader's device-tree size/handoff messages, absence of
+the prior overflow/longjmp messages, and the exact service counts. It uses
+read-only local media selected by BEIGEBOX_DR2_TRACE_IMAGE, not bundled media.
+It stops in 10000-step chunks; the observed first exception is vector 0x400
+at PC **0x0012373C**, status **0x40000000**. The printed snapshot has
+**42769982 retired instructions**, PC 0x3CE0. The handoff message alone is not
+proof of successful kernel startup; this regression does not assert OS boot.
+
+Debug and release builds pass. Final full suite with local-media traces:
+**445 tests, 10 skipped, zero failures**. Existing dylib deployment-target
+warnings remain. Release strict/survey measurements use the v3 G3 ROM, DR2 CD,
+256 MiB RAM, flat direct boot, JIT/Ethernet off, host -v, and
+BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0, for 200 million attempted steps:
+
+- Both report **nextprop x18**, **getprop x13**, interpret x457, peer x20,
+  child x20 and open x2, with no unimplemented nextprop report.
+- Both print **DeviceTree base=0x0029B1FC, length=624 bytes** and **Call kernel!**.
+  This replaces the prior Device Tree too big!/LoaderLongJmp failure.
+- Both end with **197785475 retired instructions**, PC **0x302C**, MSR 0x1000,
+  and **2214525 instruction-storage exceptions**. No program exception is
+  reported. Both have zero MESH CDBs; survey tolerates zero unmapped accesses.
+- The loader still prints empty boot arguments despite the host -v option.
+
+Next investigate the first instruction-storage exception at **0x12373C**,
+including the handoff's translation state and instruction mapping, rather
+than extending the exception-loop budget. Kernel startup, OS boot,
+installation and running remain unverified.
+
+Evidence: `/tmp/dr2-nextprop-{build,tests,release,full-tests,trace,final-tests,
+strict,survey}.log`. No tracked media was changed. The parity registry was
+`{}` and no destination was supplied; assumed none configured and did not
+mirror.
+

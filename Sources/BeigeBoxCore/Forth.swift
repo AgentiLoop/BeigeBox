@@ -306,6 +306,28 @@ final class Forth {
         }
     }
 
+    /// Package-local tokens: these methods do not install global claim/release words.
+    /// This real-RAM subset uses one physical-address cell and one size cell.
+    func memoryMethods(claim: @escaping (UInt32, UInt32, UInt32) -> UInt32?,
+                       release: @escaping (UInt32, UInt32) -> Bool) -> [String: UInt32] {
+        words.append(.primitive { f in
+            let alignment = try f.pop(), size = try f.pop()
+            let address = alignment == 0 ? try f.pop() : 0
+            guard let base = claim(address, size, alignment) else {
+                throw Fault(code: -1, description: "memory claim failed")
+            }
+            try f.push(base)
+        })
+        let claimToken = UInt32(words.count)
+        words.append(.primitive { f in
+            let size = try f.pop(), address = try f.pop()
+            guard release(address, size) else {
+                throw Fault(code: -9, description: "invalid memory release")
+            }
+        })
+        return ["claim": claimToken, "release": UInt32(words.count)]
+    }
+
     private func primitive(_ name: String, _ body: @escaping (Forth) throws -> Void) {
         define(name, .primitive(body))
     }

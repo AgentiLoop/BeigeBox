@@ -67,12 +67,25 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "sound", audioRegisters: true)
     }
 
+    func testLocalGossamerFloppyWithoutRegistersTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy")
+    }
+
+    func testLocalGossamerFloppyRegisterTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true)
+    }
+
+    func testLocalGossamerSWIMRegisterTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "swim", floppyRegisters: true)
+    }
+
     private func traceIdentity(propertyName: String, dbdmaNode: Bool = false, addressProperty: String? = nil,
                                followHammerhead: Bool = false, dmaRegisters: Bool = false,
                                followESCC: Bool = false, esccNode: Bool = false,
                                meshNode: Bool = false, meshRegisters: Bool = false,
                                follow53C94: Bool = false, audioType: String? = nil,
-                               audioRegisters: Bool = false) throws {
+                               audioRegisters: Bool = false, floppyConnector: String? = nil,
+                               floppyRegisters: Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -91,6 +104,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var esccProperties: [String] = []
         var meshProperties: [String] = []
         var audioProperties: [String] = []
+        var floppyProperties: [String] = []
         // Distinct sentinel cells test consumption, not a proposed hardware base.
         let addressWords: [UInt32] = [0x12340000, 0x23450000, 0x34560000, 0x45670000, 0x56780000]
         let addressBytes = addressWords.prefix(addressProperty == "AAPL,address" ? 1 : 5).flatMap { word in
@@ -108,6 +122,10 @@ final class DR2PlatformIdentityTests: XCTestCase {
         let audioBytes = audioWords.flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
+        let floppyWords: [UInt32] = [0x000AB000, 0x000BC000, 0x000CD000]
+        let floppyBytes = floppyWords.flatMap { word in
+            [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
+        }
         var interfaceError: Error?
         cpu.hostCall = { processor in
             do {
@@ -116,6 +134,31 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let package = try machine.bus.read(array + 12)
                 let property = string(try machine.bus.read(array + 16))
                 client.handle(processor)
+                if let floppyConnector {
+                    if service == "peer" && package == 9 {
+                        try machine.bus.write(array + 16, value: 10)
+                    } else if service == "parent" && package == 10 {
+                        try machine.bus.write(array + 16, value: 1)
+                    } else if package == 10 && service == "nextprop" {
+                        let next = property.isEmpty ? "AAPL,connector" : (property == "AAPL,connector" ? "name" : (property == "name" && floppyRegisters ? "reg" : ""))
+                        let buffer = try machine.bus.read(array + 20)
+                        for (offset, byte) in (Array(next.utf8) + [0]).enumerated() {
+                            try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                        }
+                        try machine.bus.write(array + 24, value: next.isEmpty ? 0 : 1)
+                    } else if package == 10 && (service == "getprop" || service == "getproplen") && (property == "name" || property == "AAPL,connector" || (property == "reg" && floppyRegisters)) {
+                        let bytes = property == "reg" ? floppyBytes : Array(floppyConnector.utf8) + [UInt8(0)]
+                        if service == "getprop" {
+                            floppyProperties.append(property)
+                            let buffer = try machine.bus.read(array + 20)
+                            let count = try machine.bus.read(array + 24)
+                            for (offset, byte) in bytes.prefix(Int(count)).enumerated() {
+                                try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                            }
+                        }
+                        try machine.bus.write(array + (service == "getprop" ? 28 : 20), value: UInt32(bytes.count))
+                    }
+                }
                 if let audioType {
                     if service == "peer" && package == 8 {
                         try machine.bus.write(array + 16, value: 9)
@@ -296,6 +339,17 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var audioDestination: UInt32?
         var floppySearches: [[String]] = []
         var floppyResults: [UInt32] = []
+        var floppyPackage: UInt32?
+        var floppyRegisterQuery: String?
+        var floppyRegisterResult: UInt32?
+        var floppyOffset: UInt32?
+        var floppyBase: UInt32?
+        var floppyDestination: UInt32?
+        var floppySuccessors: [[String]] = []
+        var floppySuccessorResults: [UInt32] = []
+        var ethernetOffset: UInt32?
+        var ethernetBase: UInt32?
+        var ethernetDestination: UInt32?
         for _ in 0..<2_000_000 {
             if fault != nil || client.exited { break }
             if cpu.pc == 0x123730 { entered = true }
@@ -303,6 +357,42 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let instruction = try cpu.fetchInstruction()
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
                 if tail.count > 32 { tail.removeFirst() }
+                if floppyConnector != nil {
+                    if cpu.pc == 0x1A8AA8 { floppyPackage = try machine.bus.read(cpu.gpr[1] + 0x38) }
+                    if cpu.pc == 0x1A8ABC {
+                        XCTAssertEqual(cpu.gpr[3], floppyPackage)
+                        floppyRegisterQuery = string(cpu.gpr[4])
+                    }
+                    if cpu.pc == 0x1A8AC0 {
+                        floppyRegisterResult = cpu.gpr[3]
+                        if floppyRegisters {
+                            let pointer = try machine.bus.read(cpu.gpr[1] + 0x3C)
+                            XCTAssertEqual(try machine.bus.read(cpu.gpr[1] + 0x40), UInt32(floppyBytes.count))
+                            for (offset, byte) in floppyBytes.enumerated() {
+                                XCTAssertEqual(try machine.bus.read(pointer + UInt32(offset), width: 1), UInt32(byte))
+                            }
+                        }
+                    }
+                    if cpu.pc == 0x1A8ACC { XCTAssertEqual(instruction, 0x80690000) }
+                    if cpu.pc == 0x1A80E8 { floppyOffset = cpu.gpr[3] }
+                    if cpu.pc == 0x1A80F0 {
+                        XCTAssertEqual(instruction, 0x907D0040)
+                        floppyBase = cpu.gpr[3]
+                        floppyDestination = cpu.gpr[29] + 0x40
+                    }
+                    if [0x1A8B48, 0x1A8BDC, 0x1A8C0C].contains(cpu.pc) {
+                        floppySuccessors.append([string(cpu.gpr[3]), string(cpu.gpr[4])])
+                    }
+                    if [0x1A8B4C, 0x1A8BE0, 0x1A8C10].contains(cpu.pc) {
+                        floppySuccessorResults.append(cpu.gpr[3])
+                    }
+                    if cpu.pc == 0x1A80F8 { ethernetOffset = cpu.gpr[3] }
+                    if cpu.pc == 0x1A8100 {
+                        XCTAssertEqual(instruction, 0x907D0044)
+                        ethernetBase = cpu.gpr[3]
+                        ethernetDestination = cpu.gpr[29] + 0x44
+                    }
+                }
                 if audioType != nil {
                     if cpu.pc == 0x1A89DC { audioPackage = try machine.bus.read(cpu.gpr[1] + 0x38) }
                     if cpu.pc == 0x1A89F0 {
@@ -486,7 +576,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         XCTAssertEqual(comparisons.last, propertyName == "compatible" ? "AAPL,Gossamer" : "AAPL,3500")
         XCTAssertNil(fault)
         XCTAssertEqual(dispatchCalls, follow53C94 || addressProperty == nil || (followHammerhead && !dmaRegisters) || (followESCC && !meshRegisters) ? 2 : 0)
-        XCTAssertEqual(messages, audioRegisters ? ["panic: Uhmmm.. I can't get this machine's floppy offset\n"] : follow53C94 ? ["panic: Uhmmm.. I can't get this machine's audio offset\n"] : meshRegisters ? [] : followESCC ? [esccNode
+        XCTAssertEqual(messages, floppyRegisters ? ["panic: Uhmmm.. I can't get this machine's via offset\n"] : audioRegisters ? ["panic: Uhmmm.. I can't get this machine's floppy offset\n"] : follow53C94 ? ["panic: Uhmmm.. I can't get this machine's audio offset\n"] : meshRegisters ? [] : followESCC ? [esccNode
             ? "panic: Uhmmm.. I can't get this machine's scsi internal offset\n"
             : "panic: Uhmmm.. I can't get this machine's serial offset\n"] : followHammerhead && !dmaRegisters ? ["panic: Uhmmm.. I can't get this machine's dma offset\n"] : addressProperty != nil ? [] : [propertyName == "compatible"
             ? "panic: Uhmmm.. I can't get this machine's io base address\n"
@@ -585,9 +675,29 @@ final class DR2PlatformIdentityTests: XCTestCase {
             if audioRegisters {
                 XCTAssertEqual(try machine.bus.read(0x25AAB0), addressWords[0] + audioWords[0])
             }
-            XCTAssertEqual(floppySearches, audioRegisters ? [["AAPL,connector", "floppy"], ["AAPL,connector", "swim"]] : [])
-            XCTAssertEqual(floppyResults, audioRegisters ? [UInt32.max, UInt32.max] : [])
+            XCTAssertEqual(floppySearches, audioRegisters ? (floppyConnector == "floppy" ? [["AAPL,connector", "floppy"]] : [["AAPL,connector", "floppy"], ["AAPL,connector", "swim"]]) : [])
+            XCTAssertEqual(floppyResults, audioRegisters ? (floppyConnector == "floppy" ? [1] : [UInt32.max, floppyConnector == "swim" ? 1 : UInt32.max]) : [])
             print("DR2 audio type=\(audioType) reg=\(String(describing: audioRegisterResult)) offset=\(String(describing: audioOffset)) base=\(String(describing: audioBase)) next=\(floppySearches)")
+        }
+        if let floppyConnector {
+            XCTAssertNotNil(floppyPackage)
+            XCTAssertNotEqual(floppyPackage, 0)
+            XCTAssertEqual(floppyProperties, ["AAPL,connector", "name"] + (floppyRegisters ? ["reg"] : []))
+            XCTAssertEqual(floppyRegisterQuery, "reg")
+            XCTAssertEqual(floppyRegisterResult, floppyRegisters ? 1 : UInt32.max)
+            XCTAssertEqual(floppyOffset, floppyRegisters ? floppyWords[0] : nil)
+            XCTAssertEqual(floppyBase, floppyRegisters ? addressWords[0] + floppyWords[0] : nil)
+            XCTAssertEqual(floppyDestination, floppyRegisters ? 0x25AAB4 : nil)
+            XCTAssertEqual(ethernetOffset, floppyRegisters ? 0 : nil)
+            XCTAssertEqual(ethernetBase, floppyRegisters ? addressWords[0] : nil)
+            XCTAssertEqual(ethernetDestination, floppyRegisters ? 0x25AAB8 : nil)
+            if floppyRegisters {
+                XCTAssertEqual(try machine.bus.read(0x25AAB4), addressWords[0] + floppyWords[0])
+                XCTAssertEqual(try machine.bus.read(0x25AAB8), addressWords[0])
+            }
+            XCTAssertEqual(floppySuccessors, floppyRegisters ? [["AAPL,connector", "ethernet"], ["device_type", "cuda"], ["device_type", "pmu"]] : [])
+            XCTAssertEqual(floppySuccessorResults, floppyRegisters ? [UInt32.max, UInt32.max, UInt32.max] : [])
+            print("DR2 floppy connector=\(floppyConnector) reg=\(String(describing: floppyRegisterResult)) offset=\(String(describing: floppyOffset)) base=\(String(describing: floppyBase)) next=\(floppySuccessors)")
         }
         print("DR2 Gossamer property=\(propertyName) supplied=\(supplied) comparisons=\(comparisons) retired=\(cpu.retired) stop=\(stop) fault=\(String(describing: fault)) messages=\(messages)")
         print("DR2 Gossamer tail:\n" + tail.joined(separator: "\n"))

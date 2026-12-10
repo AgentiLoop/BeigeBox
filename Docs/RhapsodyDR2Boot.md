@@ -482,3 +482,56 @@ Evidence: `/tmp/dr2-comp-{build,regression,full-suite,release,survey,strict}.log
 No parity destination was supplied or identified; assuming none configured, no
 mirror was performed. Cross-tab messaging was unavailable. No I860 source or
 media changes were made.
+
+## Cycle 10: shared memory-instance lifecycle (2026-12-10)
+
+Forth callbacks committed as `6bfe960`; client implementation as `87703d0`;
+six regression tests as `ff450dd`.
+
+- Forth `open-dev`, `close-dev`, and `ihandle>phandle` share instance state with
+  client services `open`, `close`, and `instance-to-package`.
+- Only the exact path `/memory` opens successfully. Each open gets a distinct
+  handle, separate from package handles. At most 256 instances may be live;
+  closing releases capacity, and closed handle values are not reused.
+- Unsupported paths return zero from open. Invalid instance conversion returns
+  client result minus one or Forth fault -9. Closing unknown handles is a no-op
+  as an explicit implementation policy.
+- This is lifecycle infrastructure only: no memory claim method, MMU instance,
+  chosen memory/MMU property, keyboard, display, ROM device, or disk I/O was added.
+  An open memory instance does not yet offer device methods. Aliases, path
+  arguments, parent-instance chains, and complete firmware compatibility remain
+  unsupported or unverified.
+
+Validation:
+
+- Both implementation debug builds and the release build passed.
+- All 22 DirectBootTests passed, including six new tests covering cross-interface
+  handles, close/stale handles, capacity, unsupported paths, malformed calls,
+  provider failures, stack rollback, and input/execution bounds.
+- Full suite: **314 tests, 10 skipped, zero failures**.
+- Existing Homebrew dylib deployment-target warnings remain.
+
+Real-media measurements used the same ROM/CD, 256 MiB RAM, flat direct boot,
+JIT/Ethernet off, `-v`, and 200,000-step budget as cycle 9, with
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** first failing request `0x0050A04C` now reaches undefined
+  `$call-method` rather than `open-dev`. This is compilation progress, not evidence
+  that the keyboard opens or that this request executes successfully.
+- The two client `open` requests now return zero explicitly rather than being
+  unimplemented services. Neither requested device is supported.
+- `/openprom` request `0x00509ED4` and all four tree-property requests still succeed.
+- Totals: **34,176 retired instructions**, 92 interpret calls, four child, four
+  peer, two open, one exit, and one empty-service call; **zero MESH CDBs**.
+  Survey tolerates 103 writes at `0xFF80801C`.
+- **Strict:** first interpret succeeds, then unmapped write32 at `0xFF80801C`
+  stops execution, unchanged.
+
+Kernel boot, installation, and a runnable system remain **unverified**. Next work
+includes real instance methods (`$call-method`), memory/MMU services, supported
+boot devices, and the strict-mode write blocker.
+
+Evidence: `/tmp/dr2-instances-{forth-build,client-build,regression,full-suite,release,survey,strict}.log`.
+No parity destination was supplied or identified; assuming none configured, no
+mirror was performed. Cross-tab messaging was unavailable. No I860 source or
+media changes were made.

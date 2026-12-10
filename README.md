@@ -4,6 +4,39 @@ An original Swift emulator project targeting the **Beige Power Macintosh G3** an
 
 **Status: not stable yet.** This is early bring-up software; expect bugs, missing hardware and breaking changes. It boots the Mac OS 8.5 install disc. With no disk attached, both supplied ROMs run power-on self test, Open Firmware and the Mac OS ROM (nanokernel + 68k emulator) to the classic gray desktop with the flashing "no bootable disk" icon at 640×480×8 on the emulated ATI Rage Pro, in about 20 s (≈30 MIPS on Apple M4). Run `swift run -c release BeigeBox --rom PATH --steps 2000000000 --display` for a live window, or `--screenshot out.png` for a headless capture. Attach a CD image with `--cdrom PATH` (IDE) or `--scsi-cdrom PATH` (SCSI), and a hard-disk image with `--disk PATH`. The live window plays the guest's sound output (startup chime, Mac OS alert sounds) on the Mac's default output device, and holds emulation to real time while a sound plays; sound input is not emulated. The sections below were written at earlier milestones and lag behind this status.
 
+## Rhapsody DR2 quick start
+
+Verified on December 10, 2026: DR2 boots from its CD into the visible installer
+in a live macOS window, with a writable 2 GiB installation disk attached.
+This is **CD installer boot**, not a verified boot from an installed hard disk.
+
+From the repository root, with the ROM and CD image at the paths below:
+
+```sh
+swift build -c release
+disk="$PWD/disks/RhapsodyDR2-install-$(date +%Y%m%d-%H%M%S).img"
+nohup ./.build/release/BeigeBox \
+  --rom "roms/1997-11 - 78F57389 - Power Mac G3 (v3).ROM" \
+  --ram-mib 256 \
+  --cdrom cds/rhapsody_dr2_ppc-desktop-fixed.iso --cdrom-channel 0 \
+  --disk "$disk" --disk-unit 1 --new-disk-mib 2048 \
+  --direct-boot flat --survey --boot-args "rd=cdrom" \
+  --steps 100000000000000 --display \
+  > /tmp/dr2-install-disk-live.log 2>&1 < /dev/null &
+echo "PID=$! DISK=$disk"
+```
+
+The CD is IDE channel 0 **master**; the writable disk is channel 0 **slave**.
+At the verified installer disk-selection prompt, enter **`1`** for
+**`1. IDE Disk 0 (Type 255) - 2047 MB`**. Confirm that the displayed disk and
+size match before proceeding: installation will repartition the selected disk.
+Click the live window to capture input; Escape releases the mouse.
+
+The verified run used `disks/RhapsodyDR2-install-20261210-153419.img` and stopped
+at disk selection without starting formatting or installation. To reuse that
+image, do not generate another timestamped path. See **Quick start** in
+`Docs/RhapsodyDR2Boot.md` for the relaunch command and verification details.
+
 ## Build and run
 
 , plus the **libslirp** system library and `pkg-config` (tested with libslirp 4.9.4). Install them with `brew install libslirp pkgconf` before building. Homebrew libraries must support the macOS version where the executable runs; the locally installed bottles target newer systems, so this build does not establish macOS 13 runtime compatibility.

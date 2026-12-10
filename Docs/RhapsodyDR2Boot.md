@@ -2397,3 +2397,60 @@ mapping, functional storage, and verified OS boot/install/run remain
 unresolved. No external implementation copied or external specification
 verification performed. Registry `{}` supplies no parity destinations;
 assumed none configured, so no mirroring was performed.
+
+## Cycle 48: IDE/ATA discovery and channel offsets (2026-12-10)
+
+Commit `c52ec55` adds five local-media regressions: absent ATA-family node,
+IDE without `reg`, and register-bearing `ide`, `ata`, and `ATA` nodes.
+Synthetic root child package 12 follows CUDA package 11. The real loader
+serializes `device_type`, `name`, and optional `reg`; no production tree,
+mapping, guest instructions or media bytes were changed.
+
+Evidence: `Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:94–125,173–212,460–519,920–945`.
+
+- The helper at **0x1A8DC8** runs twice, with arguments **0** and **1**.
+  It searches `device_type=ide`, then `ata`, then `ATA`, stopping the
+  search sequence at the first present type. Search call sites are
+  **0x1A8DF0**, **0x1A8E98**, and **0x1A8F04**.
+- An absent node returns zero for both offsets. A present IDE node without
+  `reg` also returns zero twice, without searching the other type names
+  and without a panic in the bounded run.
+- Each register-bearing case looks up `reg` twice on the same serialized
+  package. The regression checks the full 24-byte big-endian payload and
+  length, lookup results, and first-cell loads (**0x81690000**) at
+  **0x1A8E20**, **0x1A8EC8**, or **0x1A8F34**, respectively.
+- With distinct sentinel cells beginning **R = 0x123000**, observed offsets
+  for arguments 0 and 1 differ by the exact type string:
+
+  | device_type | Argument 0 | Argument 1 |
+  | --- | --- | --- |
+  | `ide` | R | R + 0x1000 |
+  | `ata` | R - 0x1000 | R |
+  | `ATA` | R | 0 |
+
+  These are Gossamer fixture observations, not a claim about all machines.
+  The IDE path's machine discriminator is checked as **0x1FE** at
+  **0x1A8E2C**; no alternate-machine behavior was tested.
+- The caller adds I/O base **0x12340000** to both returned offsets,
+  including zero. Stores **0x907D0054** at **0x1A8144** and **0x907D0058**
+  at **0x1A8158** write **0x25AAC8** and **0x25AACC**. Both effective
+  destinations and final RAM words are asserted.
+
+All five cases stop at **0x1A815C**, immediately after both stores, with
+no captured panic or CPU exception. Temporary instruction prints were
+removed. These deliberately unmapped sentinel bases are not usable hardware
+addresses, and the tests do not verify disk I/O or an OS boot.
+
+Debug/release builds passed. Full local-media suite: **475 tests, 10 skipped,
+zero failures**; the five targeted ATA tests also passed. Logs:
+`/tmp/dr2-cycle48-trace.log`, `/tmp/dr2-cycle48-targeted.log`,
+`/tmp/dr2-cycle48-final-build.log`, `/tmp/dr2-cycle48-release.log`,
+`/tmp/dr2-cycle48-full-tests.log`. Existing compiler and host-library
+ deployment-target warnings remain nonfatal.
+
+Next establish actual hardware bases and follow platform initialization
+beyond **0x1A815C** without treating sentinel addresses as MMIO. Production
+mapping, functional storage, and verified OS boot/install/run remain
+unresolved. No external implementation copied or external specification
+verification performed. Registry `{}` has no parity destinations; assumed
+none configured, so no mirroring was performed.

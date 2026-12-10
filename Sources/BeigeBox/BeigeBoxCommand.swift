@@ -46,7 +46,7 @@ struct BeigeBoxCommand {
                            by --scsi-cdrom, --cdrom or --disk. Runs interpreted (no JIT).
                            Rhapsody's loader stores to ROM space (0xFF80801C) after every
                            client call, which only --survey tolerates; see
-                           docs/RhapsodyDR2Boot.md for what it asks the firmware for.
+                           Docs/RhapsodyDR2Boot.md for what it asks the firmware for.
                            BEIGEBOX_OF_PRETEND_INTERPRET=1 answers its Forth without
                            running any of it, to show what it does next.
               --boot-args TEXT    the client's argument string (r6/r7), e.g. '-v'
@@ -224,7 +224,7 @@ struct BeigeBoxCommand {
             print("IDE\(cdChannel) master: CD-ROM \(cd)")
         }
         // --direct-boot: the firmware's partition boot done by the host, because the ROM's own
-        // SCSI path cannot read the medium here (docs/MacOSXServer12Boot.md).
+        // SCSI path cannot read the medium here (Docs/MacOSXServer12Boot.md).
         if let mode = options["--direct-boot"] {
             guard let kind = OpenFirmwareClient.Mode(rawValue: mode) else {
                 throw EmulationError.configuration("--direct-boot requires flat|macho")

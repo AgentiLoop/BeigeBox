@@ -4,7 +4,7 @@ import Foundation
 /// itself (`OpenFirmwareClient.boot`): Rhapsody's and Mac OS X Server's secondary loader.
 ///
 /// Why it exists: the beige G3 ROM's own firmware cannot read the CD in this emulator (see
-/// docs/MacOSXServer12Boot.md — three CDBs, 174,630 FIFO polls, a five-second timeout and an
+/// Docs/MacOSXServer12Boot.md — three CDBs, 174,630 FIFO polls, a five-second timeout and an
 /// abort), so nothing in the machine ever loads the Apple_Rhapsody_Loader partition. This
 /// loads it the way the firmware's partition boot would, and answers the client interface
 /// calls the loaded program makes.

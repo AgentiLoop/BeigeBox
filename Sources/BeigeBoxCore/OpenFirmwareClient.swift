@@ -100,6 +100,11 @@ public final class OpenFirmwareClient {
         chosenMemory = openDevice("/memory")
         properties[2]?["memory"] = cell(chosenMemory)
         forth.milliseconds = { [unowned self] in self.milliseconds }
+        forth.delayMilliseconds = { [unowned machine] duration in
+            let perMillisecond = UInt64(max(1, machine.cuda.instructionsPerSecond / 1000))
+            // Machine.run accounts for these cycles once the host call returns.
+            machine.cpu.skipTime(Int(UInt64(duration) * perMillisecond))
+        }
         forth.findPackage = { [unowned self] path in self.packagePaths[path] }
         forth.openDevice = { [unowned self] path in self.openDevice(path) }
         forth.closeDevice = { [unowned self] handle in self.closeDevice(handle) }

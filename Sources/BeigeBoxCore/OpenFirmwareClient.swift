@@ -54,7 +54,7 @@ public final class OpenFirmwareClient {
     public private(set) var calls: [String: Int] = [:]
     /// The services that were called and are not implemented, with their counts.
     public private(set) var unimplemented: [String: Int] = [:]
-    /// Everything the client wrote to a console instance (the `write` service).
+    /// Recent console bytes from the `write` service and Forth output.
     public private(set) var consoleOutput: [UInt8] = []
     /// The Forth text the client asked the firmware to `interpret`, in order.
     public private(set) var interpreted: [String] = []
@@ -82,6 +82,13 @@ public final class OpenFirmwareClient {
         stringBase = UInt32(machine.bus.ramSize - 0x10_0000)
         stringNext = stringBase + 0x2_0000
         claimNext = stringBase
+        forth.output = { [unowned self] bytes in
+            self.consoleOutput += bytes
+            if self.consoleOutput.count > 65536 {
+                self.consoleOutput.removeFirst(self.consoleOutput.count - 65536)
+            }
+            self.log?("Forth output: " + String(asciiOf: bytes))
+        }
         forth.read = { [unowned machine] address, width in
             guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize) else {
                 throw Forth.Fault(code: -9, description: "Forth read outside RAM")

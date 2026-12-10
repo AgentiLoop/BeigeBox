@@ -35,8 +35,17 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "assigned-addresses", followHammerhead: true, dmaRegisters: true)
     }
 
+    func testLocalGossamerMissingESCCTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true)
+    }
+
+    func testLocalGossamerESCCWithoutRegistersTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true)
+    }
+
     private func traceIdentity(propertyName: String, dbdmaNode: Bool = false, addressProperty: String? = nil,
-                               followHammerhead: Bool = false, dmaRegisters: Bool = false) throws {
+                               followHammerhead: Bool = false, dmaRegisters: Bool = false,
+                               followESCC: Bool = false, esccNode: Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -52,6 +61,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         let model = Array("AAPL,Gossamer".utf8) + [UInt8(0)]
         var supplied = 0
         var nodeProperties: [String] = []
+        var esccProperties: [String] = []
         // Distinct sentinel cells test consumption, not a proposed hardware base.
         let addressWords: [UInt32] = [0x12340000, 0x23450000, 0x34560000, 0x45670000, 0x56780000]
         let addressBytes = addressWords.prefix(addressProperty == "AAPL,address" ? 1 : 5).flatMap { word in
@@ -69,6 +79,31 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let package = try machine.bus.read(array + 12)
                 let property = string(try machine.bus.read(array + 16))
                 client.handle(processor)
+                if esccNode {
+                    if service == "peer" && package == 6 {
+                        try machine.bus.write(array + 16, value: 7)
+                    } else if service == "parent" && package == 7 {
+                        try machine.bus.write(array + 16, value: 1)
+                    } else if package == 7 && service == "nextprop" {
+                        let next = property.isEmpty ? "device_type" : (property == "device_type" ? "name" : "")
+                        let buffer = try machine.bus.read(array + 20)
+                        for (offset, byte) in (Array(next.utf8) + [0]).enumerated() {
+                            try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                        }
+                        try machine.bus.write(array + 24, value: next.isEmpty ? 0 : 1)
+                    } else if package == 7 && (service == "getprop" || service == "getproplen") && (property == "name" || property == "device_type") {
+                        let bytes = Array("escc".utf8) + [UInt8(0)]
+                        if service == "getprop" {
+                            esccProperties.append(property)
+                            let buffer = try machine.bus.read(array + 20)
+                            let count = try machine.bus.read(array + 24)
+                            for (offset, byte) in bytes.prefix(Int(count)).enumerated() {
+                                try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                            }
+                        }
+                        try machine.bus.write(array + (service == "getprop" ? 28 : 20), value: UInt32(bytes.count))
+                    }
+                }
                 if dbdmaNode {
                     if service == "peer" && package == 5 {
                         try machine.bus.write(array + 16, value: 6)
@@ -148,6 +183,11 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var consumedDMAOffset: UInt32?
         var combinedDMABase: UInt32?
         var dmaNextSearch: [String] = []
+        var esccResult: UInt32?
+        var serialOffset: UInt32?
+        var serialBase: UInt32?
+        var meshSearch: [String] = []
+        var meshResult: UInt32?
         for _ in 0..<2_000_000 {
             if fault != nil || client.exited { break }
             if cpu.pc == 0x123730 { entered = true }
@@ -155,13 +195,24 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let instruction = try cpu.fetchInstruction()
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
                 if tail.count > 32 { tail.removeFirst() }
+                if followESCC && cpu.pc == 0x1A8760 { esccResult = cpu.gpr[3] }
+                if followESCC {
+                    if cpu.pc == 0x1A877C { XCTAssertEqual(instruction, 0x3C600001) }
+                    if cpu.pc == 0x1A8780 { XCTAssertEqual(instruction, 0x60632000) }
+                    if cpu.pc == 0x1A8098 { serialOffset = cpu.gpr[3] }
+                    if cpu.pc == 0x1A80A0 { serialBase = cpu.gpr[3] }
+                    if cpu.pc == 0x1A87D4 { meshSearch = [string(cpu.gpr[3]), string(cpu.gpr[4])] }
+                    if cpu.pc == 0x1A87D8 { meshResult = cpu.gpr[3] }
+                }
                 if dmaRegisters {
                     if cpu.pc == 0x1A8088 { consumedDMAOffset = cpu.gpr[3] }
                     if cpu.pc == 0x1A8090 { combinedDMABase = cpu.gpr[3] }
                     if cpu.pc == 0x1A875C {
                         dmaNextSearch = [string(cpu.gpr[3]), string(cpu.gpr[4])]
-                        stop = "DMA successor"
-                        break
+                        if !followESCC {
+                            stop = "DMA successor"
+                            break
+                        }
                     }
                 }
                 if followHammerhead && cpu.pc == 0x1A8580 { hammerheadResult = cpu.gpr[3] }
@@ -254,8 +305,10 @@ final class DR2PlatformIdentityTests: XCTestCase {
         XCTAssertEqual(unsupported, propertyName == "model")
         XCTAssertEqual(comparisons.last, propertyName == "compatible" ? "AAPL,Gossamer" : "AAPL,3500")
         XCTAssertNil(fault)
-        XCTAssertEqual(dispatchCalls, addressProperty == nil || (followHammerhead && !dmaRegisters) ? 2 : 0)
-        XCTAssertEqual(messages, followHammerhead && !dmaRegisters ? ["panic: Uhmmm.. I can't get this machine's dma offset\n"] : addressProperty != nil ? [] : [propertyName == "compatible"
+        XCTAssertEqual(dispatchCalls, addressProperty == nil || (followHammerhead && !dmaRegisters) || followESCC ? 2 : 0)
+        XCTAssertEqual(messages, followESCC ? [esccNode
+            ? "panic: Uhmmm.. I can't get this machine's scsi internal offset\n"
+            : "panic: Uhmmm.. I can't get this machine's serial offset\n"] : followHammerhead && !dmaRegisters ? ["panic: Uhmmm.. I can't get this machine's dma offset\n"] : addressProperty != nil ? [] : [propertyName == "compatible"
             ? "panic: Uhmmm.. I can't get this machine's io base address\n"
             : "panic: Unsupported machine\n"])
         XCTAssertEqual(nodeProperties, dbdmaNode ? ["device_type", "name"] + (addressProperty.map { [$0] } ?? []) + (dmaRegisters ? ["reg"] : []) : [])
@@ -293,10 +346,27 @@ final class DR2PlatformIdentityTests: XCTestCase {
             XCTAssertEqual(optionalBases, [0, 0])
             XCTAssertEqual(dmaRegisterQuery, "reg")
             XCTAssertEqual(dmaRegisterResult, dmaRegisters ? 1 : UInt32.max)
-            XCTAssertEqual(stop, dmaRegisters ? "DMA successor" : "recursive dispatch")
+            if !followESCC { XCTAssertEqual(stop, dmaRegisters ? "DMA successor" : "recursive dispatch") }
             print("DR2 hammerhead absent; successors=\(successorSearches) results=\(successorResults) optionalBases=\(optionalBases) dmaReg=\(String(describing: dmaRegisterResult))")
         }
         print("DR2 Gossamer queries=\(queries)")
+        print("DR2 ESCC result=\(String(describing: esccResult))")
+        if followESCC {
+            XCTAssertEqual(esccResult, esccNode ? 1 : UInt32.max)
+            XCTAssertEqual(esccProperties, esccNode ? ["device_type", "name"] : [])
+            XCTAssertEqual(stop, "recursive dispatch")
+            XCTAssertEqual(queries, ["compatible", "model", "clock-frequency", "AAPL,address", "reg"])
+            XCTAssertEqual(serialOffset, esccNode ? 0x12000 : nil)
+            XCTAssertEqual(meshSearch, esccNode ? ["name", "mesh"] : [])
+            XCTAssertEqual(meshResult, esccNode ? UInt32.max : nil)
+            if esccNode {
+                XCTAssertEqual(serialBase, addressWords[0] + 0x12000)
+                XCTAssertEqual(try machine.bus.read(0x25AAA0), addressWords[0] + 0x12000)
+            } else {
+                XCTAssertNil(serialBase)
+            }
+            print("DR2 serial offset=\(String(describing: serialOffset)) base=\(String(describing: serialBase)) mesh=\(meshSearch) result=\(String(describing: meshResult))")
+        }
         print("DR2 Gossamer property=\(propertyName) supplied=\(supplied) comparisons=\(comparisons) retired=\(cpu.retired) stop=\(stop) fault=\(String(describing: fault)) messages=\(messages)")
         print("DR2 Gossamer tail:\n" + tail.joined(separator: "\n"))
     }

@@ -2346,3 +2346,54 @@ actual bases, the original mapping fault, functional storage and verified OS
 boot/install/run remain unresolved. No external implementation was copied or
 external specification verification performed. Registry `{}` supplies no parity
 destinations; assumed none configured, so no mirroring was performed.
+
+## Cycle 47: CUDA/PMU VIA offsets and absent NVRAM (2026-12-10)
+
+Commit `052d50c` adds three local-media regressions: CUDA without `reg`,
+CUDA with `reg`, and PMU with `reg`. Synthetic package 11 follows floppy
+package 10 as a root child, supplying `device_type`, `name` and optional
+`reg`. Production firmware, guest media, instruction semantics and mappings
+are unchanged; this remains a CI-boundary diagnostic, not a boot solution.
+
+Evidence in `Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:82–101,143–182,396–454,670–678,792–820`:
+
+- DR2 searches both `device_type=cuda` and `device_type=pmu`, including the
+  PMU search when CUDA is present. The selected controller stores **0** for
+  CUDA or **1** for PMU at **0x25AA50**, checked against the store instruction
+  and destination at **0x1A8BF0** / **0x1A8C20**.
+- CUDA without `reg` still produces the VIA-offset panic. Its property
+  lookup at **0x1A8C44** returns **0xFFFFFFFF** at **0x1A8C48**; no VIA
+  offset reaches the caller. The test stops on second recursive dispatch.
+- Both register-bearing controllers consume the first big-endian cell of
+  sentinel payload **0xDE000, 0xEF000, 0xF1000**. Tests check the selected
+  package, property name, complete serialized payload and byte length.
+- Load **0x80690000** at **0x1A8C54** supplies offset **0xDE000** to the
+  caller at **0x1A8108**. Adding sentinel I/O base **0x12340000** yields
+  **0x1241E000**, stored at **0x25AABC** by **0x907D0048** at **0x1A8110**.
+  The effective destination and stored RAM word are asserted.
+- Two subsequent `device_type=nvram` searches, at **0x1A8CD0** and
+  **0x1A8D5C**, return **0xFFFFFFFF**. Both helpers return offset zero;
+  the caller adds the I/O base and stores **0x12340000** at **0x25AAC0**
+  and **0x25AAC4**. Register cases stop at **0x1A8134**, after these stores,
+  with no panic or CPU exception.
+
+The exploratory run continued past offset discovery and encountered CPU
+exceptions with deliberately unmapped sentinel addresses. Final regressions
+are explicitly bounded before that hardware-access phase; they do not hide
+an exception or claim working hardware. Fault/client-exit stops now report
+those reasons rather than the misleading default `budget`. Temporary broad
+instruction prints were removed; the existing 32-entry tail remains.
+
+Debug and release builds passed. Full local-media suite: **470 tests,
+10 skipped, zero failures**. The three targeted VIA tests also passed.
+Logs: `/tmp/dr2-cycle47-trace.log`, `/tmp/dr2-cycle47-final-targeted.log`,
+`/tmp/dr2-cycle47-final-build.log`, `/tmp/dr2-cycle47-release.log`,
+`/tmp/dr2-cycle47-full-tests.log`. Compiler and host-library deployment-target
+warnings remain nonfatal.
+
+Next follow ATA discovery after **0x1A8134** and establish actual hardware
+bases before promoting diagnostic tree properties to production. Original
+mapping, functional storage, and verified OS boot/install/run remain
+unresolved. No external implementation copied or external specification
+verification performed. Registry `{}` supplies no parity destinations;
+assumed none configured, so no mirroring was performed.

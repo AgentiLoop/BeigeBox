@@ -2121,3 +2121,49 @@ unresolved; OS boot, installation and running remain unverified. No external
 implementation was copied or external specification verification performed.
 Registry `{}` supplied no parity destinations; assumed none configured, so
 no mirroring was performed.
+
+## Cycle 42: ESCC presence gate and fixed serial offset (2026-12-10)
+
+Commit `9445826` adds two bounded local-media regressions: absent ESCC and a
+synthetic ESCC node supplying only `device_type` and `name`. The real loader
+serializes these test-only properties; production firmware, mappings and media
+remain unchanged.
+
+The observed behavior is captured in
+`Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:198–205,307–313,354–368`:
+
+- Without ESCC, the `device_type=escc` search returns **0xFFFFFFFF** at
+  **0x1A8760**. The kernel emits
+  `panic: Uhmmm.. I can't get this machine's serial offset\n`.
+- Supplying the ESCC node changes that result to **1**. No ESCC `reg` payload
+  is supplied or required on this path: instructions **0x3C600001** at
+  **0x1A877C** and **0x60632000** at **0x1A8780** construct the constant
+  **0x12000**. The caller receives that offset at **0x1A8098**, adds the
+  selected I/O base, and stores **0x12352000** at **0x25AAA0** for the
+  diagnostic base **0x12340000**. Assertions cover the instruction words,
+  returned offset, sum and stored value. The property-query list stays
+  `compatible`, `model`, `clock-frequency`, `AAPL,address`, `reg`.
+- With ESCC present, execution continues to **name=mesh** at **0x1A87D4**.
+  Missing MESH returns **0xFFFFFFFF** at **0x1A87D8** and causes
+  `panic: Uhmmm.. I can't get this machine's scsi internal offset\n`.
+
+Both cases stop at the second recursive console-dispatch entry, with no CPU
+exception. Temporary per-instruction ESCC prints were removed; the retained
+instruction tail stays bounded to 32 entries (lines 195–197,293–308).
+The serial offset is a measured kernel constant, not a new hardware-model
+claim. These tests do not establish functional serial I/O or usable MMIO.
+
+Debug and release builds pass. Full local-media suite: **458 tests, 10 skipped,
+zero failures**, including both new ESCC cases. Evidence:
+`/tmp/dr2-cycle42-final-build.log`, `/tmp/dr2-cycle42-release.log`, and
+`/tmp/dr2-cycle42-full-tests.log`. Exploratory traces are in
+`/tmp/dr2-cycle42-escc.log` and `/tmp/dr2-cycle42-node.log`; each exposed an
+incorrect provisional panic expectation before the final assertions were set.
+Host-library deployment-target warnings remain nonfatal.
+
+Next establish the MESH lookup/property requirements and actual hardware bases.
+The original production kernel-entry mapping fault remains unresolved;
+OS boot, installation and running remain unverified. No external implementation
+was copied or external specification verification performed. Registry `{}`
+supplied no parity destinations; assumed none configured, so no mirroring
+was performed.

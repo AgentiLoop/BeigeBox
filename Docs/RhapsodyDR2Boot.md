@@ -639,3 +639,45 @@ Evidence: `/tmp/dr2-loops-{build,regression,full-suite,full-suite-fixed,release,
 No parity destination was supplied or identified; assuming none configured, no
 mirror was performed. Cross-tab messaging was unavailable. No I860 source or
 media changes were made.
+
+## Cycle 13: cell increment and triple drop (2026-12-10)
+
+Original implementation `351eb80` adds `4+` (wrapping 32-bit addition of four)
+and `3drop` (remove three cells, checking stack depth first). No emulator source
+was copied. Six regression tests in `4d23a06` cover boundary values, underflow,
+lower-cell and return-stack preservation, compiled words, counted loops,
+temporary conditionals, and client calls.
+
+Validation:
+
+- Debug and release builds passed.
+- Initial focused run exposed one incorrect test expectation: client interpretation
+  preserves the existing data stack, so `depth` after dropping three supplied
+  arguments still sees the fixture's pre-existing cell. Corrected the expectation;
+  no implementation change was needed.
+- Full suite then passed: **337 tests, 10 skipped, zero failures**.
+- Build output still contains Homebrew dylib deployment-target warnings.
+
+Real DR2 runs used the same ROM/CD as cycle 12, 256 MiB RAM, flat direct boot,
+JIT/Ethernet off, `-v`, 200,000 steps, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** request `0x0050A04C` now reaches an invalid-instance-handle failure,
+  replacing the undefined `4+` failure. This is not successful device execution.
+- Request `0x0050AD4C` now reaches undefined `2drop` instead of `3drop`.
+- Memory request `0x00509F48` still fails with invalid instance handle; both client
+  opens return zero. Undefined `boot-command` and `setenv` are also still reported.
+- Totals remain **34,176 retired instructions**, 92 interpret calls, four child,
+  four peer, two open, one exit, one empty-service call, and **zero MESH CDBs**.
+  Survey tolerates 103 writes at `0xFF80801C`; it is not faithful execution.
+- **Strict:** first interpret succeeds, then unmapped write32 at `0xFF80801C`
+  stops execution, unchanged.
+
+Kernel boot, installation, and a runnable system remain **unverified**. Next work
+includes `2drop`, valid device instances and production methods, boot services,
+and understanding the strict-mode write blocker.
+
+Evidence: `/tmp/dr2-vocabulary-{build,regression,full-suite,release,survey,strict}.log`.
+No parity destination was supplied or identified; assuming none configured, no
+mirror was performed. Cross-tab messaging was unavailable. No I860 source or
+media changes were made.

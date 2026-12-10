@@ -148,3 +148,36 @@ verified. The next Forth syntax blocker measured here is string parsing, not ari
 
 Work was performed in the existing BeigeBox DR2 implementation. No I860 source was
 changed and no parity destination was established; no parity copy was performed.
+
+## Forth strings: measured follow-up (2026-12-10)
+
+The original parser now accepts interpreted and compiled strings, including the DR2
+model string's hexadecimal NUL suffix. Regression coverage checks whitespace and case,
+empty strings, malformed hexadecimal input, size bounds, storage failure, compiled
+literal reuse, guest-RAM lifetime, and persistent-storage exhaustion. Quote-n emits LF
+in this implementation; Apple firmware byte-for-byte escape compatibility is not verified.
+
+Validation after the escape regression: **247 tests, 10 skipped, zero failures**;
+release build succeeded. Existing linker deployment-target warnings remain.
+
+The final real-media rerun used the configuration above with `--jit off --ethernet off`:
+
+- **Strict:** the first interpret call succeeds; execution still stops on the unmapped
+  write to `0xFF80801C`.
+- **Survey:** the first undefined word is now `open-dev`, rather than the string quote.
+  `find-package` is also reported as undefined. This removes a parsing blocker, not a
+  complete firmware or device-access blocker.
+- **Survey totals:** 32,896 retired instructions; 88 interpret calls, two open calls,
+  one peer, one exit, and one empty service call. The run tolerates 92 unmapped writes
+  to `0xFF80801C`; MESH CDB count remains zero.
+
+Kernel boot, installation, and an operational DR2 system are **not verified**. Remaining
+work includes the strict-mode write, execution tokens, locals, and real package/device
+services. Survey mode is diagnostic and does not establish faithful emulation.
+
+Temporary evidence: `/tmp/dr2-strings-final-tests.log`,
+`/tmp/dr2-strings-final-release.log`, `/tmp/dr2-strings-final-survey.log`, and
+`/tmp/dr2-strings-final-strict.log`.
+
+This step changes BeigeBox only. No parity destination was established, so no parity
+copy was performed; existing unrelated worktrees were not used as mirror targets.

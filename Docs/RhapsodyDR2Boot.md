@@ -1881,3 +1881,59 @@ hardware compatibility. Separately establish the firmware mapping contract
 for the original production ISI at 0x12373C. Kernel initialization, OS boot,
 installation and running remain unverified.
 
+## Cycle 37: distinguish compatible from model and expose the I/O-base blocker (2026-12-10)
+
+Commit `55ba542` adds two bounded local-media counterfactuals in
+`Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:6–116`. They intercept
+only root `nextprop`, `getproplen` and `getprop` responses to append one
+property containing the terminated string `AAPL,Gossamer`; the real loader
+serializes it. The production firmware tree and mappings are unchanged.
+Both tests retain diagnostic IBAT0/DBAT0 words 0x1FFE/2, run 42 million
+instructions followed by at most two million single steps, and stop on the
+second dispatch entry at 0x123B78, before stack corruption.
+
+The first experiment supplied `model` alone. It did **not** bypass platform
+rejection. An investigative tree dump confirmed a root property at 0x29B27C,
+length 14 at 0x29B29C, and `AAPL,Gossamer` at 0x29B2A0. The model lookup
+returned 1 at 0x1A9278, and r4 held 0x29B2A0 at 0x1A92DC. Nevertheless,
+the later comparison inputs remained zero and execution reached
+`panic: Unsupported machine\n`. Thus simply adding the production `model`
+property is not a demonstrated correction. Why this path uses a zero
+comparison input is not established by these measurements.
+
+Supplying `compatible` instead changes the measured outcome:
+
+- Comparison inputs contain `AAPL,Gossamer`; the comparison sequence ends
+  at that name rather than continuing to the four later machine names.
+- Execution does not visit the unsupported-machine panic call at 0x1A9488.
+- Observed property-name comparisons include `compatible`, `model`, then
+  `clock-frequency`.
+- The next captured formatted panic is exactly
+  `panic: Uhmmm.. I can't get this machine's io base address\n`.
+- It reaches the second recursive dispatch entry after **42778117 retired
+  instructions**, without a CPU exception. The model-only control reaches
+  that stopping point after **42774366**, with the original panic.
+
+The regressions assert one injected property read each, no CI interception
+error, the comparison inputs and final compared name, the expected presence
+or absence of the unsupported-machine call, both exact panic strings, two
+dispatch entries and no CPU exception. The temporary tree dump was removed;
+retained trace output is bounded to 32 instructions and 32 property names.
+An earlier compatible experiment ran through recursive stack corruption to
+a program exception; the final regression stops before that destructive
+guest behavior and checks the preceding panic instead.
+
+Debug/release builds pass. Full suite with BEIGEBOX_DR2_TRACE_IMAGE:
+**450 tests, 10 skipped, zero failures**. Evidence:
+`/tmp/dr2-gossamer-{trace,tree,compatible,pair,final-build,release,full-tests}.log`.
+No QEMU or other external implementation was copied, no external specification
+verification was performed, and no media bytes were changed. The parity
+registry is `{}`; assumed no destinations configured and performed no mirror.
+
+Next trace the Gossamer branch's I/O-base lookup and its expected device-tree
+node/property before selecting a production platform description. Matching
+`compatible` proves this branch is taken, not that the emulated hardware is
+fully compatible. The original production kernel-entry mapping fault remains
+unresolved. These counterfactuals do not establish successful kernel
+initialization, OS boot, installation or running.
+

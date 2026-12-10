@@ -363,6 +363,28 @@ final class DirectBootTests: XCTestCase {
         XCTAssertTrue(client.consoleOutput.isEmpty)
     }
 
+    func testDR2SectorSequenceSeeksReadsAndErasesAtEOF() throws {
+        let (url, code) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        // Isolate disk I/O from the loader's display animation; retain its method wrapper.
+        XCTAssertEqual(try interpret("hex \" /boot-disk\" open-dev value bIH : ^bIH bIH $call-method drop ; : 2ldr-spin ;",
+                                     machine: machine, client: client), [0])
+        let sequence = "2ldr-spin 2 pick 200 erase 200 * swap 200 um* \" seek\" ^bIH \" read\" ^bIH 10 ms"
+        for (sector, expected) in [(UInt32(4), code), (UInt32(5), [UInt8](repeating: 0, count: 512))] {
+            for address: UInt32 in 0x8FFF...0x9200 {
+                try machine.bus.write(address, width: 1, value: 0xCC)
+            }
+            XCTAssertEqual(try interpret(sequence, arguments: [1, sector, 0x9000],
+                                         machine: machine, client: client), [0])
+            XCTAssertEqual(Array(machine.bus.ram[0x9000..<0x9200]), expected)
+            XCTAssertEqual(try machine.bus.read(0x8FFF, width: 1), 0xCC)
+            XCTAssertEqual(try machine.bus.read(0x9200, width: 1), 0xCC)
+        }
+        XCTAssertTrue(client.consoleOutput.isEmpty)
+    }
+
     func testBootFileOverrideDoesNotLeakToNextDirectBoot() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }

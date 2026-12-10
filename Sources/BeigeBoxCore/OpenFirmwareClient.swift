@@ -93,9 +93,10 @@ public final class OpenFirmwareClient {
         self.partitions = partitions
         // DR2 consumes this hexadecimal partition suffix before opening the raw device;
         // its own reader adds the APM start. Do not offset the firmware stream as well.
-        let suffix = partitions.first(where: { $0.type == "Apple_Rhapsody_UFS" })
-            .map { ":" + String($0.index, radix: 16) } ?? ""
-        forth = Forth(bootFile: "/boot-disk\(suffix),")
+        // An empty filename takes DR2's raw-partition path rather than UFS lookup.
+        let bootFile = partitions.first(where: { $0.type == "Apple_Rhapsody_UFS" })
+            .map { "/boot-disk:" + String($0.index, radix: 16) + ",mach_kernel" } ?? "/boot-disk,"
+        forth = Forth(bootFile: bootFile)
         self.handlerAddress = handlerAddress
         self.stackPointer = stackPointer
         self.argumentsAddress = argumentsAddress

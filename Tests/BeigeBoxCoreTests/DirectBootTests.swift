@@ -57,6 +57,95 @@ final class DirectBootTests: XCTestCase {
     private func machine() throws -> Machine {
         try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 64 << 20)
     }
+    func testClientScratchIsOptInBoundedAndBigEndian() throws {
+        let bus = try MemoryBus(ramSize: 4096, rom: [UInt8](repeating: 0xA5, count: MemoryBus.romSize))
+        let address: UInt32 = 0xFF80_801C
+        XCTAssertThrowsError(try bus.read(address))
+        XCTAssertThrowsError(try bus.write(address, value: 0))
+        try bus.installClientScratch()
+        XCTAssertNil(bus.surveyLog)
+        XCTAssertNil(bus.memoryPointer(address, 4))
+        XCTAssertEqual(try bus.read(address), 0)
+        try bus.write(address, value: 0x1234_5678)
+        XCTAssertEqual(try bus.read(address), 0x1234_5678)
+        for (offset, byte): (UInt32, UInt32) in [(0, 0x12), (1, 0x34), (2, 0x56), (3, 0x78)] {
+            XCTAssertEqual(try bus.read(address + offset, width: 1), byte)
+        }
+        try bus.write(address + 1, width: 1, value: 0xAB)
+        try bus.write(address + 2, width: 2, value: 0xCDEF)
+        XCTAssertEqual(try bus.read(address), 0x12AB_CDEF)
+        try bus.write(address + 1, width: 2, value: 0x9876)
+        XCTAssertEqual(try bus.read(address + 1, width: 2), 0x9876)
+        XCTAssertEqual(try bus.read(address), 0x1298_76EF)
+        for (start, width) in [(address - 1, 1), (address + 4, 1), (address + 3, 2), (address, 8)] {
+            XCTAssertThrowsError(try bus.read(start, width: width))
+            XCTAssertThrowsError(try bus.write(start, width: width, value: 0))
+        }
+        XCTAssertEqual(try bus.read(address), 0x1298_76EF)
+        XCTAssertEqual(bus.romWrites, 0)
+        XCTAssertEqual(try bus.read(MemoryBus.romBase), 0xA5A5_A5A5)
+    }
+
+    func testClientScratchReinstallationResetsWithoutDuplicateMapping() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let address: UInt32 = 0xFF80_801C
+        XCTAssertThrowsError(try machine.bus.read(address))
+        for mode: OpenFirmwareClient.Mode in [.flat, .machO, .flat] {
+            let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: mode)
+            XCTAssertEqual(try machine.bus.read(address), 0)
+            try machine.bus.write(address, value: .max)
+            XCTAssertEqual(try interpret("1", returns: 2, machine: machine, client: client), [0, 1])
+        }
+        let other = try self.machine()
+        XCTAssertThrowsError(try other.bus.read(address))
+        XCTAssertEqual(try machine.bus.read(address), .max)
+    }
+
+    func testClientScratchDoesNotOverrideExistingDevice() throws {
+        final class Device: MemoryMappedDevice {
+            func read(offset: UInt32, width: Int) throws -> UInt32 { 42 }
+            func write(offset: UInt32, width: Int, value: UInt32) throws {}
+        }
+        let bus = try MemoryBus(ramSize: 4096, rom: [UInt8](repeating: 0, count: MemoryBus.romSize))
+        try bus.map(base: 0xFF80_8000, size: 0x100, device: Device())
+        XCTAssertThrowsError(try bus.installClientScratch())
+        XCTAssertEqual(try bus.read(0xFF80_801C), 42)
+    }
+
+    func testPowerPCPostClientStoreRunsWithoutSurvey() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        XCTAssertEqual(try interpret("value gKeyMap", arguments: [0], machine: machine, client: client), [0])
+        let code: [UInt32] = [0x3D20_FF80, 0x6129_801C, 0x3800_0000, 0x9009_0000, 0x8069_0000]
+        for (index, word) in code.enumerated() {
+            try machine.bus.write(0x3000 + UInt32(index * 4), value: word)
+        }
+        try machine.bus.write(0xFF80_801C, value: .max)
+        machine.cpu.pc = 0x3000
+        try machine.run(code.count)
+        XCTAssertEqual(machine.cpu.pc, 0x3014)
+        XCTAssertEqual(machine.cpu.gpr[3], 0)
+        XCTAssertEqual(try machine.bus.read(0xFF80_801C), 0)
+        XCTAssertNil(machine.bus.surveyLog)
+        XCTAssertThrowsError(try machine.bus.write(0xFF80_8020, value: 0))
+    }
+
+    func testClientScratchDoesNotHideOtherSurveyAccesses() throws {
+        let bus = try MemoryBus(ramSize: 4096, rom: [UInt8](repeating: 0, count: MemoryBus.romSize))
+        try bus.installClientScratch()
+        bus.surveyLog = [:]
+        try bus.write(0xFF80_801C, value: 0x1234)
+        XCTAssertEqual(try bus.read(0xFF80_801C), 0x1234)
+        XCTAssertTrue(try XCTUnwrap(bus.surveyLog).isEmpty)
+        try bus.write(0xFF80_8020, value: 0)
+        XCTAssertEqual(bus.surveyLog?.values.reduce(0, +), 1)
+    }
+
+
 
     func testPartitionMapAndMachOAreRead() throws {
         let (url, code) = try medium()

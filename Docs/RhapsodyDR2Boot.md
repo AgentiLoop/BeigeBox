@@ -181,3 +181,39 @@ Temporary evidence: `/tmp/dr2-strings-final-tests.log`,
 
 This step changes BeigeBox only. No parity destination was established, so no parity
 copy was performed; existing unrelated worktrees were not used as mirror targets.
+
+## Execution tokens: measured follow-up (2026-12-10)
+
+The original Forth engine now implements tick (`'`), compile-time bracket-tick (`[']`),
+and `execute`. Tokens are opaque one-based dictionary IDs, not memory addresses.
+Redefinition leaves old tokens valid. Tick inside a colon definition parses the caller's
+input at execution time; bracket-tick captures the named definition during compilation.
+Invalid tokens throw a caught fault, and indirect execution retains the existing
+instruction-budget and call-depth limits.
+
+Eight new tests cover primitive/colon/value/string tokens, case-insensitive lookup,
+redefinition, runtime parsing, client-cell and memory round trips, failure rollback,
+failed definitions, and indirect execution limits. The full suite executed **255 tests,
+10 skipped, zero failures**; the release build succeeded. Existing linker deployment-target
+warnings remain.
+
+Real DR2 was rerun with the same ROM/CD and 256 MiB configuration, real interpretation,
+`--jit off --ethernet off --direct-boot flat --boot-args '-v' --steps 200000`:
+
+- **Survey:** the banner snippet at `0x0050A6EC` now gets past tick and reports undefined
+  `u.` instead of undefined `'`. The first overall undefined word remains `open-dev`;
+  `find-package` and locals (`{`) also remain unsupported.
+- **Survey totals are unchanged:** 32,896 retired instructions, 88 interpret calls,
+  two open calls, one peer, one exit, and one empty service call; 92 tolerated writes
+  to `0xFF80801C`, zero MESH CDBs. This is language progress, not demonstrated boot progress.
+- **Strict:** the first interpret call succeeds, then the same unmapped write to
+  `0xFF80801C` stops execution.
+
+Kernel boot, installation, and a runnable DR2 system remain **unverified**. Firmware
+output/deferred-word support, locals, package/device services, and the strict-mode write
+remain work for subsequent cycles. No emulator implementation source was used for this step.
+
+Temporary evidence: `/tmp/dr2-tokens-regression.log`, `/tmp/dr2-tokens-full-suite.log`,
+`/tmp/dr2-tokens-release.log`, `/tmp/dr2-tokens-survey.log`, and `/tmp/dr2-tokens-strict.log`.
+No parity destination was supplied or established in the searched project metadata;
+no mirroring was performed and unrelated worktrees were left untouched.

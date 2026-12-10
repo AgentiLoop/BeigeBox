@@ -270,6 +270,48 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try interpret("\" kbd\" drop c@", returns: 2, machine: machine, client: client), [0, 107])
     }
 
+    func testForthBannerConsoleAndDeferredOutputPersist() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        var log: [String] = []
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat,
+                                                     log: { log.append($0) })
+        let banner = "' u. to . cr .\" Rhapsody Kernel Loader <16:33:44 980413> \" cr hex"
+        XCTAssertEqual(try interpret(banner, machine: machine, client: client), [0])
+        XCTAssertEqual(client.consoleOutput, Array("\r\nRhapsody Kernel Loader <16:33:44 980413> \r\n".utf8))
+        XCTAssertTrue(log.contains { $0.contains("Forth output: Rhapsody Kernel Loader") })
+        XCTAssertEqual(try interpret("-1 . decimal", machine: machine, client: client), [0])
+        XCTAssertEqual(Array(client.consoleOutput.suffix(9)), Array("ffffffff ".utf8))
+        XCTAssertEqual(try interpret(": message .\" hello\" ; message", machine: machine, client: client), [0])
+        XCTAssertEqual(try interpret("message", machine: machine, client: client), [0])
+        XCTAssertEqual(Array(client.consoleOutput.suffix(10)), Array("hellohello".utf8))
+        XCTAssertEqual(try interpret("s\" RAM\" type", machine: machine, client: client), [0])
+        XCTAssertEqual(Array(client.consoleOutput.suffix(3)), Array("RAM".utf8))
+        XCTAssertEqual(try interpret("depth", returns: 2, machine: machine, client: client), [0, 0])
+        XCTAssertNil(client.unimplemented["interpret"])
+    }
+
+    func testForthConsoleCaptureIsBoundedAndOutputFaultsAreCaught() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let source = ".\" " + String(repeating: "a", count: 40000) + "\""
+        XCTAssertEqual(try interpret(source, machine: machine, client: client), [0])
+        XCTAssertEqual(try interpret(source, machine: machine, client: client), [0])
+        XCTAssertEqual(client.consoleOutput, [UInt8](repeating: 97, count: 65536))
+        XCTAssertEqual(try interpret("66 emit", machine: machine, client: client), [0])
+        XCTAssertEqual(client.consoleOutput.count, 65536)
+        XCTAssertEqual(client.consoleOutput.last, 66)
+        let before = client.consoleOutput
+        XCTAssertEqual(try interpret("h# ffffffff 2 type", machine: machine, client: client), [UInt32(bitPattern: -9)])
+        XCTAssertEqual(client.consoleOutput, before)
+        XCTAssertEqual(try interpret("67 emit -7 throw", machine: machine, client: client), [UInt32(bitPattern: -7)])
+        XCTAssertEqual(client.consoleOutput.last, 67)
+        XCTAssertEqual(try interpret("depth", returns: 2, machine: machine, client: client), [0, 0])
+    }
+
 
     /// The real Rhapsody DR2 CD, when it is in the working copy: the figures
     /// docs/RhapsodyDR2Boot.md was written from.

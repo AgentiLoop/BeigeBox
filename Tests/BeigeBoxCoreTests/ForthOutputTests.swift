@@ -133,14 +133,14 @@ final class ForthOutputTests: XCTestCase {
         let forth = Forth()
         var bytes: [UInt8] = []
         forth.output = { bytes += $0 }
-        _ = try forth.interpret(": endless begin .\" abc\" again ; defer loop ' loop to loop 73")
+        _ = try forth.interpret(": endless begin .\" abc\" again ; defer cycle ' cycle to cycle 73")
         XCTAssertThrowsError(try forth.interpret("endless", budget: 50)) { error in
             XCTAssertEqual((error as? Forth.Fault)?.code, -256)
         }
         XCTAssertLessThanOrEqual(bytes.count, 50)
         XCTAssertFalse(bytes.isEmpty)
         XCTAssertEqual(forth.stack, [73])
-        XCTAssertThrowsError(try forth.interpret("loop")) { error in
+        XCTAssertThrowsError(try forth.interpret("cycle")) { error in
             XCTAssertEqual((error as? Forth.Fault)?.code, -5)
         }
         XCTAssertEqual(forth.stack, [73])

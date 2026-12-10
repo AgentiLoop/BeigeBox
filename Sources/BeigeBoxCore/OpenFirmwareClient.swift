@@ -74,6 +74,7 @@ public final class OpenFirmwareClient {
     private var propertyAddresses: [UInt32: [String: UInt32]] = [:]
     private var instances: [UInt32: UInt32] = [:]
     private var nextInstance: UInt32 = 0x1_0000
+    private var chosenMemory: UInt32 = 0
 
     private init(machine: Machine, handlerAddress: UInt32, stackPointer: UInt32,
                  argumentsAddress: UInt32, arguments: String) {
@@ -96,9 +97,11 @@ public final class OpenFirmwareClient {
                 "reg": cell(0) + cell(UInt32(machine.bus.ramSize))],
             4: ["name": text("openprom"), "model": text("BeigeBox original firmware")]
         ]
+        chosenMemory = openDevice("/memory")
+        properties[2]?["memory"] = cell(chosenMemory)
         forth.findPackage = { [unowned self] path in self.packagePaths[path] }
         forth.openDevice = { [unowned self] path in self.openDevice(path) }
-        forth.closeDevice = { [unowned self] handle in self.instances.removeValue(forKey: handle) }
+        forth.closeDevice = { [unowned self] handle in self.closeDevice(handle) }
         forth.instancePackage = { [unowned self] handle in self.instances[handle] }
         forth.packageProperty = { [unowned self] handle, name in
             guard let bytes = self.properties[handle]?[name] else { return nil }
@@ -245,6 +248,15 @@ public final class OpenFirmwareClient {
         return handle
     }
 
+    private func closeDevice(_ handle: UInt32) {
+        instances.removeValue(forKey: handle)
+        if handle == chosenMemory {
+            properties[2]?.removeValue(forKey: "memory")
+            propertyAddresses[2]?.removeValue(forKey: "memory")
+            chosenMemory = 0
+        }
+    }
+
     /// One client interface call: the argument array is at r3, the result goes in r3.
     func handle(_ cpu: PowerPC750) {
         let array = cpu.gpr[3]
@@ -275,7 +287,7 @@ public final class OpenFirmwareClient {
             results = [openDevice(path)]
         case "close":
             guard args.count == 1, returns == 0 else { cpu.gpr[3] = .max; return }
-            instances.removeValue(forKey: args[0])
+            closeDevice(args[0])
         case "instance-to-package":
             guard args.count == 1, returns == 1 else { cpu.gpr[3] = .max; return }
             results = [instances[args[0]] ?? .max]

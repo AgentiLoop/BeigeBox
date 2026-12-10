@@ -402,6 +402,132 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try service("getprop", [99, 0x4000, 0x5000, 8], machine: machine, client: client), .max)
         XCTAssertEqual(try service("getproplen", [3, .max], machine: machine, client: client, status: .max), 0xDEAD_BEEF)
     }
+    func testDeviceInstancesAreSharedAcrossForthAndClientCalls() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let opened = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)
+        XCTAssertEqual(opened[0], 0)
+        let first = opened[1]
+        XCTAssertGreaterThanOrEqual(first, 0x10000)
+        XCTAssertEqual(try service("instance-to-package", [first], machine: machine, client: client), 3)
+        for (offset, byte) in (Array("/memory".utf8) + [0]).enumerated() {
+            try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        let second = try service("open", [0x4000], machine: machine, client: client)
+        XCTAssertNotEqual(first, second)
+        XCTAssertNotEqual(second, 0)
+        XCTAssertEqual(try interpret("\(second) ihandle>phandle", returns: 2, machine: machine, client: client), [0, 3])
+        XCTAssertEqual(try interpret("\(first) close-dev", machine: machine, client: client), [0])
+        XCTAssertEqual(try service("instance-to-package", [first], machine: machine, client: client), .max)
+        XCTAssertEqual(try service("instance-to-package", [second], machine: machine, client: client), 3)
+        XCTAssertEqual(try interpret("\(first) ihandle>phandle", machine: machine, client: client), [UInt32(bitPattern: -9)])
+        XCTAssertEqual(try interpret("depth", returns: 2, machine: machine, client: client), [0, 0])
+    }
+
+    func testClientCloseInvalidatesForthHandleWithoutReusingIt() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let first = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)[1]
+        for (offset, byte) in (Array("close".utf8) + [0]).enumerated() {
+            try machine.bus.write(0x1100 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        for handle in [first, first, 0, UInt32.max] {
+            for (offset, cell) in [UInt32(0x1100), 1, 0, handle, 0xDEAD_BEEF].enumerated() {
+                try machine.bus.write(0x1000 + UInt32(offset * 4), value: cell)
+            }
+            machine.cpu.gpr[3] = 0x1000
+            client.handle(machine.cpu)
+            XCTAssertEqual(machine.cpu.gpr[3], 0)
+            XCTAssertEqual(try machine.bus.read(0x1010), 0xDEAD_BEEF)
+        }
+        XCTAssertEqual(try interpret("\(first) ihandle>phandle", machine: machine, client: client), [UInt32(bitPattern: -9)])
+        let second = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertGreaterThan(second, first)
+    }
+
+    func testUnsupportedDevicesFailWithoutInventingHandles() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        for path in ["", "/", "/chosen", "/openprom", "kbd", "/AAPL,ROM", "/AAPL,boot-display", "/memory:arg", "/Memory"] {
+            XCTAssertEqual(try interpret("\" \(path)\" open-dev", returns: 2, machine: machine, client: client), [0, 0])
+            for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
+                try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+            }
+            XCTAssertEqual(try service("open", [0x4000], machine: machine, client: client), 0)
+        }
+        for handle: UInt32 in [0, 1, 3, .max] {
+            XCTAssertEqual(try service("instance-to-package", [handle], machine: machine, client: client), .max)
+        }
+        XCTAssertNil(client.unimplemented["open"])
+    }
+
+    func testInstanceCapacityIsBoundedAndCloseReleasesCapacity() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        var handles = Set<UInt32>()
+        for _ in 0..<256 {
+            let handle = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)[1]
+            XCTAssertNotEqual(handle, 0)
+            XCTAssertTrue(handles.insert(handle).inserted)
+        }
+        XCTAssertEqual(try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client), [0, 0])
+        let first = try XCTUnwrap(handles.min())
+        XCTAssertEqual(try interpret("\(first) close-dev", machine: machine, client: client), [0])
+        let replacement = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertNotEqual(replacement, 0)
+        XCTAssertFalse(handles.contains(replacement))
+    }
+
+    func testMalformedDeviceServiceCallsPreserveResultsAndInstances() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let handle = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)[1]
+        for (name, args) in [("open", [UInt32]()), ("open", [.max]), ("open", [0, 0]),
+                             ("instance-to-package", []), ("instance-to-package", [handle, 0]),
+                             ("close", [handle])] {
+            XCTAssertEqual(try service(name, args, machine: machine, client: client, status: .max), 0xDEAD_BEEF)
+        }
+        XCTAssertEqual(try service("instance-to-package", [handle], machine: machine, client: client), 3)
+    }
+
+    func testForthDeviceProvidersErrorsAndBounds() throws {
+        let forth = Forth()
+        XCTAssertThrowsError(try forth.interpret("0 0 open-dev")) { error in
+            XCTAssertEqual((error as? Forth.Fault)?.code, -21)
+        }
+        var opens = 0
+        forth.openDevice = { path in
+            opens += 1
+            XCTAssertEqual(path, "")
+            throw Forth.Fault(code: -123, description: "fixture")
+        }
+        XCTAssertThrowsError(try forth.interpret("0 0 open-dev")) { error in
+            XCTAssertEqual((error as? Forth.Fault)?.code, -123)
+        }
+        XCTAssertEqual(opens, 1)
+        for source in ["h# ffffffff 2 open-dev", "0 65537 open-dev", "open-dev", "close-dev", "ihandle>phandle"] {
+            XCTAssertThrowsError(try forth.interpret(source))
+        }
+        XCTAssertEqual(opens, 1)
+        XCTAssertTrue(forth.stack.isEmpty)
+        forth.read = { _, _ in 97 }
+        XCTAssertThrowsError(try forth.interpret("0 100 open-dev", budget: 10)) { error in
+            XCTAssertEqual((error as? Forth.Fault)?.code, -256)
+        }
+        XCTAssertEqual(opens, 1)
+    }
+
+
 
     /// The real Rhapsody DR2 CD, when it is in the working copy: the figures
     /// docs/RhapsodyDR2Boot.md was written from.

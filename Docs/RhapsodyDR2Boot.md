@@ -718,3 +718,48 @@ Evidence: `/tmp/dr2-pair-drop-{build,full-suite,release,survey,strict}.log`.
 No parity destination was supplied or identified; assuming none configured, no
 mirror was performed. Cross-tab messaging was unavailable. No I860 source or
 media changes were made.
+
+## Cycle 15: instance-relative property lookup (2026-12-10)
+
+Original implementation `9bc2bbc` adds `get-my-property` using the current
+`my-self` instance, the existing instance-to-package callback, and the existing
+package-property callback. No emulator source was copied. A present property
+returns address, length, and false; a missing property returns true. Invalid
+instances and unavailable providers raise faults rather than fabricating data.
+
+Seven regression tests in `ecaa118` cover present, absent, and empty properties;
+provider failures; invalid instances; malformed names and stack underflow;
+nested method contexts and restoration after faults; client calls; and execution
+tokens. These are callback fixtures, not evidence of working boot-device methods.
+
+Validation:
+
+- Debug and release builds passed.
+- Full suite: **349 tests, 10 skipped, zero failures**.
+- Homebrew dylib deployment-target warnings remain.
+
+Real DR2 runs used the same ROM/CD as cycle 14, 256 MiB RAM, flat direct boot,
+JIT/Ethernet off, `-v`, 200,000 steps, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** request `0x0050AD4C` now returns success instead of failing on
+  undefined `get-my-property`. This alone does not establish that a device
+  property was read at runtime or that a boot device works.
+- Requests `0x0050A04C` and `0x00509F48` still fail with invalid instance handle;
+  both client opens return zero. Undefined `boot-command` and `setenv` remain.
+- Totals remain **34,176 retired instructions**, 92 interpret calls, four child,
+  four peer, two open, one exit, one empty-service call, and **zero MESH CDBs**.
+  Survey tolerates 103 writes at `0xFF80801C`; it is not faithful execution.
+- **Strict:** first interpret succeeds, then unmapped write32 at `0xFF80801C`
+  stops execution, unchanged.
+
+Kernel boot, installation, and a runnable system remain **unverified**. Remaining
+work includes valid device instances, production methods, boot services, missing
+vocabulary, and understanding the strict-mode write blocker.
+
+Evidence: `/tmp/dr2-instance-property-{build,full-suite,release,survey,strict}.log`.
+Earlier conversational web citations were unsupported and are not evidence for
+this report; validation above relies on local implementation, tests, and runs.
+No parity destination was supplied or identified; assuming none configured, no
+mirror was performed. Cross-tab messaging was unavailable. No I860 source or
+media changes were made.

@@ -2038,3 +2038,45 @@ unverified. No external implementation was copied, no external specification
 verification was performed and no media was changed. Registry `{}` supplies
 no parity destinations; assumed none configured and performed no mirroring.
 
+## Cycle 40: optional controller searches and DMA offset (2026-12-10)
+
+Commit `60fe7b0` adds a bounded local-media regression continuing past
+`name=hammerhead`. The test-only compatible identity, synthetic DBDMA node,
+sentinel `AAPL,address`, and diagnostic identity BATs remain counterfactual;
+production firmware, mappings, hardware configuration and media are unchanged.
+
+The lookup sequence is captured and asserted in
+`Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:143–158,249–256`:
+
+- Missing `hammerhead` returns **0xFFFFFFFF** at **0x1A8580**.
+- **name=fatman** at **0x1A8598** also returns **0xFFFFFFFF** at **0x1A859C**;
+  the caller receives zero at **0x1A8078**.
+- **device_type=open-pic** at **0x1A8628** returns **0xFFFFFFFF** at
+  **0x1A862C**; the caller receives zero at **0x1A8080**.
+- **device_type=dbdma** at **0x1A86B4** succeeds with return value 1 at
+  **0x1A86B8**.
+- At **0x1A86D4**, the kernel requests **reg** on the same serialized DBDMA
+  node used for the I/O-base lookup. Missing `reg` returns **0xFFFFFFFF** at
+  **0x1A86D8**.
+
+Missing hammerhead/fatman and open-pic therefore do not themselves stop this
+fixture. The next observed blocker is the exact message
+`panic: Uhmmm.. I can't get this machine's dma offset\n`. The regression checks
+it and stops at the second recursive console-dispatch entry without a CPU
+exception (`DR2PlatformIdentityTests.swift:209–225,256`). The exploratory run
+retired 42,786,198 instructions. Temporary successor prints were removed; the
+instruction tail remains bounded to 32 entries (lines 140–142).
+
+Debug/release builds pass. Full local-media suite: **454 tests, 10 skipped,
+zero failures**, including all six platform-identity cases. Evidence:
+`/tmp/dr2-cycle40-build.log`, `/tmp/dr2-cycle40-release.log`, and
+`/tmp/dr2-cycle40-tests.log`. Exploration: `/tmp/dr2-hammerhead-trace2.log`;
+that run exposed the old no-panic expectation before assertions were updated.
+Release Sendable and host-library deployment-target warnings were nonfatal.
+
+Next establish DBDMA `reg` consumption and the actual emulated I/O base before
+choosing production properties. Sentinel addresses are not hardware proposals.
+The original kernel-entry mapping fault remains unresolved; OS boot,
+installation and running remain unverified. No external implementation was
+copied or external specification verification performed. Registry `{}` supplies
+no parity destinations; assumed none configured and performed no mirroring.

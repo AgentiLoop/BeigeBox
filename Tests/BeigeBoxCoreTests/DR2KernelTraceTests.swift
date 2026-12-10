@@ -67,11 +67,20 @@ final class DR2KernelTraceTests: XCTestCase {
         try machine.run(42_000_000)
         XCTAssertNil(fault)
         var passedOriginalFault = false
+        var tail: [String] = []
+        var entryWord: UInt32?
         for _ in 0..<2_000_000 {
             if fault != nil || client.exited { break }
+            if cpu.pc == 0x123730 { entryWord = try machine.bus.read(0x123BC0) }
+            if passedOriginalFault {
+                let instruction = try cpu.fetchInstruction()
+                tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) lr=\(String(cpu.lr, radix: 16)) ctr=\(String(cpu.ctr, radix: 16)) r0=\(String(cpu.gpr[0], radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
+                if tail.count > 16 { tail.removeFirst() }
+            }
             if cpu.pc == 0x123740 { passedOriginalFault = true }
             try machine.run(1)
         }
+        print("DR2 successor entryWord=\(String(describing: entryWord)) tail:\n" + tail.joined(separator: "\n"))
         XCTAssertTrue(passedOriginalFault)
         XCTAssertEqual(fault?.0, 0x700)
         XCTAssertEqual(fault?.1, 0x123BC0)

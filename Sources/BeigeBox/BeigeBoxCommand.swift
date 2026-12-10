@@ -36,6 +36,20 @@ struct BeigeBoxCommand {
               --boot-device PATH  explicit Open Firmware device/partition/file; no disk changes
               --boot-file TEXT    Open Firmware boot-file (requires --boot-device)
               --boot-command TEXT Open Firmware boot-command, default boot (requires --boot-device)
+              --direct-boot flat|macho  skip the ROM's firmware: load the medium's
+                           Apple_Rhapsody_Loader partition (Rhapsody / Mac OS X Server's
+                           secondary loader) into RAM and enter it with the Open Firmware
+                           client interface answered by the host (OpenFirmwareClient).
+                           flat: pmBootSize bytes at pmBootAddr, entered at pmBootEntry, as
+                           the firmware's partition boot does. macho: each Mach-O segment at
+                           its vmaddr, entered at the LC_UNIXTHREAD pc. Uses the image given
+                           by --scsi-cdrom, --cdrom or --disk. Runs interpreted (no JIT).
+                           Rhapsody's loader stores to ROM space (0xFF80801C) after every
+                           client call, which only --survey tolerates; see
+                           docs/RhapsodyDR2Boot.md for what it asks the firmware for.
+                           BEIGEBOX_OF_PRETEND_INTERPRET=1 answers its Forth without
+                           running any of it, to show what it does next.
+              --boot-args TEXT    the client's argument string (r6/r7), e.g. '-v'
               --graphics direct|standard|mach  drawing mode, default mach.
                            direct: guest software QuickDraw drawing.
                            standard: host-accelerated QuickDraw spans; software fallback.
@@ -106,7 +120,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -209,6 +223,33 @@ struct BeigeBoxCommand {
             try machine.attach(.cdrom, image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath), channel: cdChannel)
             print("IDE\(cdChannel) master: CD-ROM \(cd)")
         }
+        // --direct-boot: the firmware's partition boot done by the host, because the ROM's own
+        // SCSI path cannot read the medium here (docs/MacOSXServer12Boot.md).
+        if let mode = options["--direct-boot"] {
+            guard let kind = OpenFirmwareClient.Mode(rawValue: mode) else {
+                throw EmulationError.configuration("--direct-boot requires flat|macho")
+            }
+            guard let medium = options["--scsi-cdrom"] ?? options["--cdrom"] ?? options["--disk"] else {
+                throw EmulationError.configuration("--direct-boot needs a medium: --scsi-cdrom, --cdrom or --disk")
+            }
+            var lines = 0
+            let (client, loaded) = try OpenFirmwareClient.boot(
+                machine: machine, image: URL(fileURLWithPath: (medium as NSString).expandingTildeInPath),
+                mode: kind, arguments: options["--boot-args"] ?? "") { line in
+                    guard lines < 2000 else { return }
+                    lines += 1
+                    print("OF: \(line)")
+                    if lines == 2000 { print("OF: further client interface calls not printed") }
+                }
+            firmware = client
+            print("Direct boot: \(loaded.partition.description)")
+            print("Direct boot: \(loaded.mode.rawValue), \(loaded.bytes) bytes read, entry \(hex(loaded.entry)), "
+                  + "client interface at \(hex(client.handlerAddress)), stack \(hex(client.stackPointer))")
+            for segment in loaded.segments { print("Direct boot: \(segment)") }
+        } else if options["--boot-args"] != nil {
+            throw EmulationError.configuration("--boot-args requires --direct-boot")
+        }
+
         // BEIGEBOX_MAC: the guest's Ethernet address. The default is locally administered.
         if let text = ProcessInfo.processInfo.environment["BEIGEBOX_MAC"] {
             let bytes = text.split(separator: ":").compactMap { UInt8($0, radix: 16) }
@@ -890,6 +931,10 @@ struct BeigeBoxCommand {
     /// however many pictures a run writes (`BEIGEBOX_SNAP_EVERY`, scripted `snap`).
     static var scanout: MetalScanout?
 
+    /// The host's Open Firmware client interface while --direct-boot is in use, so that the
+    /// run's summary can report what the loaded program asked of it.
+    static var firmware: OpenFirmwareClient?
+
     /// Write the guest's screen to a PNG. The GPU draws it with the same pipeline and the
     /// same shader the live window uses (`MetalScanout.render`, no window needed); the
     /// processor's own scanout (`ATIRage.snapshot`) stands in where there is no Metal device.
@@ -941,6 +986,18 @@ struct BeigeBoxCommand {
         if !machine.serialOutput.isEmpty {
             let text = machine.serialOutput.suffix(600).map { $0 >= 32 && $0 < 127 || $0 == 10 ? String(UnicodeScalar($0)) : String(format: "<%02X>", $0) }.joined()
             print("Serial output: \(text)")
+        }
+        if let firmware {
+            print("Client interface calls: " + (firmware.calls.isEmpty ? "none"
+                : firmware.calls.sorted { $0.value > $1.value }.map { "\($0.key)×\($0.value)" }.joined(separator: " ")))
+            if !firmware.unimplemented.isEmpty {
+                print("Client interface not implemented: "
+                      + firmware.unimplemented.sorted { $0.value > $1.value }.map { "\($0.key)×\($0.value)" }.joined(separator: " "))
+            }
+            for text in firmware.interpreted.prefix(40) { print("Client Forth: \(text)") }
+            if !firmware.consoleOutput.isEmpty {
+                print("Client console: " + String(asciiOf: firmware.consoleOutput.suffix(1200)))
+            }
         }
     }
 

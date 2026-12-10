@@ -195,7 +195,7 @@ public final class Machine {
         var remaining = count
         // Compiled blocks stand in for the interpreter only when nothing watches single
         // instructions or device accesses.
-        let compiled = cpu.jit != nil && perInstruction == nil && bus.accessHook == nil
+        let compiled = cpu.jit != nil && perInstruction == nil && bus.accessHook == nil && cpu.hostCall == nil
         let drives = driveChannels, dma = dmaChannels
         // Host routines, like compiled blocks, stand aside for whoever watches instructions.
         let routines = perInstruction == nil && !guestRoutines.enabled.isEmpty

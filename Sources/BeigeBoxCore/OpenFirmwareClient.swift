@@ -1,0 +1,263 @@
+import Foundation
+
+/// The Open Firmware client interface, as the host, for a client program the emulator loaded
+/// itself (`OpenFirmwareClient.boot`): Rhapsody's and Mac OS X Server's secondary loader.
+///
+/// Why it exists: the beige G3 ROM's own firmware cannot read the CD in this emulator (see
+/// docs/MacOSXServer12Boot.md — three CDBs, 174,630 FIFO polls, a five-second timeout and an
+/// abort), so nothing in the machine ever loads the Apple_Rhapsody_Loader partition. This
+/// loads it the way the firmware's partition boot would, and answers the client interface
+/// calls the loaded program makes.
+///
+/// Calling convention (IEEE 1275-1994 section 6.3.1, "Client interface"): the client program
+/// is entered with r5 = the address of the client interface handler, r6 and r7 = the boot
+/// argument string and its length. It calls the handler with r3 = the address of an array of
+/// cells: the service name's address, the number of arguments, the number of return values,
+/// then the arguments, then room for the return values. The handler returns 0 in r3 when the
+/// call was made and -1 when it was not.
+///
+/// What is NOT here yet: the device tree. Every service that needs one (finddevice, getprop,
+/// open, read) is counted and logged as unimplemented, so a run says exactly which ones the
+/// loader asks for and in which order. Nothing is invented: a service either does what the
+/// specification says or reports that it failed.
+public final class OpenFirmwareClient {
+    /// How the boot code is placed in memory.
+    public enum Mode: String {
+        /// pmBootSize bytes at pmBootAddr, entered at pmBootEntry: what Open Firmware's
+        /// partition boot does with the partition map's own figures.
+        case flat
+        /// Each Mach-O segment at its vmaddr, entered at the LC_UNIXTHREAD pc.
+        case machO = "macho"
+    }
+
+    /// What `boot` loaded, for the run's log.
+    public struct Loaded {
+        public let partition: ApplePartitionMap.Entry
+        public let mode: Mode
+        public let entry: UInt32
+        public let bytes: Int
+        public let segments: [String]
+    }
+
+    /// Where the handler sits in guest memory: reaching it is the call (PowerPC750.hostCall).
+    public let handlerAddress: UInt32
+    /// The stack the client program is entered with, below the handler, as the firmware's own
+    /// memory at the top of RAM would be.
+    public let stackPointer: UInt32
+    /// The boot argument string in guest memory (r6/r7).
+    public let argumentsAddress: UInt32
+    public let arguments: String
+
+    /// One line per client interface call.
+    public var log: ((String) -> Void)?
+    /// How often each service was called.
+    public private(set) var calls: [String: Int] = [:]
+    /// The services that were called and are not implemented, with their counts.
+    public private(set) var unimplemented: [String: Int] = [:]
+    /// Everything the client wrote to a console instance (the `write` service).
+    public private(set) var consoleOutput: [UInt8] = []
+    /// The Forth text the client asked the firmware to `interpret`, in order.
+    public private(set) var interpreted: [String] = []
+    /// Set when the client called `exit` or `boot`.
+    public private(set) var exited = false
+
+    /// BEIGEBOX_OF_PRETEND_INTERPRET=1: see the `interpret` case in `handle`.
+    private let pretendsInterpret = ProcessInfo.processInfo.environment["BEIGEBOX_OF_PRETEND_INTERPRET"] == "1"
+    private unowned let machine: Machine
+    /// The next address `claim` hands out when it is asked to choose one: downwards from the
+    /// stack, which is itself below the handler.
+    private var claimNext: UInt32
+
+    private init(machine: Machine, handlerAddress: UInt32, stackPointer: UInt32,
+                 argumentsAddress: UInt32, arguments: String) {
+        self.machine = machine
+        self.handlerAddress = handlerAddress
+        self.stackPointer = stackPointer
+        self.argumentsAddress = argumentsAddress
+        self.arguments = arguments
+        claimNext = stackPointer & ~0xFFF
+    }
+
+    /// Load the medium's Apple_Rhapsody_Loader partition into guest memory and leave the
+    /// processor at its entry point with the client interface installed. Throws when the
+    /// medium has no such partition or it does not fit in RAM.
+    @discardableResult
+    public static func boot(machine: Machine, image url: URL, mode: Mode, arguments: String = "",
+                            log: ((String) -> Void)? = nil) throws -> (OpenFirmwareClient, Loaded) {
+        let medium = try BlockImage(url: url, readOnly: true)
+        let map = try ApplePartitionMap(image: medium)
+        guard let partition = map.first(type: "Apple_Rhapsody_Loader") else {
+            throw EmulationError.configuration("\(url.lastPathComponent) has no Apple_Rhapsody_Loader partition: "
+                + map.entries.map(\.type).joined(separator: ", "))
+        }
+        let code = map.bootCode(partition, from: medium)
+        guard code.count == Int(partition.bootSize), partition.bootSize > 0 else {
+            throw EmulationError.configuration("Could not read \(partition.bootSize) bytes of boot code from p\(partition.index)")
+        }
+        let ram = machine.bus.ramPointer, ramSize = machine.bus.ramSize
+        // The firmware's own memory sits at the top of RAM; put the handler, the stack and
+        // the argument string there, where the loader's segments cannot reach them.
+        guard ramSize >= 32 * 1024 * 1024 else {
+            throw EmulationError.configuration("Direct boot needs at least 32 MiB of RAM")
+        }
+        let handler = UInt32(ramSize - 0x8000)
+        let client = OpenFirmwareClient(machine: machine, handlerAddress: handler,
+                                        stackPointer: UInt32(ramSize - 0x1_0000),
+                                        argumentsAddress: handler + 0x40, arguments: arguments)
+        client.log = log
+
+        var segments: [String] = []
+        var entry = partition.bootEntry
+        let image = MachOImage(code)
+        switch mode {
+        case .flat:
+            guard Int(partition.bootLoad) + code.count <= ramSize else {
+                throw EmulationError.configuration("Boot code does not fit in RAM at \(hex(partition.bootLoad))")
+            }
+            code.withUnsafeBytes { memcpy(ram + Int(partition.bootLoad), $0.baseAddress!, code.count) }
+            segments.append("flat \(code.count) bytes at \(hex(partition.bootLoad))")
+        case .machO:
+            guard let image else {
+                throw EmulationError.configuration("p\(partition.index)'s boot code is not a PowerPC Mach-O executable")
+            }
+            for segment in image.segments where segment.size > 0 {
+                guard Int(segment.address) + Int(segment.size) <= ramSize else {
+                    throw EmulationError.configuration("Segment \(segment.name) does not fit in RAM at \(hex(segment.address))")
+                }
+                memset(ram + Int(segment.address), 0, Int(segment.size))
+                let count = min(Int(segment.fileSize), max(0, code.count - Int(segment.offset)))
+                if count > 0 {
+                    code.withUnsafeBytes { memcpy(ram + Int(segment.address), $0.baseAddress! + Int(segment.offset), count) }
+                }
+                segments.append("\(segment.name) \(count) bytes at \(hex(segment.address)) of \(hex(segment.size))")
+            }
+            guard let machOEntry = image.entry else {
+                throw EmulationError.configuration("p\(partition.index)'s Mach-O has no LC_UNIXTHREAD entry point")
+            }
+            entry = machOEntry
+        }
+
+        // The argument string the client is handed, then the handler's own word: an illegal
+        // instruction, so that reaching it any other way than through the host call is loud.
+        let text = [UInt8](arguments.utf8) + [0]
+        text.withUnsafeBytes { memcpy(ram + Int(client.argumentsAddress), $0.baseAddress!, text.count) }
+        for k in 0..<4 { ram[Int(handler) + k] = 0 }
+
+        let cpu = machine.cpu
+        cpu.hostCallAddress = handler
+        cpu.hostCall = { [unowned client] in client.handle($0) }
+        cpu.msr = 0                       // real mode, interrupts off: the firmware's own state
+        cpu.pc = entry
+        cpu.lr = handler                  // a client that returns lands in the handler
+        cpu.gpr[1] = client.stackPointer
+        cpu.gpr[3] = 0
+        cpu.gpr[4] = 0
+        cpu.gpr[5] = handler
+        cpu.gpr[6] = arguments.isEmpty ? 0 : client.argumentsAddress
+        cpu.gpr[7] = UInt32(arguments.utf8.count)
+        return (client, Loaded(partition: partition, mode: mode, entry: entry, bytes: code.count, segments: segments))
+    }
+
+    /// One client interface call: the argument array is at r3, the result goes in r3.
+    func handle(_ cpu: PowerPC750) {
+        let array = cpu.gpr[3]
+        guard let namePointer = word(array), let name = string(at: namePointer) else {
+            log?("CI call with unreadable argument array at \(hex(array))")
+            cpu.gpr[3] = UInt32(bitPattern: -1)
+            return
+        }
+        let count = Int(word(array + 4) ?? 0), returns = Int(word(array + 8) ?? 0)
+        var args: [UInt32] = []
+        for k in 0..<min(count, 16) { args.append(word(array + 12 + UInt32(k * 4)) ?? 0) }
+        calls[name, default: 0] += 1
+
+        var results: [UInt32] = []
+        var failed = false
+        switch name {
+        case "write":
+            // ihandle, address, length: the console the loader prints through.
+            let length = Int(args.count > 2 ? args[2] : 0)
+            var text: [UInt8] = []
+            for k in 0..<min(length, 4096) {
+                guard let byte = machine.bus.memoryPointer((args[1] &+ UInt32(k)), 1) else { break }
+                text.append(byte.pointee)
+            }
+            consoleOutput += text
+            if consoleOutput.count > 1 << 16 { consoleOutput.removeFirst(1 << 15) }
+            log?("write \(length): " + String(asciiOf: text))
+            results = [UInt32(text.count)]
+        case "read":
+            results = [0]                              // nothing is typed at the console
+        case "milliseconds":
+            let perMillisecond = UInt64(max(1, machine.cuda.instructionsPerSecond / 1000))
+            results = [UInt32(truncatingIfNeeded: cpu.elapsedCycles / perMillisecond)]
+        case "claim":
+            // virtual address, size, alignment. Alignment 0 means "exactly there".
+            let size = args.count > 1 ? args[1] : 0
+            if args.count > 2 && args[2] != 0 {
+                let alignment = max(args[2], 4)
+                claimNext = (claimNext &- size) & ~(alignment &- 1)
+                results = [claimNext]
+            } else {
+                results = [args.first ?? 0]
+            }
+            log?("claim \(hex(args.first ?? 0)) size \(hex(size)) align \(hex(args.count > 2 ? args[2] : 0)) -> \(hex(results[0]))")
+        case "release":
+            results = []
+        case "quiesce":
+            results = []
+            log?("quiesce")
+        case "exit", "boot":
+            exited = true
+            log?(name)
+            machine.cuda.onPowerDown?()
+            results = []
+        case "interpret" where pretendsInterpret:
+            // BEIGEBOX_OF_PRETEND_INTERPRET: answer the Forth with "it ran, without error"
+            // (the catch result) while running nothing at all. A measurement aid, so that a
+            // run shows what the loader asks for after each snippet; it is not an
+            // implementation of anything and the text is still recorded as unimplemented.
+            interpreted.append(string(at: args.first ?? 0) ?? "")
+            unimplemented[name, default: 0] += 1
+            log?("interpret \"\(interpreted.last ?? "")\" — pretended, nothing run")
+            results = [UInt32](repeating: 0, count: returns)
+        default:
+            failed = true
+            unimplemented[name, default: 0] += 1
+        }
+        if failed {
+            // `interpret` carries Forth text (IEEE 1275 6.3.2.5): keep it, because what a
+            // Forth engine in the emulator would have to run is exactly this list.
+            if name == "interpret", let text = string(at: args.first ?? 0) {
+                interpreted.append(text)
+                log?("interpret \"\(text)\" — not implemented")
+            } else {
+                log?("\(name)(\(args.map { hex($0) }.joined(separator: ", "))) — not implemented")
+            }
+        } else if name != "write" && name != "claim" && name != "milliseconds" {
+            log?("\(name)(\(args.map { hex($0) }.joined(separator: ", "))) -> \(results.map { hex($0) }.joined(separator: ", "))")
+        }
+        // The return values go after the arguments, as many as the caller made room for.
+        for (k, value) in results.prefix(returns).enumerated() {
+            try? machine.bus.write(array + 12 + UInt32((count + k) * 4), value: value)
+        }
+        cpu.gpr[3] = failed ? UInt32(bitPattern: -1) : 0
+    }
+
+    private func word(_ address: UInt32) -> UInt32? {
+        try? machine.bus.read(address)
+    }
+
+    /// The null-terminated string at a guest address, at most 256 bytes.
+    private func string(at address: UInt32) -> String? {
+        var bytes: [UInt8] = []
+        for k in 0..<256 {
+            guard let pointer = machine.bus.memoryPointer(address &+ UInt32(k), 1) else { return nil }
+            let byte = pointer.pointee
+            if byte == 0 { break }
+            bytes.append(byte)
+        }
+        guard !bytes.isEmpty else { return nil }
+        return String(asciiOf: bytes)
+    }
+}

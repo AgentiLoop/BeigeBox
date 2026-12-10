@@ -1,0 +1,165 @@
+import Foundation
+import XCTest
+@testable import BeigeBoxCore
+
+/// The host's partition boot and client interface (ApplePartitionMap, MachOImage,
+/// OpenFirmwareClient), on a medium the test writes itself: an Apple partition map with one
+/// Apple_Rhapsody_Loader partition whose boot code is a small PowerPC Mach-O.
+final class DirectBootTests: XCTestCase {
+    private static let load: UInt32 = 0x0060_0000
+    private static let machOEntry: UInt32 = 0x0060_0040
+    private static let flatEntry: UInt32 = 0x0060_0010
+    private static let bootSize = 0x200
+
+    private func be32(_ value: UInt32) -> [UInt8] {
+        [UInt8(value >> 24), UInt8(value >> 16 & 0xFF), UInt8(value >> 8 & 0xFF), UInt8(value & 0xFF)]
+    }
+
+    private func field(_ text: String, _ length: Int) -> [UInt8] {
+        var bytes = [UInt8](text.utf8.prefix(length - 1))
+        bytes += [UInt8](repeating: 0, count: length - bytes.count)
+        return bytes
+    }
+
+    /// NeXTSTEP/Rhapsody loader.h: mach_header, one LC_SEGMENT, one LC_UNIXTHREAD.
+    private func machO() -> [UInt8] {
+        var bytes = be32(0xFEED_FACE) + be32(18) + be32(0) + be32(2) + be32(2) + be32(56 + 24) + be32(0)
+        bytes += be32(1) + be32(56) + field("__TEXT", 16)
+        bytes += be32(Self.load) + be32(0x1000) + be32(0) + be32(UInt32(Self.bootSize))
+        bytes += be32(7) + be32(5) + be32(0) + be32(0)
+        bytes += be32(5) + be32(24) + be32(1) + be32(40) + be32(Self.machOEntry) + be32(0)
+        bytes += [UInt8](repeating: 0xA5, count: Self.bootSize - bytes.count)
+        return bytes
+    }
+
+    /// 4 blocks of header, then the boot code: block 0 'ER', block 1 the partition entry.
+    private func medium() throws -> (URL, [UInt8]) {
+        let code = machO()
+        var image = [UInt8](repeating: 0, count: 4 * 512 + code.count)
+        image[0] = 0x45; image[1] = 0x52                                    // 'ER'
+        image[2] = 0x02; image[3] = 0x00                                    // 512-byte blocks
+        var entry: [UInt8] = [0x50, 0x4D, 0, 0]                             // 'PM'
+        entry += be32(1)                                                     // pmMapBlkCnt
+        entry += be32(4) + be32(8)                                           // start, blocks
+        entry += field("SecondaryLoader", 32) + field("Apple_Rhapsody_Loader", 32)
+        entry += be32(0) + be32(0)                                           // pmLgDataStart, pmDataCnt
+        entry += be32(0x7F)                                                  // pmPartStatus
+        entry += be32(0) + be32(UInt32(Self.bootSize)) + be32(Self.load) + be32(0)
+        entry += be32(Self.flatEntry) + be32(0) + be32(0)
+        entry += field("powerpc", 16)
+        image.replaceSubrange(512..<(512 + entry.count), with: entry)
+        image.replaceSubrange((4 * 512)..<(4 * 512 + code.count), with: code)
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("direct-boot-\(UUID()).img")
+        try Data(image).write(to: url)
+        return (url, code)
+    }
+
+    private func machine() throws -> Machine {
+        try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 64 << 20)
+    }
+
+    func testPartitionMapAndMachOAreRead() throws {
+        let (url, code) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let map = try ApplePartitionMap(image: try BlockImage(url: url, readOnly: true))
+        XCTAssertEqual(map.entries.count, 1)
+        let partition = try XCTUnwrap(map.first(type: "Apple_Rhapsody_Loader"))
+        XCTAssertEqual(partition.name, "SecondaryLoader")
+        XCTAssertEqual(partition.start, 4)
+        XCTAssertEqual(partition.bootSize, UInt32(Self.bootSize))
+        XCTAssertEqual(partition.bootLoad, Self.load)
+        XCTAssertEqual(partition.bootEntry, Self.flatEntry)
+        XCTAssertEqual(partition.processor, "powerpc")
+        XCTAssertEqual(map.bootCode(partition, from: try BlockImage(url: url, readOnly: true)), code)
+
+        let image = try XCTUnwrap(MachOImage(code))
+        XCTAssertEqual(image.entry, Self.machOEntry)
+        XCTAssertEqual(image.segments.count, 1)
+        XCTAssertEqual(image.segments[0].name, "__TEXT")
+        XCTAssertEqual(image.segments[0].address, Self.load)
+    }
+
+    func testFlatBootPlacesCodeAndEntersAtPartitionEntry() throws {
+        let (url, code) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, loaded) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat, arguments: "-v")
+        XCTAssertEqual(loaded.entry, Self.flatEntry)
+        XCTAssertEqual(loaded.bytes, code.count)
+        let cpu = machine.cpu
+        XCTAssertEqual(cpu.pc, Self.flatEntry)
+        XCTAssertEqual(cpu.msr, 0)
+        XCTAssertEqual(cpu.gpr[5], client.handlerAddress)
+        XCTAssertEqual(cpu.gpr[1], client.stackPointer)
+        XCTAssertEqual(cpu.gpr[7], 2)
+        XCTAssertEqual(try machine.bus.read(Self.load), 0xFEED_FACE)
+        XCTAssertEqual(try machine.bus.read(client.argumentsAddress), 0x2D76_0000) // "-v\0\0"
+    }
+
+    func testMachOBootEntersAtThreadState() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (_, loaded) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .machO)
+        XCTAssertEqual(loaded.entry, Self.machOEntry)
+        XCTAssertEqual(machine.cpu.pc, Self.machOEntry)
+        XCTAssertEqual(try machine.bus.read(Self.load), 0xFEED_FACE)
+    }
+
+    /// A client interface call: the handler's address is one instruction, and reaching it
+    /// does the service and returns to the link register.
+    func testClientInterfaceCallReturnsToLinkRegister() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let cpu = machine.cpu
+        // An argument array in low memory: the service name, no arguments, one return value.
+        let array: UInt32 = 0x1000, name: UInt32 = 0x1100
+        for (k, byte) in Array("milliseconds".utf8).enumerated() {
+            try machine.bus.write(name + UInt32(k), width: 1, value: UInt32(byte))
+        }
+        try machine.bus.write(name + 12, width: 1, value: 0)
+        try machine.bus.write(array, value: name)
+        try machine.bus.write(array + 4, value: 0)
+        try machine.bus.write(array + 8, value: 1)
+        try machine.bus.write(array + 12, value: 0xDEAD_BEEF)
+        cpu.gpr[3] = array
+        cpu.lr = 0x2000
+        cpu.pc = client.handlerAddress
+        try machine.run(1)
+        XCTAssertEqual(cpu.pc, 0x2000)
+        XCTAssertEqual(cpu.gpr[3], 0)
+        XCTAssertEqual(client.calls["milliseconds"], 1)
+        XCTAssertNotEqual(try machine.bus.read(array + 12), 0xDEAD_BEEF)
+
+        // An unimplemented service is reported as a failed call and counted by name.
+        for (k, byte) in Array("getprop".utf8 + [0]).enumerated() {
+            try machine.bus.write(name + UInt32(k), width: 1, value: UInt32(byte))
+        }
+        cpu.gpr[3] = array
+        cpu.pc = client.handlerAddress
+        try machine.run(1)
+        XCTAssertEqual(cpu.gpr[3], UInt32(bitPattern: -1))
+        XCTAssertEqual(client.unimplemented["getprop"], 1)
+    }
+
+    /// The real Rhapsody DR2 CD, when it is in the working copy: the figures
+    /// docs/RhapsodyDR2Boot.md was written from.
+    func testRhapsodyDR2MediumIfPresent() throws {
+        let path = "cds/rhapsody_dr2_ppc-desktop-fixed.iso"
+        guard FileManager.default.fileExists(atPath: path) else { throw XCTSkip("Requires \(path)") }
+        let medium = try BlockImage(url: URL(fileURLWithPath: path), readOnly: true)
+        let map = try ApplePartitionMap(image: medium)
+        XCTAssertEqual(map.entries.count, 11)
+        let partition = try XCTUnwrap(map.first(type: "Apple_Rhapsody_Loader"))
+        XCTAssertEqual(partition.index, 9)
+        XCTAssertEqual(partition.start, 295_876)
+        XCTAssertEqual(partition.bootSize, 282_624)
+        XCTAssertEqual(partition.bootLoad, 0x0050_0000)
+        XCTAssertEqual(partition.bootEntry, 0x0050_2738)
+        let image = try XCTUnwrap(MachOImage(map.bootCode(partition, from: medium)))
+        XCTAssertEqual(image.entry, 0x0050_9708)
+        XCTAssertEqual(image.segments.map(\.name), ["__PAGEZERO", "__TEXT", "__DATA", "__LINKEDIT"])
+    }
+}

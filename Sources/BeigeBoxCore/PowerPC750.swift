@@ -127,6 +127,13 @@ public final class PowerPC750 {
     public var exceptionHook: ((UInt32, UInt32, UInt32) -> Void)?
     /// When set, illegal/unimplemented instructions stop instead of raising a program exception.
     public var stopOnIllegal = false
+    /// A host call at one guest address: reaching `hostCallAddress` runs `hostCall` on the
+    /// host and returns to the link register, which is how the Open Firmware client interface
+    /// is entered (OpenFirmwareClient). The default address is 1 — never word-aligned, so no
+    /// pc the interpreter accepts can equal it. Compiled blocks stand aside while a host call
+    /// is installed (Machine.run), because a block would run straight through the address.
+    public var hostCallAddress: UInt32 = 1
+    public var hostCall: ((PowerPC750) -> Void)?
     public var softwareDrawing = false
     public internal(set) var softwareDrawingPatches = 0
 
@@ -237,6 +244,13 @@ public final class PowerPC750 {
             if decrementerPending { decrementerPending = false; deliver(0x900, srr1Bits: 0, returnPC: pc); return 0 }
         }
         guard msr & Self.msrLE == 0 else { throw stop(0, "Little-endian mode is not implemented") }
+        if pc == hostCallAddress, let call = hostCall {
+            // The call takes the place of one instruction and returns where a blr would.
+            call(self)
+            pc = lr
+            retired &+= 1
+            return 0
+        }
         let start = pc
         do {
             let instruction = try fetch(pc)

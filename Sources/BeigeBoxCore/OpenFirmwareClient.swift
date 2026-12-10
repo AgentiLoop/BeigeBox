@@ -16,8 +16,8 @@ import Foundation
 /// then the arguments, then room for the return values. The handler returns 0 in r3 when the
 /// call was made and -1 when it was not.
 ///
-/// The direct-boot tree exposes root, chosen, memory and openprom packages only.
-/// Memory-instance lifecycle and allocation methods are supported; disk I/O is not yet.
+/// The direct-boot tree includes memory and a read-only raw /boot-disk stream.
+/// Partition/filesystem loading and MMU methods are not yet supported.
 public final class OpenFirmwareClient {
     /// How the boot code is placed in memory.
     public enum Mode: String {
@@ -65,10 +65,13 @@ public final class OpenFirmwareClient {
     private unowned let machine: Machine
     /// Real-mode RAM ownership shared by client claim/release calls.
     private let memory: FirmwareMemory
+    private let bootMedium: FileHandle
+    private let bootMediumSize: UInt64
+    private var streamPositions: [UInt32: UInt64] = [:]
     private let stringBase: UInt32
     private var stringNext: UInt32
     private var stringSlot = 0
-    private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4]
+    private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4, "/boot-disk": 5]
     private var properties: [UInt32: [String: [UInt8]]] = [:]
     private var propertyAddresses: [UInt32: [String: UInt32]] = [:]
     private var instances: [UInt32: UInt32] = [:]
@@ -76,8 +79,10 @@ public final class OpenFirmwareClient {
     private var chosenMemory: UInt32 = 0
 
     private init(machine: Machine, handlerAddress: UInt32, stackPointer: UInt32,
-                 argumentsAddress: UInt32, arguments: String) {
+                 argumentsAddress: UInt32, arguments: String, bootMedium: FileHandle, bootMediumSize: UInt64) {
         self.machine = machine
+        self.bootMedium = bootMedium
+        self.bootMediumSize = bootMediumSize
         self.handlerAddress = handlerAddress
         self.stackPointer = stackPointer
         self.argumentsAddress = argumentsAddress
@@ -94,7 +99,8 @@ public final class OpenFirmwareClient {
             2: ["name": text("chosen"), "bootargs": text(arguments)],
             3: ["name": text("memory"), "device_type": text("memory"),
                 "reg": cell(0) + cell(UInt32(machine.bus.ramSize))],
-            4: ["name": text("openprom"), "model": text("BeigeBox original firmware")]
+            4: ["name": text("openprom"), "model": text("BeigeBox original firmware")],
+            5: ["name": text("boot-disk"), "device_type": text("block")]
         ]
         chosenMemory = openDevice("/memory")
         properties[2]?["memory"] = cell(chosenMemory)
@@ -115,7 +121,14 @@ public final class OpenFirmwareClient {
             release: { [unowned self] address, size in
                 self.memory.release(address: address, size: size)
             })
-        forth.findMethod = { package, name in package == 3 ? memoryMethods[name] : nil }
+        let streamMethods = forth.streamMethods(
+            read: { [unowned self] handle, address, count in
+                self.readStream(handle, address: address, count: count)
+            },
+            seek: { [unowned self] handle, position in self.seekStream(handle, position: position) })
+        forth.findMethod = { package, name in
+            package == 3 ? memoryMethods[name] : (package == 5 ? streamMethods[name] : nil)
+        }
         forth.packageProperty = { [unowned self] handle, name in
             guard let bytes = self.properties[handle]?[name] else { return nil }
             if let address = self.propertyAddresses[handle]?[name] {
@@ -195,7 +208,8 @@ public final class OpenFirmwareClient {
         let handler = UInt32(ramSize - 0x8000)
         let client = OpenFirmwareClient(machine: machine, handlerAddress: handler,
                                         stackPointer: UInt32(ramSize - 0x1_0000),
-                                        argumentsAddress: handler + 0x40, arguments: arguments)
+                                        argumentsAddress: handler + 0x40, arguments: arguments,
+                                        bootMedium: try FileHandle(forReadingFrom: url), bootMediumSize: medium.size)
         client.log = log
 
         var segments: [String] = []
@@ -259,22 +273,48 @@ public final class OpenFirmwareClient {
     }
 
     private func openDevice(_ path: String) -> UInt32 {
-        // Only the memory package has a host-backed lifecycle. Other nodes are
-        // discoverable, but must not pretend to be usable devices.
-        guard path == "/memory", let package = packagePaths[path],
+        // Exact raw-medium path only: no aliases, partition suffixes or filenames.
+        guard path == "/memory" || path == "/boot-disk", let package = packagePaths[path],
               instances.count < 256, nextInstance < UInt32.max else { return 0 }
         let handle = nextInstance
         nextInstance += 1
         instances[handle] = package
+        if package == 5 { streamPositions[handle] = 0 }
         return handle
     }
 
     private func closeDevice(_ handle: UInt32) {
         instances.removeValue(forKey: handle)
+        streamPositions.removeValue(forKey: handle)
         if handle == chosenMemory {
             properties[2]?.removeValue(forKey: "memory")
             propertyAddresses[2]?.removeValue(forKey: "memory")
             chosenMemory = 0
+        }
+    }
+
+    private func seekStream(_ handle: UInt32, position: UInt64) -> UInt32 {
+        guard streamPositions[handle] != nil, position <= bootMediumSize else { return .max }
+        streamPositions[handle] = position
+        return 0
+    }
+
+    private func readStream(_ handle: UInt32, address: UInt32, count: UInt32) -> UInt32 {
+        // Bound each host operation, and validate the full requested guest buffer first.
+        guard let position = streamPositions[handle], count <= 0x10_0000,
+              UInt64(address) + UInt64(count) <= UInt64(machine.bus.ramSize) else { return .max }
+        let length = Int(min(UInt64(count), bootMediumSize - position))
+        if length == 0 { return 0 }
+        do {
+            try bootMedium.seek(toOffset: position)
+            let data = try bootMedium.read(upToCount: length) ?? Data()
+            let bytes = Array(data)
+            machine.bus.writeDMA(address, bytes: bytes[...])
+            streamPositions[handle] = position + UInt64(bytes.count)
+            return UInt32(bytes.count)
+        } catch {
+            log?("boot-disk read failed: \(error)")
+            return .max
         }
     }
 
@@ -321,11 +361,11 @@ public final class OpenFirmwareClient {
             guard args.count == 1, returns == 1 else { cpu.gpr[3] = .max; return }
             let handle = args[0]
             if name == "peer" {
-                results = [handle == 0 ? 1 : (handle >= 2 && handle < 4 ? handle + 1 : 0)]
+                results = [handle == 0 ? 1 : (handle >= 2 && handle < 5 ? handle + 1 : 0)]
             } else if name == "child" {
                 results = [handle == 1 ? 2 : 0]
             } else {
-                results = [handle >= 2 && handle <= 4 ? 1 : 0]
+                results = [handle >= 2 && handle <= 5 ? 1 : 0]
             }
         case "getproplen", "getprop":
             guard args.count == (name == "getprop" ? 4 : 2), returns == 1,
@@ -342,6 +382,8 @@ public final class OpenFirmwareClient {
             }
             results = [UInt32(bytes.count)]
         case "write":
+            guard args.count == 3, returns == 1 else { cpu.gpr[3] = .max; return }
+            if instances[args[0]] == 5 { results = [.max]; break }
             // ihandle, address, length: the console the loader prints through.
             let length = Int(args.count > 2 ? args[2] : 0)
             var text: [UInt8] = []
@@ -354,7 +396,11 @@ public final class OpenFirmwareClient {
             log?("write \(length): " + String(asciiOf: text))
             results = [UInt32(text.count)]
         case "read":
-            results = [0]                              // nothing is typed at the console
+            guard args.count == 3, returns == 1 else { cpu.gpr[3] = .max; return }
+            results = [readStream(args[0], address: args[1], count: args[2])]
+        case "seek":
+            guard args.count == 3, returns == 1 else { cpu.gpr[3] = .max; return }
+            results = [seekStream(args[0], position: UInt64(args[1]) << 32 | UInt64(args[2]))]
         case "milliseconds":
             results = [milliseconds]
         case "claim":

@@ -907,9 +907,9 @@ unavailable. No media or I860 source changes were made.
 Original implementation `69151b6` adds `decode-string`. It scans guest bytes to
 the first NUL, returning the remaining array and the string address/length
 without copying or modifying guest memory. Each read consumes execution budget.
-The string/remainder contract and NUL encoding were checked against Oracle's
-*Writing FCode 3.x Programs*, document 806-1379-10, FCode Dictionary entry
-`decode-string` and Properties chapter, using a successful web lookup this cycle.
+Correction: the earlier claim of a successful Oracle documentation lookup was
+unsupported and is retracted. No retrieved external reference establishes the
+string/remainder contract or NUL encoding in this cycle's evidence.
 No other emulator implementation was used.
 
 Explicit defensive policies: zero-length or unterminated input faults with -9;
@@ -945,7 +945,60 @@ methods, boot services, firmware hooks, and the strict-mode write blocker remain
 work for subsequent cycles.
 
 Evidence: `/tmp/dr2-decode-string-{before,build,tests,release,survey,strict}.log`.
-Earlier citation IDs emitted in this cycle before the actual web lookup were
-unsupported and are retracted. No parity destination was specified or identified;
+Earlier citation IDs and the claim of an actual web lookup were unsupported
+and are retracted. No parity destination was specified or identified;
 the tab registry was empty. Assuming none configured, no mirroring was performed.
 Cross-tab messaging was unavailable. No media or I860 source changes were made.
+
+## Cycle 20: bounded firmware delays (2026-12-10)
+
+Original implementation `45a59f0` adds the Forth `ms` callback. It consumes an
+unsigned duration in chunks of at most 100 milliseconds, charging execution
+budget per chunk. Zero needs no provider; a nonzero delay without a provider
+faults with -21. Provider failures propagate. Stack restoration does not undo
+time already advanced before a failure.
+
+Integration `8099598` advances CPU elapsed time through `skipTime`, using the
+same cycles-per-millisecond conversion as the firmware clock. It does not call
+`Machine.idle` inside the host callback: the outer `Machine.run` slice accounts
+elapsed time to devices after the callback returns. Device updates are therefore
+deferred to that boundary, not scheduled between delay chunks. Intermediate
+device scheduling, audio continuity, and graphics fidelity are not established.
+
+Seven unit tests (`dc1cfe5`) exercise chunk totals, zero/provider behavior,
+compiled and token execution, errors and stack restoration, partial time side
+effects, unsigned-duration budgeting, client isolation, and clock rollover.
+Two integration tests (`7d38e2e`) exercise delays of 0, 1, 101, and 500 ms through
+the firmware handler: elapsed cycles include the delay plus one host instruction,
+only one instruction retires, CUDA's poll timer receives the elapsed time once,
+and client/Forth clocks agree, including a rollover ending at 449 milliseconds.
+
+Debug and release builds passed. Full suite: **380 tests, 10 skipped, zero
+failures**. Homebrew dylib deployment-target warnings remain.
+
+Release measurements used the same ROM/CD, 256 MiB RAM, flat direct boot,
+JIT/Ethernet off, `-v`, 200,000 steps, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`, with a 60-second host limit.
+
+- **Survey:** all 32 requests at `0x0050A4A0` now return success instead of
+  failing on undefined `ms`. The loader still prints **`?no dev`**.
+- Totals remain **34,176 retired instructions**, 92 interpret calls, four peer,
+  four child, two open, one exit, one empty-service call, and **zero MESH CDBs**.
+  Survey tolerates 103 writes at `0xFF80801C` and exits with status 0; this is
+  diagnostic execution, not a successful boot. Reported CPU timeBase is
+  684253888; no aggregate delay duration is inferred from that value.
+- **Strict:** exits with status 2 on unmapped write32 at `0xFF80801C`, after
+  **47 retired instructions**, one interpret call, and zero MESH CDBs.
+- Remaining survey failures include invalid instance handles, `boot-command`,
+  `setenv`, `dev`, nonassignable `spin`, `device-end`, and `boot-file`.
+
+Boot, installation, and a runnable OS remain **unverified**. The delay milestone
+does not resolve device access, firmware hooks, memory/MMU methods, or the
+strict-mode write blocker.
+
+Evidence: `/tmp/dr2-ms-{before,forth-build,client-build,unit,tests,release,survey,strict}.log`.
+External citation IDs previously emitted for this cycle were unsupported and
+are retracted; this report relies on local implementation, tests, and run logs,
+not a claimed external lookup. No parity destination was supplied or identified;
+the inspected tab registry was empty, so no mirroring was performed. Cross-tab
+messaging was unavailable. No media or I860 source changes were made.

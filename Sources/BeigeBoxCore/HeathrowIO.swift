@@ -150,6 +150,11 @@ extension Heathrow: PCIMemoryTarget {
             return UInt32(scc.read((local & 2 != 0 ? 0x20 : 0) | (local & 4 != 0 ? 0x10 : 0)))
         case 0x11000..<0x11800:
             return ethernet.read(offset: offset - 0x11000, width: width)
+        case 0x15010 where width == 1:
+            // SWIM3's timer expires instead of retaining its reload value forever.
+            let value = scratch[offset, default: 0] >> 24
+            scratch[offset] = (value > 0 ? value - 1 : 0) << 24
+            return value
         case 0x10000..<0x14000, 0x15000..<0x16000:
             // MESH SCSI, BMAC Ethernet, SWIM3 floppy and the parts of the ESCC block
             // outside the modeled channel registers are not yet modeled: they read back

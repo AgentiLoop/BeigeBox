@@ -73,7 +73,7 @@ final class DR2KernelTraceTests: XCTestCase {
         }
         let console = String(decoding: client.consoleOutput, as: UTF8.self)
         XCTAssertTrue(handoff, "Loader handoff message not reached within 200 million steps")
-        XCTAssertTrue(console.contains("DeviceTree base=0x0029B1FC, length=2364 bytes"))
+        XCTAssertTrue(console.contains("DeviceTree base=0x0029B1FC, length=2356 bytes"))
         XCTAssertFalse(console.contains("Device Tree too big!"))
         XCTAssertFalse(console.contains("LoaderLongJmp"))
         XCTAssertEqual(client.calls["nextprop"], 63)

@@ -164,7 +164,9 @@ public final class OpenFirmwareClient {
                  "reg": cell(0x1_6000) + cell(0x2000) + cell(0), "interrupts": cell(18), "AAPL,interrupts": cell(18),
                  "AAPL,address": cell(Self.platformIOBase + 0x1_6000)],
             12: ["name": text("ide"), "device_type": text("ide"),
-                 "reg": cell(0x2_0000) + cell(0x1000) + cell(0x2_1000) + cell(0x1000) + cell(0) + cell(0),
+                 // Two (offset, size) pairs, one per channel: a third, zero-sized pair
+                 // made the kernel's bus reject the node ("couldn't get physical range").
+                 "reg": cell(0x2_0000) + cell(0x1000) + cell(0x2_1000) + cell(0x1000),
                  "interrupts": cell(13) + cell(14),
                  "AAPL,interrupts": cell(13) + cell(14),
                  "AAPL,address": cell(Self.platformIOBase + 0x2_0000) + cell(Self.platformIOBase + 0x2_1000)]

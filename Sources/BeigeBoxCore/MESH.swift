@@ -287,8 +287,11 @@ public final class MESH {
         case 0x6: transfer(.dataIn, useDMA: useDMA, atn: attention)
         case 0x4: transfer(.status, useDMA: useDMA, atn: attention)
         case 0x8: transfer(.messageIn, useDMA: useDMA, atn: attention)
-        case 0x9: // BUSFREE
-            if target == nil { busFree(); done() } else { raiseException(0x02) }
+        case 0x9: // BUSFREE: release the bus whether or not a target is connected.
+            // The driver uses it both to finish a transaction and to drop a target it
+            // only wanted to probe (its scan is ARBITRATE, DISRESEL, SELECT+ATN,
+            // ENBRESEL, BUSFREE), so this is not a phase mismatch.
+            busFree(); done()
         case 0xA, 0xB, 0xC, 0xD: done()
         case 0xE: // RESETMESH
             fifo = []; count = 0; exception = 0; error = 0; interrupt = 0; busFree(); done()

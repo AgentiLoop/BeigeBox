@@ -2167,3 +2167,50 @@ OS boot, installation and running remain unverified. No external implementation
 was copied or external specification verification performed. Registry `{}`
 supplied no parity destinations; assumed none configured, so no mirroring
 was performed.
+
+## Cycle 43: MESH register cells and base-relative addresses (2026-12-10)
+
+Commit `87aab48` adds two local-media regressions: a synthetic MESH node with
+only `name=mesh`, and the same node with a 12-byte `reg` payload containing
+big-endian sentinel cells **0x45000, 0x56000, 0x67000**. These are diagnostic
+values, not proposed physical addresses or a complete hardware `reg` schema.
+Production firmware, mappings and guest media remain unchanged.
+
+The observations are captured in
+`Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:244–267,378–384,441–455`:
+
+- A present MESH node without `reg` passes the name search, but the property
+  lookup at **0x1A87F4** returns **0xFFFFFFFF** at **0x1A87F8** and still
+  produces `panic: Uhmmm.. I can't get this machine's scsi internal offset\n`.
+- With `reg`, that lookup succeeds. The exploratory trace loads its first
+  cell at **0x1A8804** (instruction **0x80690000**). The caller receives
+  **0x45000** at **0x1A80A8**, adds the selected I/O base, and stores
+  **0x12385000** at **0x25AAA4** for the sentinel base **0x12340000**.
+- The kernel searches **name=mesh** again at **0x1A887C** and requests `reg`
+  on the same serialized node at **0x1A889C**. The trace loads the third cell
+  at **0x1A88AC** (instruction **0x80690008**). The caller receives **0x67000**
+  at **0x1A80B8**, adds the base, and stores **0x123A7000** at **0x25AAA8**.
+- Both successful property lookups return 1; the regression checks their
+  lengths and every payload byte, both offsets, both sums and both stored
+  words. The next search is **name=53c94** at **0x1A8924**, where the final
+  regression stops before executing the search.
+
+The successful payload case has no captured panic, CPU exception or recursive
+console dispatch. The missing-property case stops at the second recursive
+console-dispatch entry. Temporary per-instruction prints were removed; the
+retained tail remains bounded to 32 entries (lines 241–243,365–384).
+
+Debug/release builds pass. Full local-media suite: **460 tests, 10 skipped,
+zero failures**, including both new MESH cases. Evidence:
+`/tmp/dr2-cycle43-final-build.log`, `/tmp/dr2-cycle43-release.log`, and
+`/tmp/dr2-cycle43-full-tests.log`. Exploration is retained in
+`/tmp/dr2-cycle43-trace.log`; the successful payload initially exposed the
+old panic/stop expectations, which were replaced with the measured assertions.
+The host gettext deployment-target warning remains nonfatal.
+
+Next follow `53c94` discovery and establish actual hardware bases before
+choosing production properties. Functional SCSI, OS boot, installation and
+running remain unverified; the original production kernel-entry mapping fault
+is unresolved. No external implementation was copied or external specification
+verification performed. Registry `{}` supplies no parity destinations; assumed
+none configured, so no mirroring was performed.

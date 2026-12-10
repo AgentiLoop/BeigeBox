@@ -357,7 +357,7 @@ final class DirectBootTests: XCTestCase {
         let result = try interpret("boot-file", returns: 3, machine: machine, client: client)
         XCTAssertEqual(result[0], 0)
         XCTAssertEqual(String(decoding: machine.bus.ram[Int(result[2])..<Int(result[2] + result[1])], as: UTF8.self),
-                       "/boot-disk:a,")
+                       "/boot-disk:a,mach_kernel")
         // DR2 strips the suffix and opens the whole disk; direct firmware partition
         // streams remain decimal and must not inherit the loader's addressing rules.
         let raw = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]

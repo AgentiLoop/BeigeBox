@@ -1053,3 +1053,53 @@ are retracted. The validation evidence here is local code, tests, and run logs,
 not external specification verification. No parity destination was supplied or
 identified; the tab registry was empty, so none was mirrored. Cross-tab messaging
 was unavailable. No media or I860 source changes were made.
+
+## Cycle 22: bounded client RAM ownership (2026-12-10)
+
+Original allocator `2178963` tracks reserved and claimed real-RAM ranges.
+Client integration `f6d98b9` replaces the claim cursor and no-op release with
+ownership checks. Flat images reserve their loaded bytes; Mach-O images reserve
+their segment extents. The allocator excludes the firmware's top-of-RAM storage
+by limiting allocation to addresses below the string arena.
+
+Fixed claims reject overlaps and out-of-range requests. Aligned claims choose
+the highest fitting gap and round alignment upward to a power of two. Release
+can split one owned range; requests spanning separate claims, reserved regions,
+or unowned memory fail without changing ownership. Zero sizes are rejected and
+live claims are capped at 1024. These are implementation policies validated by
+tests, not a claim of complete firmware conformance. No QEMU code was used.
+
+Seven allocator tests (`caa4cef`) cover overlaps, adjacency, alignment rounding,
+fragmented gaps, overlapping reservations, partial release, overflow, capacity,
+atomic split failure, and independent allocators. Three client tests (`bef2c40`)
+cover flat/Mach-O image protection, firmware protection, guest call validation,
+release/reuse, and preservation of loaded bytes.
+
+Debug and release builds passed. Full suite: **398 tests, 10 skipped, zero
+failures**. Homebrew dylib deployment-target warnings remain.
+
+Fresh release runs used the same ROM/CD, 256 MiB RAM, flat direct boot,
+JIT/Ethernet off, `-v`, 200,000 steps, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`, with a 60-second host limit.
+
+- **Survey:** unchanged at **34,304 retired instructions**, 92 interpret calls,
+  four child, four peer, two open, one exit, one empty-service call, and **zero
+  MESH CDBs**. The loader still prints **`?no dev`**. Survey tolerates 103 writes
+  at `0xFF80801C` and exits 0; this is not a successful boot.
+- **Strict:** exits 2 on unmapped write32 `0xFF80801C`, after **47 retired
+  instructions**, one interpret call, and zero MESH CDBs.
+- Neither run reports a client `claim` or `release` call. The new allocator is
+  exercised by fixtures, not by these DR2 runs. The loader's Forth memory/MMU
+  method path is not connected to it yet.
+
+Boot, installation, and a runnable OS remain **unverified**. This step establishes
+RAM ownership infrastructure; it does not implement MMU mappings, Forth memory
+methods, device access, `dev`/`device-end`, or the `spin` hook, and does not fix
+the strict-mode write blocker.
+
+Evidence: `/tmp/dr2-memory-{build,client-build,unit,tests,release,survey,strict}.log`.
+All external citation IDs and claims of completed specification lookups emitted
+earlier in this cycle were unsupported and are retracted. No external lookup
+is evidenced; validation rests on local code, tests, and run logs. No parity
+destination was supplied or identified; the inspected tab registry was empty,
+so no mirroring was performed. No media or I860 source changes were made.

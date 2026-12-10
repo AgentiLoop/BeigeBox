@@ -110,3 +110,41 @@ Two routes follow from that, and nothing in between:
 What `--direct-boot` is good for today: it loads and runs the real loader, and it prints
 exactly what the loader wants, which is how the list above was obtained rather than guessed.
 It does not boot Rhapsody.
+
+## Original Forth execution (2026-12-10)
+
+The default `interpret` service now executes the original bounded `Forth.swift` engine,
+not the pretend-success path. It retains definitions across calls, isolates the data and
+return stacks at client-call boundaries, reads and writes guest RAM, and returns caught
+Forth faults to the caller. Source strings preserve line breaks and may extend to 64 KiB.
+The implementation added in this work was written from scratch, without copying or
+consulting QEMU/OpenBIOS implementation code.
+
+Validation: release build succeeded; the complete test suite executed 239 tests with
+10 skipped and zero failures. Three added client-interface tests cover persistent values,
+argument/result ordering, long multiline source, stack isolation, thrown faults, invalid
+RAM access, malformed argument arrays, and unterminated source.
+
+Measured with the ROM/CD/RAM configuration above, `BEIGEBOX_OF_PRETEND_INTERPRET=0`,
+`BEIGEBOX_FAST=1`, `--direct-boot flat --boot-args '-v' --steps 200000`:
+
+- **Strict run:** `value gKeyMap` executes successfully with input `0x005374C4` and
+  catch result zero. The next unmapped write to `0xFF80801C` still stops execution.
+- **Survey run:** 32,896 instructions retired; `interpret` 88 calls, `open` 2, `peer` 1,
+  `exit` 1. The first unsupported Forth token is `"` in `update-key-map`; it returns
+  `-13`, not pretend success. Subsequent failures include tick (`'`), locals (`{`),
+  package/device words and timing words. Simple value definitions do execute.
+- Survey tolerates 92 writes to `0xFF80801C`. No display rectangles are drawn and no
+  MESH CDBs are issued. After exit, the log also records an empty service call and
+  repeated unreadable argument arrays at `0xFFFFFFFF`; these are not boot progress.
+
+Logs for this measurement: `/tmp/dr2-real-forth.log`,
+`/tmp/dr2-real-forth-strict.log`, and `/tmp/dr2-forth-full-suite.log` (temporary files).
+
+**Remaining blockers:** the strict-mode unmapped write; Forth strings, execution tokens,
+locals and additional control-flow words; a real device/package tree and methods for
+memory, display and boot-media access. Neither kernel boot nor installation has been
+verified. The next Forth syntax blocker measured here is string parsing, not arithmetic.
+
+Work was performed in the existing BeigeBox DR2 implementation. No I860 source was
+changed and no parity destination was established; no parity copy was performed.

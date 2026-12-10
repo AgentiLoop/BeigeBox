@@ -309,7 +309,10 @@ public final class OpenFirmwareClient {
         let handle = nextInstance
         nextInstance += 1
         instances[handle] = package
-        if let stream { streams[handle] = stream }
+        if let stream {
+            streams[handle] = stream
+            log?("boot-disk open \(path) handle=\(hex(handle)) start=\(stream.start) size=\(stream.size)")
+        }
         return handle
     }
 
@@ -324,26 +327,41 @@ public final class OpenFirmwareClient {
     }
 
     private func seekStream(_ handle: UInt32, position: UInt64) -> UInt32 {
-        guard let stream = streams[handle], position <= stream.size else { return .max }
+        guard let stream = streams[handle], position <= stream.size else {
+            log?("boot-disk seek rejected handle=\(hex(handle)) position=\(position)")
+            return .max
+        }
         streams[handle]?.position = position
+        log?("boot-disk seek handle=\(hex(handle)) position=\(position) absolute=\(stream.start + position)")
         return 0
     }
 
     private func readStream(_ handle: UInt32, address: UInt32, count: UInt32) -> UInt32 {
         // Bound each host operation, and validate the full requested guest buffer first.
         guard let stream = streams[handle], count <= 0x10_0000,
-              UInt64(address) + UInt64(count) <= UInt64(machine.bus.ramSize) else { return .max }
+              UInt64(address) + UInt64(count) <= UInt64(machine.bus.ramSize) else {
+            log?("boot-disk read rejected handle=\(hex(handle)) address=\(hex(address)) requested=\(count)")
+            return .max
+        }
+        let absolute = stream.start + stream.position
         let length = Int(min(UInt64(count), stream.size - stream.position))
-        if length == 0 { return 0 }
+        if length == 0 {
+            log?("boot-disk read handle=\(hex(handle)) position=\(stream.position) absolute=\(absolute) address=\(hex(address)) requested=\(count) actual=0")
+            return 0
+        }
         do {
-            try bootMedium.seek(toOffset: stream.start + stream.position)
+            try bootMedium.seek(toOffset: absolute)
             let data = try bootMedium.read(upToCount: length) ?? Data()
             let bytes = Array(data)
             machine.bus.writeDMA(address, bytes: bytes[...])
             streams[handle]?.position = stream.position + UInt64(bytes.count)
+            if let log {
+                let prefix = bytes.prefix(16).map { String(format: "%02X", $0) }.joined()
+                log("boot-disk read handle=\(hex(handle)) position=\(stream.position) absolute=\(absolute) address=\(hex(address)) requested=\(count) actual=\(bytes.count) prefix=\(prefix)")
+            }
             return UInt32(bytes.count)
         } catch {
-            log?("boot-disk read failed: \(error)")
+            log?("boot-disk read failed handle=\(hex(handle)) position=\(stream.position) absolute=\(absolute) address=\(hex(address)) requested=\(count): \(error)")
             return .max
         }
     }

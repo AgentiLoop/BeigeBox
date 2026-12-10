@@ -24,20 +24,31 @@ final class DR2KernelTraceTests: XCTestCase {
             return String(decoding: text, as: UTF8.self)
         }
         var log: String?
-        for _ in 0..<40 {
+        for _ in 0..<80 {
             if client.exited { break }
             try machine.run(10_000_000)
-            if let text = kernelLog(), text.contains("Registering: kmDevice0") { log = text; break }
+            if let text = kernelLog(), text.contains("Registering: sc0") { log = text; break }
         }
         let text = try XCTUnwrap(log, "Kernel log did not reach device registration")
         XCTAssertFalse(client.exited)
-        XCTAssertTrue(machine.heathrow.unmodeledAccesses.isEmpty)
-        // Only the decrementer: no alignment, ISI, DSI, program or system exception.
-        XCTAssertEqual(vectors.keys.sorted(), [0x900])
+        // The serial driver reaches into the ESCC block outside the modeled channel
+        // registers; nothing else in Heathrow is unmodeled on this path.
+        XCTAssertEqual(machine.heathrow.unmodeledAccesses.keys.sorted(), [0x13000])
+        // Only the decrementer and Heathrow's external interrupt: no alignment, ISI,
+        // DSI, program or system exception.
+        XCTAssertEqual(vectors.keys.sorted(), [0x500, 0x900])
         XCTAssertTrue(text.contains("mem_size = 256 M\n"))
         XCTAssertTrue(text.contains("physical memory = 256.00 megabytes.\n"))
         XCTAssertTrue(text.contains("PPC bus support enabled\n"))
         XCTAssertTrue(text.contains("Registering: event0\n"))
+        // The mac-io bus, the Cuda, its ADB bus and both input devices, then the MESH
+        // SCSI controller: every driver the kernel matched against this device tree.
+        XCTAssertTrue(text.contains("Registering: pci106b,7\n"))
+        XCTAssertTrue(text.contains("Registering: Cuda\n"))
+        XCTAssertTrue(text.contains("Registering: ADBBus\n"))
+        XCTAssertTrue(text.contains("Registering: PPCKeyboard0 at handlerID 17\n"))
+        XCTAssertTrue(text.contains("Registering: PPCPointer0\n"))
+        XCTAssertTrue(text.contains("Registering: sc0\n"))
         print("DR2 production kernel log retired=\(cpu.retired) exceptions=\(vectors):\n\(text)")
     }
 
@@ -62,11 +73,11 @@ final class DR2KernelTraceTests: XCTestCase {
         }
         let console = String(decoding: client.consoleOutput, as: UTF8.self)
         XCTAssertTrue(handoff, "Loader handoff message not reached within 200 million steps")
-        XCTAssertTrue(console.contains("DeviceTree base=0x0029B1FC, length=2108 bytes"))
+        XCTAssertTrue(console.contains("DeviceTree base=0x0029B1FC, length=2364 bytes"))
         XCTAssertFalse(console.contains("Device Tree too big!"))
         XCTAssertFalse(console.contains("LoaderLongJmp"))
-        XCTAssertEqual(client.calls["nextprop"], 57)
-        XCTAssertEqual(client.calls["getprop"], 45)
+        XCTAssertEqual(client.calls["nextprop"], 63)
+        XCTAssertEqual(client.calls["getprop"], 51)
         XCTAssertNil(client.unimplemented["nextprop"])
         // The message alone does not establish execution at the kernel entry.
         print("DR2 tree retired=\(machine.cpu.retired) pc=\(String(machine.cpu.pc, radix: 16)) firstException=\(String(describing: firstException))")

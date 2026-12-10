@@ -18,7 +18,11 @@ extension Heathrow: PCIMemoryTarget {
 
     /// Enabled active sources per bank.
     func activeSources(_ bank: Int) -> UInt32 {
-        (interruptEvents[bank] | interruptLevels[bank]) & interruptEnables[bank] & 0x7FFF_FFFF
+        // The enabled sources latched in the event register. The output is driven by the
+        // latch, not by the level: an enabled level source that the handler has already
+        // acknowledged must not re-interrupt before its device asserts again, or a driver
+        // that services its hardware from a thread never gets to run.
+        interruptEvents[bank] & interruptEnables[bank] & 0x7FFF_FFFF
     }
 
     /// CPU external interrupt output. Modeled as a latch for each bank of sources: a
@@ -40,7 +44,18 @@ extension Heathrow: PCIMemoryTarget {
     public var interruptPending: Bool {
         for bank in 0..<2 {
             let now = activeSources(bank)
-            if now & ~previousActive[bank] != 0 { outputLatch[bank] = true }
+            // The output cannot outlive its cause: with nothing enabled and active, and
+            // nothing left latched in the event register, the bank stops asserting even
+            // if the handler never wrote bit 31 (Rhapsody's never does).
+            if now == 0 { outputLatch[bank] = false }
+            let newly = now & ~previousActive[bank]
+            if newly != 0 {
+                outputLatch[bank] = true
+                // The event register latches a source that becomes active while enabled,
+                // including one already asserted when the handler enables it: Rhapsody
+                // reads events to find the cause and acks what it read.
+                interruptEvents[bank] |= newly
+            }
             previousActive[bank] = now
         }
         return outputLatch[0] || outputLatch[1]
@@ -60,7 +75,11 @@ extension Heathrow: PCIMemoryTarget {
     public func setInterrupt(_ number: Int, _ asserted: Bool, edge: Bool = false) {
         let bank = number < 32 ? 0 : 1, bit = UInt32(1) << UInt32(number & 31)
         if asserted {
-            if edge && interruptLevels[bank] & bit == 0 { interruptEvents[bank] |= bit }
+            // Every source latches its own 0->1 transition into the event register, not
+            // only the edge ones: Rhapsody's handler (0x1AC010) reads events and acks
+            // what it read, so a level source whose event never latched interrupts
+            // forever. Mac OS reads enables & levels and is unaffected.
+            if interruptLevels[bank] & bit == 0 { interruptEvents[bank] |= bit }
             interruptLevels[bank] |= bit
         } else {
             interruptLevels[bank] &= ~bit
@@ -83,7 +102,11 @@ extension Heathrow: PCIMemoryTarget {
         case 0x10..<0x30 where width == 4 && offset & 3 == 0:
             let bank = offset < 0x20 ? 1 : 0
             switch offset & 0xC {
-            case 0x0: return interruptEvents[bank].byteSwapped
+            case 0x0:
+                // Latched edges plus the sources still asserted: Rhapsody's handler reads
+                // only this register to find the cause, so a level source has to appear
+                // here while it is active or its device is never serviced.
+                return (interruptEvents[bank] | interruptLevels[bank]).byteSwapped
             case 0x4: return interruptEnables[bank].byteSwapped
             case 0x8: return 0
             default: return (interruptLevels[bank] | interruptEvents[bank]).byteSwapped
@@ -127,9 +150,10 @@ extension Heathrow: PCIMemoryTarget {
             return UInt32(scc.read((local & 2 != 0 ? 0x20 : 0) | (local & 4 != 0 ? 0x10 : 0)))
         case 0x11000..<0x11800:
             return ethernet.read(offset: offset - 0x11000, width: width)
-        case 0x10000..<0x13000, 0x15000..<0x16000:
-            // MESH SCSI, BMAC Ethernet and SWIM3 floppy are not yet modeled: their
-            // registers read back the last value written (counted in unmodeledAccesses).
+        case 0x10000..<0x14000, 0x15000..<0x16000:
+            // MESH SCSI, BMAC Ethernet, SWIM3 floppy and the parts of the ESCC block
+            // outside the modeled channel registers are not yet modeled: they read back
+            // the last value written (counted in unmodeledAccesses).
             unmodeledAccesses[offset & ~0xFFF, default: 0] += 1
             unmodeledDetail[offset, default: 0] += 1
             return scratch[offset & ~3, default: 0] >> UInt32((4 - width - Int(offset & 3)) * 8) & (width == 4 ? ~0 : (1 << UInt32(width * 8)) - 1)
@@ -209,7 +233,7 @@ extension Heathrow: PCIMemoryTarget {
             scc.write((local & 2 != 0 ? 0x20 : 0) | (local & 4 != 0 ? 0x10 : 0), UInt8(truncatingIfNeeded: value))
         case 0x11000..<0x11800:
             ethernet.write(offset: offset - 0x11000, width: width, value: value)
-        case 0x10000..<0x13000, 0x15000..<0x16000:
+        case 0x10000..<0x14000, 0x15000..<0x16000:
             unmodeledAccesses[offset & ~0xFFF, default: 0] += 1
             unmodeledDetail[offset | 0x8000_0000, default: 0] += 1
             let shift = UInt32((4 - width - Int(offset & 3)) * 8)

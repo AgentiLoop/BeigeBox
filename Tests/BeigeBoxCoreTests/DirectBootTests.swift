@@ -66,13 +66,14 @@ final class DirectBootTests: XCTestCase {
                         2: ["bootargs", "machargs", "memory", "name"],
                         3: ["device_type", "name", "reg"],
                         4: ["model", "name"], 5: ["device_type", "name"],
-                        6: ["AAPL,address", "device_type", "name", "reg"],
+                        6: ["#address-cells", "#size-cells", "AAPL,address", "device_type", "name",
+                            "ranges", "reg"],
                         7: ["AAPL,address", "device_type", "name"],
-                        8: ["AAPL,address", "interrupts", "name", "reg"],
+                        8: ["AAPL,address", "AAPL,interrupts", "interrupts", "name", "reg"],
                         9: ["AAPL,address", "device_type", "name", "reg"],
                         10: ["AAPL,address", "AAPL,connector", "name", "reg"],
-                        11: ["AAPL,address", "device_type", "interrupts", "name", "reg"],
-                        12: ["AAPL,address", "device_type", "interrupts", "name", "reg"]]
+                        11: ["AAPL,address", "AAPL,interrupts", "device_type", "interrupts", "name", "reg"],
+                        12: ["AAPL,address", "AAPL,interrupts", "device_type", "interrupts", "name", "reg"]]
         for handle in 1...12 {
             try machine.bus.write(0x4000, value: 0)
             for name in expected[handle]! {

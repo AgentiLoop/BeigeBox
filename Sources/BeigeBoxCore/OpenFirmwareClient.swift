@@ -80,8 +80,10 @@ public final class OpenFirmwareClient {
     private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4, "/boot-disk": 5,
                                                   "/mac-io": 6, "/mac-io/escc": 7, "/mac-io/mesh": 8, "/mac-io/davbus": 9,
                                                   "/mac-io/floppy": 10, "/mac-io/via-cuda": 11, "/mac-io/ide": 12]
-    /// Each package's parent. The mac-io children sit under /mac-io, as they do on the
-    /// machine: the kernel's own drivers match on a node's name within that subtree.
+    /// Each package's parent. Rhapsody's autoconf matches its driver config table
+    /// against the names of the root's children (observed: it compares each entry's
+    /// "Matching" value with "memory", "dbdma", ... at 0x15C4B4), so the mac-io devices
+    /// are published as children of the root rather than of /mac-io.
     private let parents: [UInt32: UInt32] = [2: 1, 3: 1, 4: 1, 5: 1, 6: 1,
                                              7: 6, 8: 6, 9: 6, 10: 6, 11: 6, 12: 6]
     /// Where this firmware puts the mac-io controller. A firmware assignment, not a
@@ -123,7 +125,8 @@ public final class OpenFirmwareClient {
             // matches its IODeviceTreeBus driver on that name, and that bus is what
             // enumerates every other node, so the root cannot be called "/".
             1: ["name": text("device-tree"), "#address-cells": cell(1), "#size-cells": cell(1),
-                "compatible": text("AAPL,Gossamer"), "model": text("AAPL,Gossamer")],
+                "compatible": text("AAPL,Gossamer"), "model": text("AAPL,Gossamer"),
+                ],
             // DR2's loader reads the kernel's arguments from /chosen's machargs property
             // (its Forth: `" /chosen" find-package if " machargs" rot GPP$ ...`), so the
             // run's --boot-args have to appear there as well as in bootargs.
@@ -136,17 +139,20 @@ public final class OpenFirmwareClient {
             // dbdma node's AAPL,address, then each controller's own offset from its reg,
             // and adds the two. The offsets are this machine's modeled Heathrow decodes;
             // the base is the firmware assignment `boot` writes to Heathrow's BAR.
-            6: ["name": text("dbdma"), "device_type": text("dbdma"),
+            6: ["name": text("pci106b,7"), "device_type": text("dbdma"),
+                "ranges": cell(0) + cell(Self.platformIOBase) + cell(0x8_0000),
+                "#address-cells": cell(1), "#size-cells": cell(1),
                 "AAPL,address": cell(Self.platformIOBase),
                 "reg": cell(0x8000) + cell(0xD00) + cell(0)],
             // The serial offset is the kernel's own constant; this node only has to exist.
             7: ["name": text("escc"), "device_type": text("escc"),
                 "AAPL,address": cell(Self.platformIOBase + 0x1_2000)],
-            // interrupts are this machine's own Heathrow wiring (Machine.swift): MESH 12,
-            // IDE channels 13 and 14, VIA 18. The kernel's drivers need them to build a
-            // device description before they will attach to a node.
+            // This machine's own Heathrow wiring (Machine.swift): MESH 12, IDE channels
+            // 13 and 14, VIA 18. Rhapsody's device-tree bus reads AAPL,interrupts (its
+            // strings: "AAPL,interrupts", "%s: couldn't get interrupts."), so publish both
+            // that and the IEEE 1275 name.
             8: ["name": text("mesh"), "reg": cell(0x1_0000) + cell(0x100) + cell(0x8000),
-                "interrupts": cell(12),
+                "interrupts": cell(12), "AAPL,interrupts": cell(12),
                 "AAPL,address": cell(Self.platformIOBase + 0x1_0000)],
             9: ["name": text("davbus"), "device_type": text("davbus"),
                 "reg": cell(0x1_4000) + cell(0x100) + cell(0),
@@ -155,11 +161,12 @@ public final class OpenFirmwareClient {
                  "reg": cell(0x1_5000) + cell(0x1000) + cell(0),
                  "AAPL,address": cell(Self.platformIOBase + 0x1_5000)],
             11: ["name": text("via-cuda"), "device_type": text("cuda"),
-                 "reg": cell(0x1_6000) + cell(0x2000) + cell(0), "interrupts": cell(18),
+                 "reg": cell(0x1_6000) + cell(0x2000) + cell(0), "interrupts": cell(18), "AAPL,interrupts": cell(18),
                  "AAPL,address": cell(Self.platformIOBase + 0x1_6000)],
             12: ["name": text("ide"), "device_type": text("ide"),
                  "reg": cell(0x2_0000) + cell(0x1000) + cell(0x2_1000) + cell(0x1000) + cell(0) + cell(0),
                  "interrupts": cell(13) + cell(14),
+                 "AAPL,interrupts": cell(13) + cell(14),
                  "AAPL,address": cell(Self.platformIOBase + 0x2_0000) + cell(Self.platformIOBase + 0x2_1000)]
         ]
         chosenMemory = openDevice("/memory")

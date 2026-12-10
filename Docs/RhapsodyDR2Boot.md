@@ -217,3 +217,41 @@ Temporary evidence: `/tmp/dr2-tokens-regression.log`, `/tmp/dr2-tokens-full-suit
 `/tmp/dr2-tokens-release.log`, `/tmp/dr2-tokens-survey.log`, and `/tmp/dr2-tokens-strict.log`.
 No parity destination was supplied or established in the searched project metadata;
 no mirroring was performed and unrelated worktrees were left untouched.
+
+## Console output and deferred words (2026-12-10)
+
+The original Forth engine now supports signed and unsigned numeric output, `emit`,
+`type`, `space`, `cr`, and interpreted/compiled dot-quote strings. Dot is a deferred
+word; `defer` and interpreted/compiled `to` allow execution-token reassignment.
+Output consumes the execution budget, `type` checks length and address overflow,
+and indirect deferred calls retain the call-depth limit. Firmware captures Forth output
+in its console buffer, retaining at most 65,536 bytes on the Forth output path.
+
+Nine engine tests and two client-interface tests were added. The full suite executed
+**266 tests, 10 skipped, zero failures**; the release build succeeded. Existing linker
+deployment-target warnings remain. Tests verify the isolated DR2 banner, persistent
+reassignment, raw bytes, compiled strings, bounded capture, and output failures.
+
+The real-media survey now emits **Rhapsody Kernel Loader <16:33:44 980413>** through
+actual Forth execution. However, the complete interpret request at `0x0050A6EC` still
+returns `-13`: after printing the banner it reaches undefined `decode-int`. Thus the
+isolated banner passes, but the complete guest request does not yet succeed.
+
+With the same ROM/CD, 256 MiB RAM, real interpretation, JIT off, Ethernet off,
+flat direct boot, `-v`, and a 200,000-step budget:
+
+- **Survey:** 32,896 instructions retired; 88 interpret calls, two open calls, one
+  peer, one exit, and one empty service call. First undefined word remains `open-dev`.
+  `find-package` and locals (`{`) also fail. There are zero MESH CDBs and 92 tolerated
+  writes to `0xFF80801C`.
+- **Strict:** the first interpret call succeeds, then the unmapped write to
+  `0xFF80801C` stops execution, before the banner.
+
+This establishes console-language progress, not kernel boot. Boot, installation, and
+an operational DR2 system remain **unverified**. Next work includes property decoding,
+locals, real package/device services, and the strict-mode write.
+
+Temporary evidence: `/tmp/dr2-output-regression.log`, `/tmp/dr2-output-full-suite.log`,
+`/tmp/dr2-output-release.log`, `/tmp/dr2-output-survey.log`, and `/tmp/dr2-output-strict.log`.
+No parity destination was supplied for this cycle; the assumption remains that none is
+configured. No mirror copy was performed and unrelated worktrees were left untouched.

@@ -17,7 +17,7 @@ import Foundation
 /// call was made and -1 when it was not.
 ///
 /// The direct-boot tree exposes root, chosen, memory and openprom packages only.
-/// Device instances, methods and disk I/O are not provided by that tree yet.
+/// Memory-instance lifecycle is supported; device methods and disk I/O are not yet.
 public final class OpenFirmwareClient {
     /// How the boot code is placed in memory.
     public enum Mode: String {
@@ -72,6 +72,8 @@ public final class OpenFirmwareClient {
     private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4]
     private var properties: [UInt32: [String: [UInt8]]] = [:]
     private var propertyAddresses: [UInt32: [String: UInt32]] = [:]
+    private var instances: [UInt32: UInt32] = [:]
+    private var nextInstance: UInt32 = 0x1_0000
 
     private init(machine: Machine, handlerAddress: UInt32, stackPointer: UInt32,
                  argumentsAddress: UInt32, arguments: String) {
@@ -95,6 +97,9 @@ public final class OpenFirmwareClient {
             4: ["name": text("openprom"), "model": text("BeigeBox original firmware")]
         ]
         forth.findPackage = { [unowned self] path in self.packagePaths[path] }
+        forth.openDevice = { [unowned self] path in self.openDevice(path) }
+        forth.closeDevice = { [unowned self] handle in self.instances.removeValue(forKey: handle) }
+        forth.instancePackage = { [unowned self] handle in self.instances[handle] }
         forth.packageProperty = { [unowned self] handle, name in
             guard let bytes = self.properties[handle]?[name] else { return nil }
             if let address = self.propertyAddresses[handle]?[name] {
@@ -229,6 +234,17 @@ public final class OpenFirmwareClient {
         return (client, Loaded(partition: partition, mode: mode, entry: entry, bytes: code.count, segments: segments))
     }
 
+    private func openDevice(_ path: String) -> UInt32 {
+        // Only the memory package has a host-backed lifecycle. Other nodes are
+        // discoverable, but must not pretend to be usable devices.
+        guard path == "/memory", let package = packagePaths[path],
+              instances.count < 256, nextInstance < UInt32.max else { return 0 }
+        let handle = nextInstance
+        nextInstance += 1
+        instances[handle] = package
+        return handle
+    }
+
     /// One client interface call: the argument array is at r3, the result goes in r3.
     func handle(_ cpu: PowerPC750) {
         let array = cpu.gpr[3]
@@ -252,6 +268,17 @@ public final class OpenFirmwareClient {
         var results: [UInt32] = []
         var failed = false
         switch name {
+        case "open":
+            guard args.count == 1, returns == 1, let path = string(at: args[0]) else {
+                cpu.gpr[3] = .max; return
+            }
+            results = [openDevice(path)]
+        case "close":
+            guard args.count == 1, returns == 0 else { cpu.gpr[3] = .max; return }
+            instances.removeValue(forKey: args[0])
+        case "instance-to-package":
+            guard args.count == 1, returns == 1 else { cpu.gpr[3] = .max; return }
+            results = [instances[args[0]] ?? .max]
         case "finddevice":
             guard args.count == 1, returns == 1, let path = string(at: args[0]) else {
                 cpu.gpr[3] = .max; return

@@ -1405,3 +1405,62 @@ no external specification audit was performed this cycle.
 `.agent/tabs/registry.json` was `{}`; no parity destination was supplied. Assumed
 none configured and performed no mirroring. No tracked media or I860 source
 changes were made.
+
+## Cycle 29: reveal the disk-label diagnostic (2026-12-10)
+
+Enabled temporary compilation of top-level `do` and `?do`, using the existing
+counted-loop executor and stopping compilation at the matching outer `loop`
+(`Sources/BeigeBoxCore/Forth.swift:439–442,598–655`, `ef98541`). Nested conditionals
+and loops retain their existing control matching. Unmatched top-level `loop` and
+`leave` remain errors. This is an original extension for observed loader input,
+not a claim of complete firmware or Forth conformance.
+
+The supplied DR2 medium contains this diagnostic at loader offset 0xB144
+(image byte offset 295876 * 512 + 0xB144):
+
+```
+200 bounds do i c@ ?dup 0= if leave then dup 0A = if drop cr else emit then loop
+```
+
+Five new tests cover temporary-loop continuation, conditional entry, wrapping,
+nesting, leave, malformed-input rejection before body execution, budget/fault
+unwinding, client stack isolation, and the exact diagnostic with a synthetic
+NUL-terminated string (`Tests/BeigeBoxCoreTests/ForthLoopTests.swift:69–132`,
+`1b0ddf6`). The diagnostic fixture verifies newline conversion and no reads after
+NUL. The old expectation that standalone `do`/`?do` are compile-only errors was
+replaced by malformed-control coverage; `loop`/`leave` retain that expectation.
+
+Debug/release builds passed. Targeted loop suite: **14 tests, zero failures**.
+Full suite: **436 tests, 10 skipped, zero failures**. Build output still includes
+unused-result, Sendable-pointer and dylib deployment-target diagnostics.
+
+Strict and survey release runs used the same G3 ROM/DR2 CD, 256 MiB RAM, flat direct
+boot, JIT/Ethernet off, `-v`, 200,000 steps, a 60-second host timeout, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`. Both exited 0 and now print:
+
+```
+Rhapsody Kernel Loader <16:33:44 980413>
+0 bootr
+bad disk label magic
+?no dev
+```
+
+Both still retire **91,328 instructions**, with interpret x45, peer/child x5,
+open x2, exit x1 and one unimplemented empty service. Both report zero MESH CDBs;
+survey tolerates zero unmapped accesses. The compile-only `do` failure is gone;
+the two invalid-instance failures and `dev`, `spin`, `device-end` failures remain.
+This is diagnostic visibility, not increased loader execution or a boot fix.
+
+**OS boot, installation and running remain unverified.** The newly visible
+`bad disk label magic` is the next concrete investigation target: verify the
+loader's selected partition/base and bytes used for its label check. The message
+alone does not establish whether the problem is media, addressing or emulation.
+Remaining MMU/instance and Forth requirements are also unresolved.
+
+Evidence: `/tmp/dr2-temploop-{build,tests,full-tests,release,strict,survey}.log`.
+No QEMU implementation was used. Both conversational claims of web verification
+and their citation IDs were unsupported and are retracted. No external
+specification audit was performed this cycle.
+Parity registry `.agent/tabs/registry.json` was `{}` and no destination was
+supplied; assumed none configured and performed no mirroring. No tracked media
+or I860 source changes were made.

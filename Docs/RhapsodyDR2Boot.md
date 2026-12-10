@@ -435,3 +435,50 @@ Evidence: `/tmp/dr2-if-{build,regression,full-suite,release,survey,strict}.log`.
 No parity destinations were supplied or identified in the carried-forward project
 records. Assuming none configured, no mirror copy was performed. No I860 source
 files or media were changed in this cycle.
+
+## Cycle 9: bounded byte-array comparison (2026-12-10)
+
+Original `comp` implementation committed as `1633e24`; eight regression tests
+committed as `527b0e1`. The primitive compares guest bytes without host-buffer
+allocation, stops at the first difference, checks both 32-bit address ranges,
+and charges each comparison iteration against the execution budget. Empty ranges
+need no reader. Read faults propagate through existing stack rollback.
+
+Behavior reference: Oracle OpenBoot 3.x Command Reference Manual, Table 4-11,
+Memory Access Commands (`comp`, stack effect `addr1 addr2 len -- diff?`).
+The documented result is zero for equality, minus one when the first differing
+byte at addr1 is smaller, and one otherwise. This was implemented independently;
+no QEMU implementation was used.
+
+Validation:
+
+- Debug and release builds passed.
+- Eight focused comparison tests passed: unsigned ordering, embedded zero,
+  early termination, empty ranges, address boundaries/overflow, missing reader,
+  underflow, provider errors, budget exhaustion, and compiled/client invocation.
+- Full suite: **308 tests, 10 skipped, zero failures**.
+- Existing Sendable and Homebrew dylib deployment-target warnings remain.
+
+Real-media runs used the same ROM/CD and options as cycle 8, with a
+200,000-step budget and `BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** `/openprom` request `0x00509ED4` now succeeds, returning catch zero
+  and result zero, instead of failing on undefined `comp`.
+- First undefined word remains `open-dev`; the banner request still fails on
+  `$call-method`. Client `open` remains unimplemented.
+- Tree-property requests still succeed for all four nodes; the memory-node
+  result is now `0x0FF20035` in this run (the other three return zero).
+- Totals remain **33,984 retired instructions**, 92 interpret calls, four peer,
+  four child, two open, one exit, and one empty-service call; **zero MESH CDBs**.
+  Survey tolerates 103 writes at `0xFF80801C`.
+- **Strict:** first interpret succeeds, then unmapped write32 at `0xFF80801C`
+  stops execution, unchanged from cycle 8.
+
+Kernel boot, installation, and a runnable system remain **unverified**. This is
+one successful firmware request, not a verified OS boot. Next work remains real
+device opening/methods and the strict-mode write blocker.
+
+Evidence: `/tmp/dr2-comp-{build,regression,full-suite,release,survey,strict}.log`.
+No parity destination was supplied or identified; assuming none configured, no
+mirror was performed. Cross-tab messaging was unavailable. No I860 source or
+media changes were made.

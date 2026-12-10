@@ -42,8 +42,26 @@ final class Forth {
     var openDevice: ((String) throws -> UInt32)?
     var closeDevice: ((UInt32) throws -> Void)?
     var instancePackage: ((UInt32) throws -> UInt32?)?
+    /// Resolve a package method to an execution token in this Forth dictionary.
+    var findMethod: ((UInt32, String) throws -> UInt32?)?
 
     init() {
+        let instanceID = words.count
+        define("my-self", .value(0))
+        primitive("$call-method") { f in
+            let handle = try f.pop(), name = try f.guestName()
+            guard let package = f.instancePackage else { throw Fault(code: -21, description: "no instance provider") }
+            guard let phandle = try package(handle) else { throw Fault(code: -9, description: "invalid instance handle") }
+            guard let find = f.findMethod else { throw Fault(code: -21, description: "no method provider") }
+            guard let token = try find(phandle, name) else { throw Fault(code: -13, description: "undefined device method: \(name)") }
+            guard token > 0 && Int(token) <= f.words.count else {
+                throw Fault(code: -9, description: "invalid method execution token")
+            }
+            let saved = f.words[instanceID]
+            f.words[instanceID] = .value(handle)
+            defer { f.words[instanceID] = saved }
+            try f.execute(.call(Int(token) - 1))
+        }
         primitive("open-dev") { f in
             let path = try f.guestName()
             guard let open = f.openDevice else { throw Fault(code: -21, description: "no device provider") }

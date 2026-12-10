@@ -1,0 +1,253 @@
+import Foundation
+
+/// Original 32-bit Forth subset for the firmware client. Written from the language
+/// specifications, not another emulator. This is not a complete IEEE 1275 firmware.
+/// References: IEEE 1275-1994 section 6.3.2.6; Forth core word glossary.
+final class Forth {
+    struct Fault: Error, CustomStringConvertible {
+        let code: Int32
+        let description: String
+    }
+
+    private enum Instruction {
+        case literal(UInt32), call(Int), branch(Int), branchZero(Int), assign(Int)
+    }
+    private enum Word {
+        case primitive((Forth) throws -> Void), body([Instruction]), value(UInt32)
+    }
+    private var words: [Word] = []
+    private var dictionary: [String: Int] = [:]
+    private(set) var stack: [UInt32] = []
+    private var returnStack: [UInt32] = []
+    private var base = 10
+    private var remaining = 0
+    private var depth = 0
+    var read: ((UInt32, Int) throws -> UInt32)?
+    var write: ((UInt32, Int, UInt32) throws -> Void)?
+
+    init() {
+        primitive("dup") { f in let x = try f.pop(); try f.push(x); try f.push(x) }
+        primitive("drop") { _ = try $0.pop() }
+        primitive("swap") { f in let b = try f.pop(), a = try f.pop(); try f.push(b); try f.push(a) }
+        primitive("over") { f in guard f.stack.count >= 2 else { throw f.underflow() }; try f.push(f.stack[f.stack.count - 2]) }
+        primitive("rot") { f in
+            let c = try f.pop(), b = try f.pop(), a = try f.pop()
+            try f.push(b); try f.push(c); try f.push(a)
+        }
+        primitive("nip") { f in let b = try f.pop(); _ = try f.pop(); try f.push(b) }
+        primitive("?dup") { f in let x = try f.pop(); try f.push(x); if x != 0 { try f.push(x) } }
+        primitive("depth") { f in try f.push(UInt32(f.stack.count)) }
+        primitive("pick") { f in
+            let n = Int(try f.pop())
+            guard n < f.stack.count else { throw f.underflow() }
+            try f.push(f.stack[f.stack.count - 1 - n])
+        }
+        primitive(">r") { f in
+            guard f.returnStack.count < 1024 else { throw Fault(code: -5, description: "return stack overflow") }
+            f.returnStack.append(try f.pop())
+        }
+        primitive("r>") { f in
+            guard let x = f.returnStack.popLast() else { throw f.underflow() }; try f.push(x)
+        }
+        primitive("r@") { f in
+            guard let x = f.returnStack.last else { throw f.underflow() }; try f.push(x)
+        }
+        binary("+", &+); binary("-", &-); binary("*", &*)
+        binary("and", &); binary("or", |); binary("xor", ^)
+        binary("=", { $0 == $1 ? .max : 0 })
+        binary("<", { Int32(bitPattern: $0) < Int32(bitPattern: $1) ? .max : 0 })
+        binary("u<", { $0 < $1 ? .max : 0 })
+        binary("lshift", { $1 < 32 ? $0 << $1 : 0 })
+        binary("rshift", { $1 < 32 ? $0 >> $1 : 0 })
+        unary("invert", ~); unary("not", ~)
+        unary("negate", { 0 &- $0 }); unary("0=", { $0 == 0 ? .max : 0 })
+        unary("1+", { $0 &+ 1 }); unary("1-", { $0 &- 1 })
+        unary("2*", { $0 &* 2 }); unary("2/", { UInt32(bitPattern: Int32(bitPattern: $0) >> 1) })
+        primitive("hex") { $0.base = 16 }; primitive("decimal") { $0.base = 10 }
+        primitive("true") { try $0.push(.max) }; primitive("false") { try $0.push(0) }
+        primitive("throw") { f in
+            let code = Int32(bitPattern: try f.pop())
+            if code != 0 { throw Fault(code: code, description: "Forth throw \(code)") }
+        }
+        for (name, width) in [("@", 4), ("l@", 4), ("w@", 2), ("c@", 1)] {
+            primitive(name) { f in
+                let address = try f.pop()
+                guard let read = f.read else { throw Fault(code: -9, description: "no guest memory reader") }
+                try f.push(read(address, width))
+            }
+        }
+        for (name, width) in [("!", 4), ("l!", 4), ("w!", 2), ("c!", 1)] {
+            primitive(name) { f in
+                let address = try f.pop(), value = try f.pop()
+                guard let write = f.write else { throw Fault(code: -9, description: "no guest memory writer") }
+                try write(address, width, value)
+            }
+        }
+    }
+
+    private func primitive(_ name: String, _ body: @escaping (Forth) throws -> Void) {
+        define(name, .primitive(body))
+    }
+    private func unary(_ name: String, _ body: @escaping (UInt32) -> UInt32) {
+        primitive(name) { f in try f.push(body(f.pop())) }
+    }
+    private func binary(_ name: String, _ body: @escaping (UInt32, UInt32) -> UInt32) {
+        primitive(name) { f in let b = try f.pop(), a = try f.pop(); try f.push(body(a, b)) }
+    }
+    private func define(_ name: String, _ word: Word) {
+        dictionary[name.lowercased()] = words.count
+        words.append(word)
+    }
+    private func underflow() -> Fault { Fault(code: -4, description: "Forth stack underflow") }
+    private func pop() throws -> UInt32 {
+        guard let x = stack.popLast() else { throw underflow() }; return x
+    }
+    private func push(_ x: UInt32) throws {
+        guard stack.count < 1024 else { throw Fault(code: -3, description: "Forth stack overflow") }
+        stack.append(x)
+    }
+
+    /// Inputs and outputs are in client-interface order (top of stack first).
+    /// Failure restores both stacks; successful definitions persist between calls.
+    func interpret(_ source: String, arguments: [UInt32] = [], results: Int = 0,
+                   budget: Int = 100_000) throws -> [UInt32] {
+        let saved = stack, savedReturn = returnStack
+        remaining = budget
+        defer { depth = 0 }
+        do {
+            for x in arguments.reversed() { try push(x) }
+            var parser = Parser(source)
+            while let token = try parser.next() {
+                try tick()
+                switch token.lowercased() {
+                case ":":
+                    let name = try parser.required()
+                    let body = try compile(&parser)
+                    define(name, .body(body))
+                case "value", "constant":
+                    let name = try parser.required(), x = try pop()
+                    if token.lowercased() == "value" { define(name, .value(x)) }
+                    else { define(name, .body([.literal(x)])) }
+                case "to": try assign(try valueID(parser.required()))
+                case "h#", "d#": try push(number(try parser.required(), radix: token.lowercased() == "h#" ? 16 : 10))
+                default: try execute(resolve(token))
+                }
+            }
+            var output: [UInt32] = []
+            for _ in 0..<max(0, results) {
+                guard !stack.isEmpty else { break }
+                output.append(try pop())
+            }
+            return output
+        } catch {
+            stack = saved; returnStack = savedReturn
+            throw error
+        }
+    }
+
+    private func number(_ token: String, radix: Int) throws -> UInt32 {
+        if let x = UInt32(token, radix: radix) { return x }
+        if token.hasPrefix("-"), let x = UInt32(token.dropFirst(), radix: radix) { return 0 &- x }
+        throw Fault(code: -13, description: "undefined Forth word: \(token)")
+    }
+    private func resolve(_ token: String) throws -> Instruction {
+        if let id = dictionary[token.lowercased()] { return .call(id) }
+        return .literal(try number(token, radix: base))
+    }
+    private func valueID(_ name: String) throws -> Int {
+        guard let id = dictionary[name.lowercased()], case .value = words[id] else {
+            throw Fault(code: -32, description: "not a Forth value: \(name)")
+        }
+        return id
+    }
+    private func assign(_ id: Int) throws { words[id] = .value(try pop()) }
+    private func tick() throws {
+        guard remaining > 0 else { throw Fault(code: -256, description: "Forth execution budget exhausted") }
+        remaining -= 1
+    }
+    private func execute(_ instruction: Instruction) throws {
+        try tick()
+        switch instruction {
+        case .literal(let x): try push(x)
+        case .assign(let id): try assign(id)
+        case .call(let id):
+            guard depth < 128 else { throw Fault(code: -5, description: "Forth call depth exceeded") }
+            depth += 1
+            defer { depth -= 1 }
+            switch words[id] {
+            case .primitive(let body): try body(self)
+            case .value(let x): try push(x)
+            case .body(let body):
+                var pc = 0
+                while pc < body.count {
+                    try tick()
+                    let op = body[pc]; pc += 1
+                    switch op {
+                    case .branch(let target): pc = target
+                    case .branchZero(let target): if try pop() == 0 { pc = target }
+                    default: try execute(op)
+                    }
+                }
+            }
+        case .branch, .branchZero: throw Fault(code: -22, description: "branch outside definition")
+        }
+    }
+
+    private func compile(_ parser: inout Parser) throws -> [Instruction] {
+        var code: [Instruction] = []
+        var controls: [(String, Int)] = []
+        func mismatch() -> Fault { Fault(code: -22, description: "unbalanced Forth control structure") }
+        while let token = try parser.next() {
+            try tick()
+            switch token.lowercased() {
+            case ";":
+                guard controls.isEmpty else { throw mismatch() }; return code
+            case "if": controls.append(("if", code.count)); code.append(.branchZero(0))
+            case "else":
+                guard let (kind, at) = controls.popLast(), kind == "if" else { throw mismatch() }
+                code[at] = .branchZero(code.count + 1)
+                controls.append(("else", code.count)); code.append(.branch(0))
+            case "then":
+                guard let (kind, at) = controls.popLast(), kind == "if" || kind == "else" else { throw mismatch() }
+                code[at] = kind == "if" ? .branchZero(code.count) : .branch(code.count)
+            case "begin": controls.append(("begin", code.count))
+            case "until", "again":
+                guard let (kind, at) = controls.popLast(), kind == "begin" else { throw mismatch() }
+                code.append(token.lowercased() == "until" ? .branchZero(at) : .branch(at))
+            case "to": code.append(.assign(try valueID(parser.required())))
+            case "h#", "d#":
+                code.append(.literal(try number(parser.required(), radix: token.lowercased() == "h#" ? 16 : 10)))
+            default: code.append(try resolve(token))
+            }
+        }
+        throw mismatch()
+    }
+
+    /// Preserve whitespace and case in the source; only word lookup folds case.
+    private struct Parser {
+        let bytes: [UInt8]
+        var index = 0
+        init(_ source: String) { bytes = Array(source.utf8) }
+        mutating func next() throws -> String? {
+            while index < bytes.count {
+                while index < bytes.count && bytes[index] <= 32 { index += 1 }
+                guard index < bytes.count else { return nil }
+                let start = index
+                while index < bytes.count && bytes[index] > 32 { index += 1 }
+                let token = String(decoding: bytes[start..<index], as: UTF8.self)
+                if token == "\\" {
+                    while index < bytes.count && bytes[index] != 10 { index += 1 }
+                } else if token == "(" {
+                    while index < bytes.count && bytes[index] != 41 { index += 1 }
+                    guard index < bytes.count else { throw Fault(code: -16, description: "unterminated Forth comment") }
+                    index += 1
+                } else { return token }
+            }
+            return nil
+        }
+        mutating func required() throws -> String {
+            guard let token = try next() else { throw Fault(code: -16, description: "missing Forth name") }
+            return token
+        }
+    }
+}

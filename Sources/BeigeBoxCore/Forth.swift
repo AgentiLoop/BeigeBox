@@ -18,6 +18,7 @@ final class Forth {
         case literal(UInt32), call(Int), branch(Int), branchZero(Int), assign(Int)
         case string(StringLiteral)
         case output([UInt8])
+        case locals(Int, Int), local(Int), assignLocal(Int)
     }
     private enum Word {
         case primitive((Forth) throws -> Void), body([Instruction]), value(UInt32)
@@ -204,6 +205,7 @@ final class Forth {
                 case "defer": define(try parser.requiredName(), .deferred(nil))
                 case ".\"": try emit(parser.string(hexSequences: true))
                 case "[']": throw Fault(code: -14, description: "compile-only Forth word: [']")
+                case "{", "->": throw Fault(code: -14, description: "compile-only Forth word: \(token)")
                 case "h#", "d#": try push(number(try parser.required(), radix: token.lowercased() == "h#" ? 16 : 10))
                 case "\"", "s\"":
                     try pushString(parser.string(hexSequences: token == "\""), persistent: false)
@@ -301,27 +303,59 @@ final class Forth {
                 else { try emit(Array("Uninitialized defer word\r\n".utf8)) }
             case .body(let body):
                 var pc = 0
+                var locals: [UInt32] = []
                 while pc < body.count {
                     try tick()
                     let op = body[pc]; pc += 1
                     switch op {
                     case .branch(let target): pc = target
                     case .branchZero(let target): if try pop() == 0 { pc = target }
+                    case .locals(let inputs, let total):
+                        guard stack.count >= inputs else { throw underflow() }
+                        locals = Array(repeating: 0, count: total)
+                        for index in (0..<inputs).reversed() { locals[index] = try pop() }
+                    case .local(let index): try push(locals[index])
+                    case .assignLocal(let index): locals[index] = try pop()
                     default: try execute(op)
                     }
                 }
             }
         case .branch, .branchZero: throw Fault(code: -22, description: "branch outside definition")
+        case .locals, .local, .assignLocal:
+            throw Fault(code: -22, description: "local outside definition")
         }
     }
 
     private func compile(_ parser: Parser) throws -> [Instruction] {
         var code: [Instruction] = []
         var controls: [(String, Int)] = []
+        var locals: [String: Int] = [:]
         func mismatch() -> Fault { Fault(code: -22, description: "unbalanced Forth control structure") }
         while let token = try parser.next() {
             try tick()
+            if let index = locals[token.lowercased()] {
+                code.append(.local(index)); continue
+            }
             switch token.lowercased() {
+            case "{":
+                guard code.isEmpty else { throw mismatch() }
+                var inputs = 0, temporary = false
+                while true {
+                    try tick()
+                    let name = try parser.requiredName().lowercased()
+                    if name == "}" { break }
+                    if name == ";" {
+                        guard !temporary else { throw mismatch() }
+                        temporary = true; continue
+                    }
+                    guard locals[name] == nil, !["{", "->", "to", "--"].contains(name) else {
+                        throw Fault(code: -22, description: "invalid Forth local name: \(name)")
+                    }
+                    guard locals.count < 64 else { throw Fault(code: -21, description: "too many Forth locals") }
+                    locals[name] = locals.count
+                    if !temporary { inputs += 1 }
+                }
+                code.append(.locals(inputs, locals.count))
             case ";":
                 guard controls.isEmpty else { throw mismatch() }; return code
             case "if": controls.append(("if", code.count)); code.append(.branchZero(0))
@@ -336,7 +370,11 @@ final class Forth {
             case "until", "again":
                 guard let (kind, at) = controls.popLast(), kind == "begin" else { throw mismatch() }
                 code.append(token.lowercased() == "until" ? .branchZero(at) : .branch(at))
-            case "to": code.append(.assign(try valueID(parser.required())))
+            case "to", "->":
+                let name = try parser.requiredName().lowercased()
+                if let index = locals[name] { code.append(.assignLocal(index)) }
+                else if token.lowercased() == "to" { code.append(.assign(try valueID(name))) }
+                else { throw Fault(code: -32, description: "not a Forth local: \(name)") }
             case ".\"": code.append(.output(try parser.string(hexSequences: true)))
             case "[']": code.append(.literal(try executionToken(parser.requiredName())))
             case "\"", "s\"":

@@ -1937,3 +1937,52 @@ fully compatible. The original production kernel-entry mapping fault remains
 unresolved. These counterfactuals do not establish successful kernel
 initialization, OS boot, installation or running.
 
+## Cycle 38: establish the DBDMA discovery and address-property fallback (2026-12-10)
+
+Commit `819f915` extends the original local-media diagnostic in
+`Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:14–185` with a third
+case: a synthetic root child whose `name` and `device_type` are both `dbdma`,
+with no address properties. The CI interceptor exposes handle 6 after the
+existing boot-disk node; the actual loader enumerates and serializes it.
+Root `compatible=AAPL,Gossamer` and test-only identity BATs remain prerequisites.
+No production firmware, mappings, guest instructions or media are modified.
+
+The trace distinguishes two causes of the same I/O-base panic:
+
+- Without the synthetic node, the call at **0x1A84A4** searches for property
+  `device_type` with value `dbdma`. Observed value comparisons are `memory`
+  and `block`; the search returns **0xFFFFFFFF** at **0x1A84A8**. Neither
+  address-property lookup is reached before the panic.
+- With the node, value comparisons are `memory`, `block`, then `dbdma`.
+  The search returns **1** and writes the serialized node pointer
+  **0x29B49C** to the output slot at stack pointer + 0x38.
+- The call at **0x1A84C4** then requests **`AAPL,address`** on that node.
+  It returns **0xFFFFFFFF** at **0x1A84C8**. The fallback call at
+  **0x1A84F0** requests **`assigned-addresses`** on the same node and returns
+  **0xFFFFFFFF** at **0x1A84F4**.
+- Both failures lead to the panic call at **0x1A8510**, with text
+  `Uhmmm.. I can't get this machine's io base address\n`. The final test
+  asserts the formatted panic and stops at the second recursive dispatch
+  entry, after **42781263 retired instructions**, without a CPU exception.
+
+Assertions cover the search arguments, compared device types, search return,
+nonzero output node, both property names and return codes, identical lookup
+node pointers, and exactly the two serialized synthetic properties. Existing
+compatible-only and model-only controls still pass. Broad investigative call
+prints were removed; the retained instruction tail remains bounded to 32.
+
+This establishes the requested node discriminator and property fallback, not
+the required address encoding or correct physical base. Next test a justified
+address property and trace its consumption, including whether any offset is
+applied, before introducing a production device-tree description. The original
+production kernel-entry ISI and the later recursive panic output remain
+unresolved; successful OS boot, installation and running are not verified.
+
+Debug/release builds pass. Full local-media suite: **451 tests, 10 skipped,
+zero failures**. The release linker warns that the host gettext library was
+built for a newer macOS than the package deployment target; the build succeeds.
+Evidence: `/tmp/dr2-io-{build,trace,node-build,node,regression-build,regressions,
+release,full-tests}.log`. No external implementation was copied and no external
+specification verification was performed. Registry `{}` supplied no parity
+destinations; assumed none configured and performed no mirroring.
+

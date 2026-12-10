@@ -763,3 +763,46 @@ this report; validation above relies on local implementation, tests, and runs.
 No parity destination was supplied or identified; assuming none configured, no
 mirror was performed. Cross-tab messaging was unavailable. No I860 source or
 media changes were made.
+
+## Cycle 16: chosen memory instance (2026-12-10)
+
+Implementation `efceef8` opens a real instance of the existing `/memory` package
+and publishes its big-endian handle in `/chosen`'s `memory` property. Both Forth
+and client property access use the same bytes and instance table. Closing that
+instance through either interface removes the property and its cached address;
+ordinary subsequent opens do not silently replace the chosen instance.
+
+This is lifecycle infrastructure only. The memory package still has no allocation
+methods, and no MMU package or chosen MMU handle is advertised. A valid memory
+handle must not be mistaken for implemented physical-memory allocation.
+
+Tests in `1910e57` add three cases for shared property encoding and resolution,
+DR2-style chosen-handle discovery, and closure through both interfaces. Existing
+capacity coverage now allows 255 additional instances: the chosen instance uses
+one of the 256 slots. A missing-property test now expects only unimplemented
+properties to be absent. Debug/release builds passed; the full suite passed with
+**352 tests, 10 skipped, zero failures**. Homebrew deployment-target warnings remain.
+
+The local DR2 loader text at `0x0050A7AC` reads chosen memory and MMU handles;
+`$clm` at `0x0050A884` calls MMU claim before memory claim and then MMU map.
+The regression fixture confirms memory resolves to package 3 while MMU remains
+zero, and memory method calls still fail explicitly for lack of a provider.
+
+Real-media runs used the same ROM/CD, 256 MiB RAM, flat boot, JIT/Ethernet off,
+`-v`, 200,000 steps, and `BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** no further execution progress: **34,176 retired instructions**,
+  92 interpret, four child, four peer, two open, one exit, one empty-service call,
+  and **zero MESH CDBs**. Requests `0x0050A04C` and `0x00509F48` still fail with
+  invalid instance handles. Both client opens return zero; `boot-command` and
+  `setenv` remain undefined. Survey tolerates 103 writes at `0xFF80801C`.
+- **Strict:** the first interpret succeeds, then unmapped write32 at
+  `0xFF80801C` stops execution, unchanged.
+
+Boot, installation, and a runnable OS remain **unverified**. Next work includes
+MMU and memory methods, boot-device support, and the strict-mode write blocker.
+Evidence: `/tmp/dr2-chosen-memory-{build,full-suite,release,survey,strict}.log`.
+Earlier conversational citation IDs in this cycle were unsupported; they are not
+validation evidence. No parity destination was supplied or found; assumed none
+configured, with no mirroring. Cross-tab messaging was unavailable. No media or
+I860 source changes were made.

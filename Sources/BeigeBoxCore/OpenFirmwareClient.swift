@@ -16,10 +16,8 @@ import Foundation
 /// then the arguments, then room for the return values. The handler returns 0 in r3 when the
 /// call was made and -1 when it was not.
 ///
-/// What is NOT here yet: the device tree. Every service that needs one (finddevice, getprop,
-/// open, read) is counted and logged as unimplemented, so a run says exactly which ones the
-/// loader asks for and in which order. Nothing is invented: a service either does what the
-/// specification says or reports that it failed.
+/// The direct-boot tree exposes root, chosen, memory and openprom packages only.
+/// Device instances, methods and disk I/O are not provided by that tree yet.
 public final class OpenFirmwareClient {
     /// How the boot code is placed in memory.
     public enum Mode: String {
@@ -71,6 +69,9 @@ public final class OpenFirmwareClient {
     private let stringBase: UInt32
     private var stringNext: UInt32
     private var stringSlot = 0
+    private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4]
+    private var properties: [UInt32: [String: [UInt8]]] = [:]
+    private var propertyAddresses: [UInt32: [String: UInt32]] = [:]
 
     private init(machine: Machine, handlerAddress: UInt32, stackPointer: UInt32,
                  argumentsAddress: UInt32, arguments: String) {
@@ -82,6 +83,30 @@ public final class OpenFirmwareClient {
         stringBase = UInt32(machine.bus.ramSize - 0x10_0000)
         stringNext = stringBase + 0x2_0000
         claimNext = stringBase
+        func text(_ value: String) -> [UInt8] { Array(value.utf8) + [0] }
+        func cell(_ value: UInt32) -> [UInt8] {
+            [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: value >> $0) }
+        }
+        properties = [
+            1: ["name": text("/"), "#address-cells": cell(1), "#size-cells": cell(1)],
+            2: ["name": text("chosen"), "bootargs": text(arguments)],
+            3: ["name": text("memory"), "device_type": text("memory"),
+                "reg": cell(0) + cell(UInt32(machine.bus.ramSize))],
+            4: ["name": text("openprom"), "model": text("BeigeBox original firmware")]
+        ]
+        forth.findPackage = { [unowned self] path in self.packagePaths[path] }
+        forth.packageProperty = { [unowned self] handle, name in
+            guard let bytes = self.properties[handle]?[name] else { return nil }
+            if let address = self.propertyAddresses[handle]?[name] {
+                return (address, UInt32(bytes.count))
+            }
+            guard let store = self.forth.storeString else {
+                throw Forth.Fault(code: -9, description: "no property storage")
+            }
+            let address = try store(bytes, true)
+            self.propertyAddresses[handle, default: [:]][name] = address
+            return (address, UInt32(bytes.count))
+        }
         forth.output = { [unowned self] bytes in
             self.consoleOutput += bytes
             if self.consoleOutput.count > 65536 {
@@ -227,6 +252,35 @@ public final class OpenFirmwareClient {
         var results: [UInt32] = []
         var failed = false
         switch name {
+        case "finddevice":
+            guard args.count == 1, returns == 1, let path = string(at: args[0]) else {
+                cpu.gpr[3] = .max; return
+            }
+            results = [packagePaths[path] ?? .max]
+        case "peer", "child", "parent":
+            guard args.count == 1, returns == 1 else { cpu.gpr[3] = .max; return }
+            let handle = args[0]
+            if name == "peer" {
+                results = [handle == 0 ? 1 : (handle >= 2 && handle < 4 ? handle + 1 : 0)]
+            } else if name == "child" {
+                results = [handle == 1 ? 2 : 0]
+            } else {
+                results = [handle >= 2 && handle <= 4 ? 1 : 0]
+            }
+        case "getproplen", "getprop":
+            guard args.count == (name == "getprop" ? 4 : 2), returns == 1,
+                  let property = string(at: args[1]) else { cpu.gpr[3] = .max; return }
+            guard let bytes = properties[args[0]]?[property] else {
+                results = [.max]; break
+            }
+            if name == "getprop" {
+                let count = min(bytes.count, Int(args[3]))
+                guard count == 0 || UInt64(args[2]) + UInt64(count) <= UInt64(machine.bus.ramSize) else {
+                    cpu.gpr[3] = .max; return
+                }
+                for offset in 0..<count { machine.bus.ramPointer[Int(args[2]) + offset] = bytes[offset] }
+            }
+            results = [UInt32(bytes.count)]
         case "write":
             // ihandle, address, length: the console the loader prints through.
             let length = Int(args.count > 2 ? args[2] : 0)

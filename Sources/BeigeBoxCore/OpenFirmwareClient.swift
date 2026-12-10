@@ -421,6 +421,31 @@ public final class OpenFirmwareClient {
             } else {
                 results = [handle >= 2 && handle <= 5 ? 1 : 0]
             }
+        case "nextprop":
+            guard args.count == 3, returns == 1,
+                  UInt64(args[2]) + 32 <= UInt64(machine.bus.ramSize),
+                  let previous = args[1] == 0 ? "" : string(at: args[1]) else {
+                cpu.gpr[3] = .max; return
+            }
+            // IEEE 1275-1994 6.3.2.2: a null previous starts enumeration;
+            // end and invalid previous both write an empty, terminated string.
+            let names = properties[args[0]]?.keys.sorted() ?? []
+            var next = ""
+            var flag: UInt32 = .max
+            if properties[args[0]] != nil {
+                if previous.isEmpty {
+                    next = names.first ?? ""
+                    flag = next.isEmpty ? 0 : 1
+                } else if let index = names.firstIndex(of: previous) {
+                    if index + 1 < names.count { next = names[index + 1] }
+                    flag = next.isEmpty ? 0 : 1
+                }
+            }
+            let bytes = Array(next.utf8) + [0]
+            for (offset, byte) in bytes.enumerated() {
+                machine.bus.ramPointer[Int(args[2]) + offset] = byte
+            }
+            results = [flag]
         case "getproplen", "getprop":
             guard args.count == (name == "getprop" ? 4 : 2), returns == 1,
                   let property = string(at: args[1]) else { cpu.gpr[3] = .max; return }

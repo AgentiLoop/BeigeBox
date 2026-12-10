@@ -28,12 +28,24 @@ final class Forth {
     private var base = 10
     private var remaining = 0
     private var depth = 0
+    private var input: Parser?
     var read: ((UInt32, Int) throws -> UInt32)?
     var write: ((UInt32, Int, UInt32) throws -> Void)?
     /// Store bytes in guest memory; true requests definition-lifetime storage.
     var storeString: (([UInt8], Bool) throws -> UInt32)?
 
     init() {
+        primitive("'") { f in
+            guard let input = f.input else { throw Fault(code: -16, description: "no Forth input") }
+            try f.push(f.executionToken(input.requiredName()))
+        }
+        primitive("execute") { f in
+            let token = try f.pop()
+            guard token > 0 && Int(token) <= f.words.count else {
+                throw Fault(code: -9, description: "invalid Forth execution token")
+            }
+            try f.execute(.call(Int(token) - 1))
+        }
         primitive("dup") { f in let x = try f.pop(); try f.push(x); try f.push(x) }
         primitive("drop") { _ = try $0.pop() }
         primitive("swap") { f in let b = try f.pop(), a = try f.pop(); try f.push(b); try f.push(a) }
@@ -129,22 +141,25 @@ final class Forth {
                    budget: Int = 100_000) throws -> [UInt32] {
         let saved = stack, savedReturn = returnStack
         remaining = budget
-        defer { depth = 0 }
+        let savedInput = input
+        defer { depth = 0; input = savedInput }
         do {
             for x in arguments.reversed() { try push(x) }
-            var parser = Parser(source)
+            let parser = Parser(source)
+            input = parser
             while let token = try parser.next() {
                 try tick()
                 switch token.lowercased() {
                 case ":":
                     let name = try parser.required()
-                    let body = try compile(&parser)
+                    let body = try compile(parser)
                     define(name, .body(body))
                 case "value", "constant":
                     let name = try parser.required(), x = try pop()
                     if token.lowercased() == "value" { define(name, .value(x)) }
                     else { define(name, .body([.literal(x)])) }
                 case "to": try assign(try valueID(parser.required()))
+                case "[']": throw Fault(code: -14, description: "compile-only Forth word: [']")
                 case "h#", "d#": try push(number(try parser.required(), radix: token.lowercased() == "h#" ? 16 : 10))
                 case "\"", "s\"":
                     try pushString(parser.string(hexSequences: token == "\""), persistent: false)
@@ -177,6 +192,14 @@ final class Forth {
             throw Fault(code: -32, description: "not a Forth value: \(name)")
         }
         return id
+    }
+    /// One-based dictionary IDs are opaque cells, not host or guest addresses.
+    /// Definitions remain in words after redefinition, so existing tokens stay valid.
+    private func executionToken(_ name: String) throws -> UInt32 {
+        guard let id = dictionary[name.lowercased()] else {
+            throw Fault(code: -13, description: "undefined Forth word: \(name)")
+        }
+        return UInt32(id + 1)
     }
     private func assign(_ id: Int) throws { words[id] = .value(try pop()) }
     @discardableResult
@@ -224,7 +247,7 @@ final class Forth {
         }
     }
 
-    private func compile(_ parser: inout Parser) throws -> [Instruction] {
+    private func compile(_ parser: Parser) throws -> [Instruction] {
         var code: [Instruction] = []
         var controls: [(String, Int)] = []
         func mismatch() -> Fault { Fault(code: -22, description: "unbalanced Forth control structure") }
@@ -246,6 +269,7 @@ final class Forth {
                 guard let (kind, at) = controls.popLast(), kind == "begin" else { throw mismatch() }
                 code.append(token.lowercased() == "until" ? .branchZero(at) : .branch(at))
             case "to": code.append(.assign(try valueID(parser.required())))
+            case "[']": code.append(.literal(try executionToken(parser.requiredName())))
             case "\"", "s\"":
                 code.append(.string(StringLiteral(try parser.string(hexSequences: token == "\""))))
             case "h#", "d#":
@@ -257,11 +281,11 @@ final class Forth {
     }
 
     /// Preserve whitespace and case in the source; only word lookup folds case.
-    private struct Parser {
+    private final class Parser {
         let bytes: [UInt8]
         var index = 0
         init(_ source: String) { bytes = Array(source.utf8) }
-        mutating func next() throws -> String? {
+        func next() throws -> String? {
             while index < bytes.count {
                 while index < bytes.count && bytes[index] <= 32 { index += 1 }
                 guard index < bytes.count else { return nil }
@@ -278,14 +302,22 @@ final class Forth {
             }
             return nil
         }
-        mutating func required() throws -> String {
+        func required() throws -> String {
             guard let token = try next() else { throw Fault(code: -16, description: "missing Forth name") }
             return token
+        }
+        /// Tick parses a name, without interpreting comment words or numeric literals.
+        func requiredName() throws -> String {
+            while index < bytes.count && bytes[index] <= 32 { index += 1 }
+            let start = index
+            while index < bytes.count && bytes[index] > 32 { index += 1 }
+            guard start < index else { throw Fault(code: -16, description: "missing Forth name") }
+            return String(decoding: bytes[start..<index], as: UTF8.self)
         }
         /// IEEE 1275 Annex A: quote followed by '(' starts hexadecimal byte pairs.
         /// Only the word's single delimiter is skipped; string whitespace is data.
         /// Input exhaustion also terminates the string, as with parse.
-        mutating func string(hexSequences: Bool) throws -> [UInt8] {
+        func string(hexSequences: Bool) throws -> [UInt8] {
             if index < bytes.count && bytes[index] <= 32 { index += 1 }
             var output: [UInt8] = []
             func hex(_ byte: UInt8) -> UInt8? {

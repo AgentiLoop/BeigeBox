@@ -63,6 +63,7 @@ public final class OpenFirmwareClient {
 
     /// BEIGEBOX_OF_PRETEND_INTERPRET=1: see the `interpret` case in `handle`.
     private let pretendsInterpret = ProcessInfo.processInfo.environment["BEIGEBOX_OF_PRETEND_INTERPRET"] == "1"
+    private let forth = Forth()
     private unowned let machine: Machine
     /// The next address `claim` hands out when it is asked to choose one: downwards from the
     /// stack, which is itself below the handler.
@@ -76,6 +77,18 @@ public final class OpenFirmwareClient {
         self.argumentsAddress = argumentsAddress
         self.arguments = arguments
         claimNext = stackPointer & ~0xFFF
+        forth.read = { [unowned machine] address, width in
+            guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize) else {
+                throw Forth.Fault(code: -9, description: "Forth read outside RAM")
+            }
+            return try machine.bus.read(address, width: width)
+        }
+        forth.write = { [unowned machine] address, width, value in
+            guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize) else {
+                throw Forth.Fault(code: -9, description: "Forth write outside RAM")
+            }
+            try machine.bus.write(address, width: width, value: value)
+        }
     }
 
     /// Load the medium's Apple_Rhapsody_Loader partition into guest memory and leave the
@@ -166,7 +179,14 @@ public final class OpenFirmwareClient {
             cpu.gpr[3] = UInt32(bitPattern: -1)
             return
         }
-        let count = Int(word(array + 4) ?? 0), returns = Int(word(array + 8) ?? 0)
+        guard UInt64(array) + 12 <= UInt64(machine.bus.ramSize),
+              let countWord = word(array + 4), let returnWord = word(array + 8),
+              countWord <= 16, returnWord <= 16,
+              UInt64(array) + 12 + UInt64(countWord + returnWord) * 4 <= UInt64(machine.bus.ramSize) else {
+            cpu.gpr[3] = .max
+            return
+        }
+        let count = Int(countWord), returns = Int(returnWord)
         var args: [UInt32] = []
         for k in 0..<min(count, 16) { args.append(word(array + 12 + UInt32(k * 4)) ?? 0) }
         calls[name, default: 0] += 1
@@ -221,6 +241,21 @@ public final class OpenFirmwareClient {
             unimplemented[name, default: 0] += 1
             log?("interpret \"\(interpreted.last ?? "")\" — pretended, nothing run")
             results = [UInt32](repeating: 0, count: returns)
+        case "interpret":
+            guard let address = args.first, returns >= 1, let text = string(at: address) else {
+                cpu.gpr[3] = .max
+                return
+            }
+            interpreted.append(text)
+            do {
+                results = [0] + (try forth.clientInterpret(text, arguments: Array(args.dropFirst()), results: returns - 1))
+            } catch let fault as Forth.Fault {
+                results = [UInt32(bitPattern: fault.code)]
+                log?("interpret failed: \(fault.description)")
+            } catch {
+                results = [UInt32(bitPattern: -9)]
+                log?("interpret failed: \(error)")
+            }
         default:
             failed = true
             unimplemented[name, default: 0] += 1
@@ -248,16 +283,17 @@ public final class OpenFirmwareClient {
         try? machine.bus.read(address)
     }
 
-    /// The null-terminated string at a guest address, at most 256 bytes.
+    /// Require a terminator within 64 KiB of RAM. Forth source must retain newlines
+    /// (word separators and line comments), not the diagnostic ASCII replacement.
     private func string(at address: UInt32) -> String? {
         var bytes: [UInt8] = []
-        for k in 0..<256 {
-            guard let pointer = machine.bus.memoryPointer(address &+ UInt32(k), 1) else { return nil }
+        for k in 0..<65536 {
+            guard UInt64(address) + UInt64(k) < UInt64(machine.bus.ramSize),
+                  let pointer = machine.bus.memoryPointer(address + UInt32(k), 1) else { return nil }
             let byte = pointer.pointee
-            if byte == 0 { break }
+            if byte == 0 { return String(decoding: bytes, as: UTF8.self) }
             bytes.append(byte)
         }
-        guard !bytes.isEmpty else { return nil }
-        return String(asciiOf: bytes)
+        return nil
     }
 }

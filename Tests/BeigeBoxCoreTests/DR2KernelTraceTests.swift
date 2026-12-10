@@ -4,6 +4,55 @@ import XCTest
 
 /// Read-only comparison of DR2's empty-name and filesystem-name paths on local media.
 final class DR2KernelTraceTests: XCTestCase {
+    func testLocalDispatchInitializationTrace() throws {
+        guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
+            throw XCTSkip("Requires a local DR2 CD image")
+        }
+        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 256 << 20)
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: URL(fileURLWithPath: path), mode: .flat)
+        let cpu = machine.cpu
+        // Test-only counterfactual; production firmware mapping is unchanged.
+        cpu.ibat = [0x1FFE, 2, 0, 0, 0, 0, 0, 0]
+        cpu.dbat = cpu.ibat
+        var fault = false
+        cpu.exceptionHook = { _, _, _ in fault = true }
+        try machine.run(42_000_000)
+        var entered = false
+        var calls = 0
+        var tail: [String] = []
+        var accesses = 0
+        for _ in 0..<1_000_000 {
+            if fault || client.exited || calls == 2 { break }
+            if cpu.pc == 0x123730 {
+                entered = true
+                print("DR2 dispatch at entry selector=\(try machine.bus.read(0x23EC28)) target=\(String(try machine.bus.read(0x1E02EC), radix: 16))")
+            }
+            if entered {
+                let instruction = try cpu.fetchInstruction()
+                tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16)) r5=\(String(cpu.gpr[5], radix: 16))")
+                if tail.count > 24 { tail.removeFirst() }
+                let op = instruction >> 26
+                if (32...47).contains(op) {
+                    let ra = Int((instruction >> 16) & 31)
+                    let displacement = UInt32(bitPattern: Int32(Int16(bitPattern: UInt16(truncatingIfNeeded: instruction))))
+                    let address = (ra == 0 ? 0 : cpu.gpr[ra]) &+ displacement
+                    if address == 0x23EC28 || address == 0x1E02EC {
+                        accesses += 1
+                        let register = Int((instruction >> 21) & 31)
+                        print("DR2 dispatch access address=\(String(address, radix: 16)) register=\(register) value=\(String(cpu.gpr[register], radix: 16)) tail:\n" + tail.joined(separator: "\n"))
+                    }
+                }
+                if cpu.pc == 0x123B78 { calls += 1 }
+            }
+            try machine.run(1)
+        }
+        XCTAssertTrue(entered)
+        XCTAssertFalse(fault)
+        XCTAssertEqual(calls, 2)
+        XCTAssertGreaterThan(accesses, 0)
+        print("DR2 dispatch stopped retired=\(cpu.retired)")
+    }
+
     func testLocalKernelEntryTranslationTrace() throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")

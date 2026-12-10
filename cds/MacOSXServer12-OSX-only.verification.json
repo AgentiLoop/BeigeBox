@@ -1,0 +1,36 @@
+{
+  "source": "/Users/toddbruss/Documents/GitHub/BeigeBox/cds/MacOSXServer12.iso",
+  "output": "/Users/toddbruss/Documents/GitHub/BeigeBox/cds/MacOSXServer12-OSX-only.iso",
+  "bytes": 681920512,
+  "source_sha256": "c7996ba6f3878a2f73b1a9b2e166af825f10d2c28805baa0b4370956941407de",
+  "output_sha256": "29a7b577835be630d966d089f526ced52d68348ce7a7d45995d1f5761b2c2f4a",
+  "removed_classic_hfs_bytes": 92274688,
+  "changed_map_offsets": [
+    4096
+  ],
+  "preserved_partitions": [
+    {
+      "partition": 9,
+      "name": "MOSX_OF3_Booter",
+      "bytes": 8388608,
+      "sha256": "61218c33aae1d2878717eb2f192ab6440af8ca2522bf57c4f166473e8be768b3",
+      "identical": true
+    },
+    {
+      "partition": 10,
+      "name": "SecondaryLoader",
+      "bytes": 262144,
+      "sha256": "bdb5c9cf607ec8158f8729df20894f9ffdf9a38e53a6d94845004173c37d1eb2",
+      "identical": true
+    },
+    {
+      "partition": 11,
+      "name": "Mac_OS_X_Server_1.2",
+      "bytes": 579862528,
+      "sha256": "264b8f53e91ae3cec7963de2d58863942821650e219ada34fd57a444cb5453cd",
+      "identical": true
+    }
+  ],
+  "boot_verified": false,
+  "note": "Experimental raw Apple-partitioned CD image, not an ISO9660 rebuild. Classic HFS replaced with free space; BootX blessing, loader and UFS preserved at original offsets."
+}

@@ -32,6 +32,7 @@ struct BeigeBoxCommand {
                            use a path from --list-optical; cannot combine with --scsi-cdrom
               --list-optical list inserted data CD/DVD media (standalone; no ROM needed)
               --disk PATH  hard-disk image on IDE channel 0 master (writable)
+              --disk-unit 0|1  IDE disk unit: 0 master (default), 1 slave; requires --disk
               --boot-device PATH  explicit Open Firmware device/partition/file; no disk changes
               --boot-file TEXT    Open Firmware boot-file (requires --boot-device)
               --boot-command TEXT Open Firmware boot-command, default boot (requires --boot-device)
@@ -105,7 +106,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -135,6 +136,14 @@ struct BeigeBoxCommand {
                 throw EmulationError.configuration("\(key) must be in \(range)")
             }
             return value
+        }
+        let diskUnit = try number("--disk-unit", default: 0, range: 0...1)
+        let cdChannel = try number("--cdrom-channel", default: 1, range: 0...1)
+        guard options["--disk-unit"] == nil || options["--disk"] != nil else {
+            throw EmulationError.configuration("--disk-unit requires --disk PATH")
+        }
+        guard options["--disk"] == nil || options["--cdrom"] == nil || diskUnit != 0 || cdChannel != 0 else {
+            throw EmulationError.configuration("Disk and CD-ROM both use IDE0 master; use --disk-unit 1 or --cdrom-channel 1")
         }
         let steps = try number("--steps", default: 1_000_000, range: 1...100_000_000_000_000)
         let ramMiB = try number("--ram-mib", default: 64, range: 1...768)
@@ -183,8 +192,8 @@ struct BeigeBoxCommand {
                 try BlockImage.createBlank(url: image, mebibytes: size)
                 print("Created blank \(size) MiB disk image \(image.path)")
             }
-            try machine.attach(.disk, image: image, channel: 0)
-            print("IDE0 master: disk \(disk)")
+            try machine.attach(.disk, image: image, channel: 0, unit: diskUnit)
+            print("IDE0 \(diskUnit == 0 ? "master" : "slave"): disk \(disk)")
         } else if options["--new-disk-mib"] != nil {
             throw EmulationError.configuration("--new-disk-mib requires --disk PATH")
         }
@@ -197,9 +206,8 @@ struct BeigeBoxCommand {
             print("SCSI ID 3: CD-ROM \(cd)")
         }
         if let cd = options["--cdrom"] {
-            let channel = try number("--cdrom-channel", default: 1, range: 0...1)
-            try machine.attach(.cdrom, image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath), channel: channel)
-            print("IDE\(channel) master: CD-ROM \(cd)")
+            try machine.attach(.cdrom, image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath), channel: cdChannel)
+            print("IDE\(cdChannel) master: CD-ROM \(cd)")
         }
         // BEIGEBOX_MAC: the guest's Ethernet address. The default is locally administered.
         if let text = ProcessInfo.processInfo.environment["BEIGEBOX_MAC"] {

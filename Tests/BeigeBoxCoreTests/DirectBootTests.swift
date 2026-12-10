@@ -57,6 +57,84 @@ final class DirectBootTests: XCTestCase {
     private func machine() throws -> Machine {
         try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 64 << 20)
     }
+    func testNextpropEnumeratesEveryPackageAndSupportsAliasedBuffers() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let expected = [1: ["#address-cells", "#size-cells", "name"],
+                        2: ["bootargs", "memory", "name"],
+                        3: ["device_type", "name", "reg"],
+                        4: ["model", "name"], 5: ["device_type", "name"]]
+        for handle in 1...5 {
+            try machine.bus.write(0x4000, value: 0)
+            for name in expected[handle]! {
+                XCTAssertEqual(try service("nextprop", [UInt32(handle), 0x4000, 0x4000],
+                                           machine: machine, client: client), 1)
+                let bytes = try (0...name.utf8.count).map {
+                    UInt8(try machine.bus.read(0x4000 + UInt32($0), width: 1))
+                }
+                XCTAssertEqual(bytes, Array(name.utf8) + [0])
+                XCTAssertNotEqual(try service("getproplen", [UInt32(handle), 0x4000],
+                                              machine: machine, client: client), .max)
+            }
+            XCTAssertEqual(try service("nextprop", [UInt32(handle), 0x4000, 0x4000],
+                                       machine: machine, client: client), 0)
+            XCTAssertEqual(try machine.bus.read(0x4000, width: 1), 0)
+        }
+        XCTAssertNil(client.unimplemented["nextprop"])
+    }
+
+    func testNextpropNullPreviousInvalidNameAndExactBufferBoundary() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let buffer = UInt32(machine.bus.ramSize - 32)
+        try machine.bus.write(buffer - 1, width: 1, value: 0xA5)
+        XCTAssertEqual(try service("nextprop", [1, 0, buffer], machine: machine, client: client), 1)
+        XCTAssertEqual(try machine.bus.read(buffer, width: 1), UInt32(Character("#").asciiValue!))
+        XCTAssertEqual(try machine.bus.read(buffer - 1, width: 1), 0xA5)
+        for (offset, byte) in (Array("missing".utf8) + [0]).enumerated() {
+            try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        for args: [UInt32] in [[1, 0x4000, buffer], [0, 0, buffer], [.max, 0, buffer]] {
+            try machine.bus.write(buffer, width: 1, value: 0xA5)
+            XCTAssertEqual(try service("nextprop", args, machine: machine, client: client), .max)
+            XCTAssertEqual(try machine.bus.read(buffer, width: 1), 0)
+        }
+    }
+
+    func testNextpropMalformedCallsDoNotWriteResultsOrBuffer() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        for (offset, byte) in (Array("nextprop".utf8) + [0]).enumerated() {
+            try machine.bus.write(0x1100 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        let end = UInt32(machine.bus.ramSize)
+        try machine.bus.write(end - 1, width: 1, value: 0xA5)
+        let cases: [([UInt32], UInt32)] = [
+            ([1, 0], 1), ([1, 0, 0x4000, 0], 1), ([1, 0, 0x4000], 0),
+            ([1, 0, 0x4000], 2), ([1, end, 0x4000], 1),
+            ([1, end - 1, 0x4000], 1), ([1, 0, end - 31], 1), ([1, 0, .max], 1)
+        ]
+        for (args, returns) in cases {
+            try machine.bus.write(0x4000, value: 0xA5A5_A5A5)
+            let cells: [UInt32] = [0x1100, UInt32(args.count), returns] + args + [0xDEAD_BEEF, 0xDEAD_BEEF]
+            for (offset, cell) in cells.enumerated() {
+                try machine.bus.write(0x1000 + UInt32(offset * 4), value: cell)
+            }
+            machine.cpu.gpr[3] = 0x1000
+            client.handle(machine.cpu)
+            XCTAssertEqual(machine.cpu.gpr[3], .max)
+            XCTAssertEqual(try machine.bus.read(0x1000 + UInt32((3 + args.count) * 4)), 0xDEAD_BEEF)
+            XCTAssertEqual(try machine.bus.read(0x4000), 0xA5A5_A5A5)
+            XCTAssertEqual(try machine.bus.read(end - 1, width: 1), 0xA5)
+        }
+    }
+
     func testClientScratchIsOptInBoundedAndBigEndian() throws {
         let bus = try MemoryBus(ramSize: 4096, rom: [UInt8](repeating: 0xA5, count: MemoryBus.romSize))
         let address: UInt32 = 0xFF80_801C

@@ -34,6 +34,7 @@ final class Forth {
     private var remaining = 0
     private var depth = 0
     private var input: Parser?
+    private var configuration: [String: [UInt8]] = ["boot-command": Array("boot".utf8), "boot-file": []]
     var read: ((UInt32, Int) throws -> UInt32)?
     var write: ((UInt32, Int, UInt32) throws -> Void)?
     /// Store bytes in guest memory; true requests definition-lifetime storage.
@@ -50,6 +51,31 @@ final class Forth {
     var findMethod: ((UInt32, String) throws -> UInt32?)?
 
     init() {
+        // A session-local subset, not persistent NVRAM. Reads use temporary guest storage.
+        for name in ["boot-command", "boot-file"] {
+            primitive(name) { f in
+                try f.pushString(f.configuration[name]!, persistent: false)
+            }
+        }
+        primitive("setenv") { f in
+            guard let input = f.input else { throw Fault(code: -16, description: "no Forth input") }
+            let line = try input.configurationText()
+            for _ in line { try f.tick() }
+            let fields = line.split(maxSplits: 1, omittingEmptySubsequences: true) { $0 <= 32 }
+            guard let first = fields.first else { throw Fault(code: -16, description: "missing configuration name") }
+            let name = String(decoding: first, as: UTF8.self).lowercased()
+            guard f.configuration[name] != nil else {
+                throw Fault(code: -13, description: "unsupported configuration variable: \(name)")
+            }
+            let value = fields.count == 2
+                ? Array(fields[1].drop(while: { $0 <= 32 }).reversed().drop(while: { $0 <= 32 }).reversed()) : []
+            guard !value.isEmpty else {
+                try f.emit(Array("Empty configuration value\r\n".utf8))
+                return
+            }
+            try f.emit(value + [13, 10])
+            f.configuration[name] = value
+        }
         primitive("ms") { f in
             var remaining = try f.pop()
             if remaining == 0 { return }
@@ -601,6 +627,14 @@ final class Forth {
         func required() throws -> String {
             guard let token = try next() else { throw Fault(code: -16, description: "missing Forth name") }
             return token
+        }
+        /// setenv consumes the remaining input buffer, not Forth tokens.
+        func configurationText() throws -> [UInt8] {
+            guard bytes.count - index <= 65536 else {
+                throw Fault(code: -18, description: "configuration input too long")
+            }
+            defer { index = bytes.count }
+            return Array(bytes[index...])
         }
         /// Tick parses a name, without interpreting comment words or numeric literals.
         func requiredName() throws -> String {

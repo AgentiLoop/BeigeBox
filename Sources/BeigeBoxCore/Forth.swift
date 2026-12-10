@@ -49,6 +49,9 @@ final class Forth {
     var instancePackage: ((UInt32) throws -> UInt32?)?
     /// Resolve a package method to an execution token in this Forth dictionary.
     var findMethod: ((UInt32, String) throws -> UInt32?)?
+    var setPackageProperty: ((UInt32, String, [UInt8]) throws -> Void)?
+    var frameBufferAddress: (() -> UInt32)?
+    private var packageWords: [UInt32: [String: Int]] = [:]
 
     init(bootFile: String = "") {
         configuration["boot-file"] = Array(bootFile.utf8)
@@ -100,12 +103,39 @@ final class Forth {
         }
         let instanceID = words.count
         define("my-self", .value(0))
+        define("active-package", .value(0))
+        primitive("frame-buffer-adr") { f in
+            guard let address = f.frameBufferAddress else { throw Fault(code: -21, description: "no frame buffer") }
+            try f.push(address())
+        }
+        primitive("encode-int") { f in
+            let value = try f.pop()
+            try f.pushString([24, 16, 8, 0].map { UInt8(truncatingIfNeeded: value >> $0) }, persistent: true)
+        }
+        primitive("property") { f in
+            let name = try f.guestName(), count = try f.pop(), address = try f.pop()
+            guard count <= 0x10_0000, UInt64(address) + UInt64(count) <= 0x1_0000_0000,
+                  let read = f.read, let set = f.setPackageProperty else {
+                throw Fault(code: -9, description: "invalid property storage")
+            }
+            var package = f.activePackage
+            if case .value(let handle) = f.words[instanceID], handle != 0 {
+                package = try f.instancePackage?(handle) ?? package
+            }
+            guard package != 0 else { throw Fault(code: -9, description: "no property package") }
+            var bytes: [UInt8] = []
+            for offset in 0..<count {
+                try f.tick()
+                bytes.append(UInt8(truncatingIfNeeded: try read(address + offset, 1)))
+            }
+            try set(package, name, bytes)
+        }
         primitive("$call-method") { f in
             let handle = try f.pop(), name = try f.guestName()
             guard let package = f.instancePackage else { throw Fault(code: -21, description: "no instance provider") }
             guard let phandle = try package(handle) else { throw Fault(code: -9, description: "invalid instance handle") }
             guard let find = f.findMethod else { throw Fault(code: -21, description: "no method provider") }
-            guard let token = try find(phandle, name) else { throw Fault(code: -13, description: "undefined device method: \(name)") }
+            guard let token = try f.packageWords[phandle]?[name.lowercased()].map({ UInt32($0 + 1) }) ?? find(phandle, name) else { throw Fault(code: -13, description: "undefined device method: \(name)") }
             guard token > 0 && Int(token) <= f.words.count else {
                 throw Fault(code: -9, description: "invalid method execution token")
             }
@@ -193,6 +223,11 @@ final class Forth {
             try f.execute(.call(Int(token) - 1))
         }
         primitive("dup") { f in let x = try f.pop(); try f.push(x); try f.push(x) }
+        primitive("2dup") { f in
+            guard f.stack.count >= 2 else { throw f.underflow() }
+            let a = f.stack[f.stack.count - 2], b = f.stack[f.stack.count - 1]
+            try f.push(a); try f.push(b)
+        }
         primitive("drop") { _ = try $0.pop() }
         primitive("2drop") { f in
             guard f.stack.count >= 2 else { throw f.underflow() }
@@ -207,6 +242,10 @@ final class Forth {
         primitive("rot") { f in
             let c = try f.pop(), b = try f.pop(), a = try f.pop()
             try f.push(b); try f.push(c); try f.push(a)
+        }
+        primitive("-rot") { f in
+            let c = try f.pop(), b = try f.pop(), a = try f.pop()
+            try f.push(c); try f.push(a); try f.push(b)
         }
         primitive("nip") { f in let b = try f.pop(); _ = try f.pop(); try f.push(b) }
         primitive("?dup") { f in let x = try f.pop(); try f.push(x); if x != 0 { try f.push(x) } }
@@ -227,6 +266,31 @@ final class Forth {
             guard let x = f.returnStack.last else { throw f.underflow() }; try f.push(x)
         }
         binary("+", &+); binary("-", &-); binary("*", &*)
+        primitive("d+") { f in
+            let bh = try f.pop(), bl = try f.pop(), ah = try f.pop(), al = try f.pop()
+            let sum = (UInt64(ah) << 32 | UInt64(al)) &+ (UInt64(bh) << 32 | UInt64(bl))
+            try f.push(UInt32(truncatingIfNeeded: sum)); try f.push(UInt32(sum >> 32))
+        }
+        primitive("move") { f in
+            let count = try f.pop(), destination = try f.pop(), source = try f.pop()
+            guard UInt64(source) + UInt64(count) <= 0x1_0000_0000,
+                  UInt64(destination) + UInt64(count) <= 0x1_0000_0000,
+                  let read = f.read, let write = f.write else {
+                throw Fault(code: -9, description: "invalid move range")
+            }
+            for index in 0..<count {
+                try f.tick()
+                let offset = destination > source ? count - 1 - index : index
+                try write(destination + offset, 1, read(source + offset, 1))
+            }
+        }
+        primitive("fill") { f in
+            let byte = try f.pop() & 0xFF, count = try f.pop(), address = try f.pop()
+            guard UInt64(address) + UInt64(count) <= 0x1_0000_0000, let write = f.write else {
+                throw Fault(code: -9, description: "invalid fill range")
+            }
+            for offset in 0..<count { try f.tick(); try write(address + offset, 1, byte) }
+        }
         primitive("um*") { f in
             let b = UInt64(try f.pop()), a = UInt64(try f.pop())
             let product = a * b
@@ -372,6 +436,14 @@ final class Forth {
         return ["read": readToken, "seek": UInt32(words.count)]
     }
 
+    func displayMethods(setColors: @escaping (UInt32, UInt32, UInt32) throws -> Void) -> [String: UInt32] {
+        words.append(.primitive { f in
+            let count = try f.pop(), start = try f.pop(), address = try f.pop()
+            try setColors(address, start, count)
+        })
+        return ["set-colors": UInt32(words.count)]
+    }
+
     
 
     private func primitive(_ name: String, _ body: @escaping (Forth) throws -> Void) {
@@ -400,8 +472,16 @@ final class Forth {
     private func binary(_ name: String, _ body: @escaping (UInt32, UInt32) -> UInt32) {
         primitive(name) { f in let b = try f.pop(), a = try f.pop(); try f.push(body(a, b)) }
     }
+    private var activePackage: UInt32 {
+        guard let id = dictionary["active-package"], case .value(let package) = words[id] else { return 0 }
+        return package
+    }
+    private func wordID(_ name: String) -> Int? {
+        packageWords[activePackage]?[name.lowercased()] ?? dictionary[name.lowercased()]
+    }
     private func define(_ name: String, _ word: Word) {
-        dictionary[name.lowercased()] = words.count
+        if activePackage != 0 { packageWords[activePackage, default: [:]][name.lowercased()] = words.count }
+        else { dictionary[name.lowercased()] = words.count }
         words.append(word)
     }
     private func underflow() -> Fault { Fault(code: -4, description: "Forth stack underflow") }
@@ -424,7 +504,7 @@ final class Forth {
     /// Inputs and outputs are in client-interface order (top of stack first).
     /// Failure restores both stacks; successful definitions persist between calls.
     func interpret(_ source: String, arguments: [UInt32] = [], results: Int = 0,
-                   budget: Int = 100_000) throws -> [UInt32] {
+                   budget: Int = 2_000_000) throws -> [UInt32] {
         let saved = stack, savedReturn = returnStack
         remaining = budget
         let savedInput = input
@@ -477,11 +557,11 @@ final class Forth {
         throw Fault(code: -13, description: "undefined Forth word: \(token)")
     }
     private func resolve(_ token: String) throws -> Instruction {
-        if let id = dictionary[token.lowercased()] { return .call(id) }
+        if let id = wordID(token) { return .call(id) }
         return .literal(try number(token, radix: base))
     }
     private func valueID(_ name: String) throws -> Int {
-        guard let id = dictionary[name.lowercased()] else {
+        guard let id = wordID(name) else {
             throw Fault(code: -32, description: "not an assignable Forth word: \(name)")
         }
         switch words[id] {
@@ -492,7 +572,7 @@ final class Forth {
     /// One-based dictionary IDs are opaque cells, not host or guest addresses.
     /// Definitions remain in words after redefinition, so existing tokens stay valid.
     private func executionToken(_ name: String) throws -> UInt32 {
-        guard let id = dictionary[name.lowercased()] else {
+        guard let id = wordID(name) else {
             throw Fault(code: -13, description: "undefined Forth word: \(name)")
         }
         return UInt32(id + 1)

@@ -2454,3 +2454,54 @@ mapping, functional storage, and verified OS boot/install/run remain
 unresolved. No external implementation copied or external specification
 verification performed. Registry `{}` has no parity destinations; assumed
 none configured, so no mirroring was performed.
+
+## Cycle 49: kernel BAT window and first serial MMIO write (2026-12-10)
+
+Commit `9b1a3d2` adds two local-media regressions that continue beyond ATA
+initialization using the existing Heathrow device model. They allocate BAR0
+and enable PCI memory decoding only in the test fixture. Register offsets
+come from the emulator, not an external implementation or a measured reset:
+DBDMA 0x8000, MESH 0x10000 with DMA 0x8000, sound 0x14000, floppy
+0x15000, VIA 0x16000, and IDE channels 0x20000/0x21000.
+
+Evidence: `Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:114–134,157–189,394–416,499–506,802–829`;
+`Sources/BeigeBoxCore/HeathrowIO.swift:91–135,176–217`;
+`Sources/BeigeBoxCore/Machine.swift:66–74`.
+
+- Both cases start with diagnostic RAM identity BATs and a small identity
+  DBAT for the selected Heathrow aperture. By the serial access, guest
+  execution has replaced the DBAT array with
+  `[0x1FFE,0x12,0xF0001FFE,0xF000003A,0,0,0,0]`.
+- With BAR0 and `AAPL,address` at **0x80800000**, instruction **0x7CA321AE**
+  at **0x11E010** faults: vector **0x300**, DAR **0x80812000**, DSISR
+  **0x42000000**. PCI routing still claims the serial address, but no
+  Heathrow write reaches the bus hook. This isolates translation from PCI
+  decoding rather than misidentifying the failure as absent SCC hardware.
+- With the diagnostic allocation moved to **0xF3000000**, inside the
+  guest-installed BAT window, the same instruction writes byte **9** to
+  **0xF3012000**. The regression stops at **0x11E014**, checks exactly one
+  observed Heathrow write, no CPU exception or panic, and no accesses to
+  Heathrow's unmodeled scratch ranges. The existing compact SCC decode
+  handles this address (`HeathrowIO.swift:205–207`).
+
+Both cases retain all earlier discovery assertions. The positive case is
+only the first serial register write, not completed serial initialization,
+CUDA startup, disk I/O, or an OS boot. A preliminary longer run reached
+44 million retired instructions without a fault, with its final trace in
+0x11DC64–0x11DC7C; its purpose and termination were not established. The
+committed regression instead uses the explicit first-write boundary.
+
+Debug/release builds passed. Full local-media suite: **477 tests, 10 skipped,
+zero failures**. After changing the new hook to capture the machine
+unowned, the debug build and both targeted tests passed again. Logs:
+`/tmp/dr2-cycle49-{final-build,release,full-tests,final-targeted}.log`;
+explorations: `/tmp/dr2-cycle49-{trace,inspect,window}.log`.
+Compiler Sendable and host-library deployment-target warnings remain.
+
+Next follow serial initialization and its delay loop, then the subsequent
+hardware accesses using the kernel-compatible allocation. Initial firmware
+RAM mapping, production device-tree integration, missing NVRAM/ethernet
+properties, functional storage, and OS boot/install/run remain unresolved.
+No production code, guest instructions or media were modified; no external
+implementation copied. Registry `{}` has no configured parity folders;
+assumed no mirroring was required.

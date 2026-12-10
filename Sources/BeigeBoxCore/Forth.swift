@@ -227,6 +227,27 @@ final class Forth {
             guard let x = f.returnStack.last else { throw f.underflow() }; try f.push(x)
         }
         binary("+", &+); binary("-", &-); binary("*", &*)
+        primitive("um*") { f in
+            let b = UInt64(try f.pop()), a = UInt64(try f.pop())
+            let product = a * b
+            try f.push(UInt32(truncatingIfNeeded: product)); try f.push(UInt32(product >> 32))
+        }
+        primitive("bounds") { f in
+            let count = try f.pop(), address = try f.pop()
+            try f.push(address &+ count); try f.push(address)
+        }
+        primitive("erase") { f in
+            let count = try f.pop(), address = try f.pop()
+            guard UInt64(address) + UInt64(count) <= 0x1_0000_0000 else {
+                throw Fault(code: -9, description: "invalid Forth erase range")
+            }
+            if count == 0 { return }
+            guard let write = f.write else { throw Fault(code: -9, description: "no guest memory writer") }
+            for offset in 0..<count {
+                try f.tick()
+                try write(address + offset, 1, 0)
+            }
+        }
         binary("and", &); binary("or", |); binary("xor", ^)
         binary("=", { $0 == $1 ? .max : 0 })
         binary("<", { Int32(bitPattern: $0) < Int32(bitPattern: $1) ? .max : 0 })

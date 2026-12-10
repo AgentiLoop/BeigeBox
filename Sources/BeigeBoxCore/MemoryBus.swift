@@ -79,6 +79,35 @@ public final class MemoryBus {
         let size: UInt32
         let device: any MemoryMappedDevice
     }
+    /// Direct-boot compatibility storage for the loader's post-client-call store.
+    /// This is not a ROM alias or a model of the rest of Apple's firmware workspace.
+    private final class ClientScratch: MemoryMappedDevice {
+        var value: UInt32 = 0
+
+        func read(offset: UInt32, width: Int) throws -> UInt32 {
+            let shift = UInt32((4 - Int(offset) - width) * 8)
+            let mask: UInt32 = width == 4 ? .max : (1 << (width * 8)) - 1
+            return (value >> shift) & mask
+        }
+
+        func write(offset: UInt32, width: Int, value: UInt32) throws {
+            let shift = UInt32((4 - Int(offset) - width) * 8)
+            let mask: UInt32 = width == 4 ? .max : (1 << (width * 8)) - 1
+            self.value = (self.value & ~(mask << shift)) | ((value & mask) << shift)
+        }
+    }
+    private var clientScratch: ClientScratch?
+
+    func installClientScratch() throws {
+        if let clientScratch {
+            clientScratch.value = 0
+            return
+        }
+        let scratch = ClientScratch()
+        try map(base: 0xFF80_801C, size: 4, device: scratch)
+        clientScratch = scratch
+    }
+
     private var devices: [Mapping] = []
 
     public init(ramSize: Int = 64 * 1024 * 1024, rom: [UInt8]) throws {

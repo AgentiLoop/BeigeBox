@@ -19,6 +19,7 @@ final class Forth {
         case string(StringLiteral)
         case output([UInt8])
         case locals(Int, Int), local(Int), assignLocal(Int)
+        case doLoop(Int, Bool), loop(Int), leave(Int)
     }
     private enum Word {
         case primitive((Forth) throws -> Void), body([Instruction]), value(UInt32)
@@ -28,6 +29,7 @@ final class Forth {
     private var dictionary: [String: Int] = [:]
     private(set) var stack: [UInt32] = []
     private var returnStack: [UInt32] = []
+    private var loops: [(index: UInt32, limit: UInt32)] = []
     private var base = 10
     private var remaining = 0
     private var depth = 0
@@ -46,6 +48,12 @@ final class Forth {
     var findMethod: ((UInt32, String) throws -> UInt32?)?
 
     init() {
+        for (name, distance) in [("i", 1), ("j", 2)] {
+            primitive(name) { f in
+                guard f.loops.count >= distance else { throw Fault(code: -26, description: "no Forth loop index") }
+                try f.push(f.loops[f.loops.count - distance].index)
+            }
+        }
         let instanceID = words.count
         define("my-self", .value(0))
         primitive("$call-method") { f in
@@ -280,6 +288,8 @@ final class Forth {
                 switch token.lowercased() {
                 case "if": try executeBody(compile(parser, temporary: true))
                 case "else", "then": throw Fault(code: -22, description: "unbalanced Forth control structure")
+                case "do", "?do", "loop", "leave":
+                    throw Fault(code: -14, description: "compile-only Forth word: \(token)")
                 case ":":
                     let name = try parser.required()
                     let body = try compile(parser)
@@ -391,7 +401,8 @@ final class Forth {
             case .body(let body):
                 try executeBody(body)
             }
-        case .branch, .branchZero: throw Fault(code: -22, description: "branch outside definition")
+        case .branch, .branchZero, .doLoop, .loop, .leave:
+            throw Fault(code: -22, description: "branch outside definition")
         case .locals, .local, .assignLocal:
             throw Fault(code: -22, description: "local outside definition")
         }
@@ -400,12 +411,29 @@ final class Forth {
     private func executeBody(_ body: [Instruction]) throws {
         var pc = 0
         var locals: [UInt32] = []
+        let loopBase = loops.count
+        defer { loops.removeSubrange(loopBase...) }
         while pc < body.count {
             try tick()
             let op = body[pc]; pc += 1
             switch op {
             case .branch(let target): pc = target
             case .branchZero(let target): if try pop() == 0 { pc = target }
+            case .doLoop(let end, let conditional):
+                let start = try pop(), limit = try pop()
+                if conditional && start == limit { pc = end; continue }
+                guard loops.count < 128 else { throw Fault(code: -5, description: "Forth loop depth exceeded") }
+                loops.append((start, limit))
+            case .loop(let target):
+                guard loops.count > loopBase else { throw Fault(code: -26, description: "no Forth loop parameters") }
+                let last = loops.count - 1
+                loops[last].index &+= 1
+                if loops[last].index == loops[last].limit { loops.removeLast() }
+                else { pc = target }
+            case .leave(let target):
+                guard loops.count > loopBase else { throw Fault(code: -26, description: "no Forth loop parameters") }
+                loops.removeLast()
+                pc = target
             case .locals(let inputs, let total):
                 guard stack.count >= inputs else { throw underflow() }
                 locals = Array(repeating: 0, count: total)
@@ -420,6 +448,7 @@ final class Forth {
     private func compile(_ parser: Parser, temporary: Bool = false) throws -> [Instruction] {
         var code: [Instruction] = temporary ? [.branchZero(0)] : []
         var controls: [(String, Int)] = temporary ? [("if", 0)] : []
+        var leaves: [Int: [Int]] = [:]
         var locals: [String: Int] = [:]
         func mismatch() -> Fault { Fault(code: -22, description: "unbalanced Forth control structure") }
         while let token = try parser.next() {
@@ -459,6 +488,18 @@ final class Forth {
                 code[at] = kind == "if" ? .branchZero(code.count) : .branch(code.count)
                 if temporary && controls.isEmpty { return code }
             case "begin": controls.append(("begin", code.count))
+            case "do", "?do":
+                controls.append((token.lowercased(), code.count))
+                code.append(.doLoop(0, token.lowercased() == "?do"))
+            case "loop":
+                guard let (kind, at) = controls.popLast(), kind == "do" || kind == "?do" else { throw mismatch() }
+                code.append(.loop(at + 1))
+                code[at] = .doLoop(code.count, kind == "?do")
+                for leave in leaves.removeValue(forKey: at) ?? [] { code[leave] = .leave(code.count) }
+            case "leave":
+                guard let (_, at) = controls.last(where: { $0.0 == "do" || $0.0 == "?do" }) else { throw mismatch() }
+                leaves[at, default: []].append(code.count)
+                code.append(.leave(0))
             case "until", "again":
                 guard let (kind, at) = controls.popLast(), kind == "begin" else { throw mismatch() }
                 code.append(token.lowercased() == "until" ? .branchZero(at) : .branch(at))

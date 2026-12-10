@@ -17,9 +17,11 @@ final class Forth {
     private enum Instruction {
         case literal(UInt32), call(Int), branch(Int), branchZero(Int), assign(Int)
         case string(StringLiteral)
+        case output([UInt8])
     }
     private enum Word {
         case primitive((Forth) throws -> Void), body([Instruction]), value(UInt32)
+        case deferred(Int?)
     }
     private var words: [Word] = []
     private var dictionary: [String: Int] = [:]
@@ -33,8 +35,35 @@ final class Forth {
     var write: ((UInt32, Int, UInt32) throws -> Void)?
     /// Store bytes in guest memory; true requests definition-lifetime storage.
     var storeString: (([UInt8], Bool) throws -> UInt32)?
+    var output: (([UInt8]) throws -> Void)?
 
     init() {
+        primitive("(.)") { f in
+            let value = Int32(bitPattern: try f.pop())
+            try f.emit(Array((String(value, radix: f.base) + " ").utf8))
+        }
+        define(".", .deferred(words.count - 1))
+        primitive("u.") { f in
+            let value = try f.pop()
+            try f.emit(Array((String(value, radix: f.base) + " ").utf8))
+        }
+        primitive("cr") { try $0.emit([13, 10]) }
+        primitive("space") { try $0.emit([32]) }
+        primitive("emit") { f in try f.emit([UInt8(truncatingIfNeeded: f.pop())]) }
+        primitive("type") { f in
+            let count = try f.pop(), address = try f.pop()
+            guard count <= 65536 else { throw Fault(code: -18, description: "Forth output too long") }
+            if count == 0 { return }
+            guard UInt64(address) + UInt64(count) <= 0x1_0000_0000, let read = f.read else {
+                throw Fault(code: -9, description: "invalid Forth output memory")
+            }
+            var bytes: [UInt8] = []
+            for offset in 0..<count {
+                try f.tick()
+                bytes.append(UInt8(truncatingIfNeeded: try read(address + offset, 1)))
+            }
+            try f.emit(bytes)
+        }
         primitive("'") { f in
             guard let input = f.input else { throw Fault(code: -16, description: "no Forth input") }
             try f.push(f.executionToken(input.requiredName()))
@@ -159,6 +188,8 @@ final class Forth {
                     if token.lowercased() == "value" { define(name, .value(x)) }
                     else { define(name, .body([.literal(x)])) }
                 case "to": try assign(try valueID(parser.required()))
+                case "defer": define(try parser.requiredName(), .deferred(nil))
+                case ".\"": try emit(parser.string(hexSequences: true))
                 case "[']": throw Fault(code: -14, description: "compile-only Forth word: [']")
                 case "h#", "d#": try push(number(try parser.required(), radix: token.lowercased() == "h#" ? 16 : 10))
                 case "\"", "s\"":
@@ -188,10 +219,13 @@ final class Forth {
         return .literal(try number(token, radix: base))
     }
     private func valueID(_ name: String) throws -> Int {
-        guard let id = dictionary[name.lowercased()], case .value = words[id] else {
-            throw Fault(code: -32, description: "not a Forth value: \(name)")
+        guard let id = dictionary[name.lowercased()] else {
+            throw Fault(code: -32, description: "not an assignable Forth word: \(name)")
         }
-        return id
+        switch words[id] {
+        case .value, .deferred: return id
+        default: throw Fault(code: -32, description: "not an assignable Forth word: \(name)")
+        }
     }
     /// One-based dictionary IDs are opaque cells, not host or guest addresses.
     /// Definitions remain in words after redefinition, so existing tokens stay valid.
@@ -201,7 +235,24 @@ final class Forth {
         }
         return UInt32(id + 1)
     }
-    private func assign(_ id: Int) throws { words[id] = .value(try pop()) }
+    private func assign(_ id: Int) throws {
+        let value = try pop()
+        if case .deferred = words[id] {
+            guard value > 0 && Int(value) <= words.count else {
+                throw Fault(code: -9, description: "invalid Forth execution token")
+            }
+            words[id] = .deferred(Int(value) - 1)
+        } else {
+            words[id] = .value(value)
+        }
+    }
+    private func emit(_ bytes: [UInt8]) throws {
+        guard !bytes.isEmpty else { return }
+        guard remaining >= bytes.count else { throw Fault(code: -256, description: "Forth execution budget exhausted") }
+        remaining -= bytes.count
+        guard let output else { throw Fault(code: -21, description: "no Forth output device") }
+        try output(bytes)
+    }
     @discardableResult
     private func pushString(_ bytes: [UInt8], persistent: Bool) throws -> UInt32 {
         guard let storeString else { throw Fault(code: -9, description: "no guest string storage") }
@@ -218,6 +269,7 @@ final class Forth {
         switch instruction {
         case .literal(let x): try push(x)
         case .assign(let id): try assign(id)
+        case .output(let bytes): try emit(bytes)
         case .string(let literal):
             if let address = literal.address {
                 try push(address); try push(UInt32(literal.bytes.count))
@@ -231,6 +283,9 @@ final class Forth {
             switch words[id] {
             case .primitive(let body): try body(self)
             case .value(let x): try push(x)
+            case .deferred(let target):
+                if let target { try execute(.call(target)) }
+                else { try emit(Array("Uninitialized defer word\r\n".utf8)) }
             case .body(let body):
                 var pc = 0
                 while pc < body.count {
@@ -269,6 +324,7 @@ final class Forth {
                 guard let (kind, at) = controls.popLast(), kind == "begin" else { throw mismatch() }
                 code.append(token.lowercased() == "until" ? .branchZero(at) : .branch(at))
             case "to": code.append(.assign(try valueID(parser.required())))
+            case ".\"": code.append(.output(try parser.string(hexSequences: true)))
             case "[']": code.append(.literal(try executionToken(parser.requiredName())))
             case "\"", "s\"":
                 code.append(.string(StringLiteral(try parser.string(hexSequences: token == "\""))))

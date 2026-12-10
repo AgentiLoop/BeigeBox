@@ -224,6 +224,51 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(machine.cpu.gpr[3], .max)
     }
 
+    func testInterpretStringsUseGuestRAMAndPersistentDefinitions() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        func bytes(_ address: UInt32, _ count: Int) throws -> [UInt8] {
+            try (0..<count).map { UInt8(try machine.bus.read(address + UInt32($0), width: 1)) }
+        }
+        let pair = try interpret("\" get-key-map\" \" kbd\"", returns: 5, machine: machine, client: client)
+        XCTAssertEqual(pair[0], 0)
+        XCTAssertEqual(pair[1], 3)
+        XCTAssertEqual(pair[3], 11)
+        XCTAssertNotEqual(pair[2], pair[4])
+        XCTAssertEqual(try bytes(pair[2], 3), Array("kbd".utf8))
+        XCTAssertEqual(try bytes(pair[4], 11), Array("get-key-map".utf8))
+        XCTAssertEqual(try interpret(": model \" Open Firmware, 1.0.5\"(00)\" ;", machine: machine, client: client), [0])
+        let model = try interpret("model", returns: 3, machine: machine, client: client)
+        XCTAssertEqual(model[0], 0)
+        XCTAssertEqual(try bytes(model[2], Int(model[1])), Array("Open Firmware, 1.0.5".utf8) + [0])
+        for _ in 0..<4 {
+            XCTAssertEqual(try interpret("\" overwrite\" drop c@", returns: 2, machine: machine, client: client), [0, 111])
+        }
+        XCTAssertEqual(try interpret("model", returns: 3, machine: machine, client: client), model)
+        XCTAssertEqual(try bytes(model[2], Int(model[1])), Array("Open Firmware, 1.0.5".utf8) + [0])
+        XCTAssertLessThan(model[2], client.stackPointer - 65536)
+    }
+
+    func testStringDictionaryExhaustionIsCaughtWithoutOverwritingStack() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let marker = client.stackPointer - 65536
+        try machine.bus.write(marker, value: 0x12345678)
+        let source = ": large \" " + String(repeating: "x", count: 60000) + "\" ; large"
+        var exhausted = false
+        for _ in 0..<20 {
+            let result = try interpret(source, machine: machine, client: client)
+            if result == [UInt32(bitPattern: -8)] { exhausted = true; break }
+            XCTAssertEqual(result, [0])
+        }
+        XCTAssertTrue(exhausted)
+        XCTAssertEqual(try machine.bus.read(marker), 0x12345678)
+        XCTAssertEqual(try interpret("\" kbd\" drop c@", returns: 2, machine: machine, client: client), [0, 107])
+    }
 
 
     /// The real Rhapsody DR2 CD, when it is in the working copy: the figures

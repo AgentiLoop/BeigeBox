@@ -2255,3 +2255,47 @@ the original production mapping fault, functional SCSI, and verified OS
 boot/install/run remain unresolved. No external implementation was copied.
 Registry `{}` provides no parity destinations; assumed none configured, so no
 mirroring was performed.
+
+## Cycle 45: audio register consumption and floppy discovery (2026-12-10)
+
+Commit `ac8411c` adds three local-media regressions: `davbus` without `reg`,
+`davbus` with `reg`, and the fallback `sound` node with `reg`. Synthetic package
+9 is a root child after MESH; the real loader serializes its test-only
+properties. Production firmware, mappings, guest instructions and media are
+unchanged. The diagnostic BATs and sentinel addresses are not a boot fix.
+
+Evidence in `Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:58–75,106–146,306–335,489–493,572–591`:
+
+- A present `device_type=davbus` succeeds immediately and skips the `sound`
+  search. With only `name` and `device_type`, its `reg` lookup at **0x1A89F0**
+  returns **0xFFFFFFFF** at **0x1A89F4** and still produces the audio-offset
+  panic. No audio offset returns to the caller in that case.
+- With `reg`, both the direct `davbus` path and the fallback `sound` path
+  consume the first big-endian cell. The sentinel payload is
+  **0x78000, 0x89000, 0x9A000**; the regression checks its full length/bytes
+  and the serialized node passed into the property lookup.
+- The load at **0x1A8A00** is **0x80690000**. The caller receives **0x78000**
+  at **0x1A80D8**, adds I/O base **0x12340000**, and stores **0x123B8000**
+  at **0x25AAB0**. The store at **0x1A80E0**, instruction **0x907D003C**,
+  its effective address and the resulting RAM word are checked.
+- Both successful audio cases proceed to `AAPL,connector=floppy` at
+  **0x1A8A80**, then `AAPL,connector=swim` at **0x1A8A9C**. Each search
+  returns **0xFFFFFFFF** at **0x1A8A84** and **0x1A8AA0**, respectively.
+  The next panic is `panic: Uhmmm.. I can't get this machine's floppy offset\n`.
+
+All three cases stop on the second recursive console dispatch without a CPU
+exception. Temporary exploratory instruction prints were removed; the retained
+tail remains bounded to 32 entries. The first run exposed the previous audio
+search/panic expectations, which were replaced with the measured assertions.
+
+Debug/release builds passed. Full local-media suite: **464 tests, 10 skipped,
+zero failures**, including all 16 platform-identity tests. Evidence:
+`/tmp/dr2-cycle45-trace.log`, `/tmp/dr2-cycle45-final-build.log`,
+`/tmp/dr2-cycle45-release.log`, `/tmp/dr2-cycle45-full-tests.log`.
+Compiler and host-library deployment-target warnings remain nonfatal.
+
+Next investigate the floppy connector/property requirements. Actual hardware
+bases, the original production mapping fault, functional storage and verified
+OS boot/install/run remain unresolved. No external implementation was copied
+or external specification verification performed. Registry `{}` supplies no
+parity destinations; assumed none configured, so no mirroring was performed.

@@ -111,8 +111,16 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceATA(type: "ATA", registers: true)
     }
 
-    private func traceATA(type: String? = nil, registers: Bool = false) throws {
-        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true, viaType: "cuda", viaRegisters: true, followATA: true, ataType: type, ataRegisters: registers)
+    func testLocalGossamerMappedHeathrowTrace() throws {
+        try traceATA(type: "ide", registers: true, mappedIO: true)
+    }
+
+    func testLocalGossamerKernelWindowHeathrowTrace() throws {
+        try traceATA(type: "ide", registers: true, mappedIO: true, ioBase: 0xF3000000)
+    }
+
+    private func traceATA(type: String? = nil, registers: Bool = false, mappedIO: Bool = false, ioBase: UInt32 = 0x80800000) throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true, viaType: "cuda", viaRegisters: true, followATA: true, ataType: type, ataRegisters: registers, mappedIO: mappedIO, ioBase: ioBase)
     }
 
     private func traceIdentity(propertyName: String, dbdmaNode: Bool = false, addressProperty: String? = nil,
@@ -123,7 +131,8 @@ final class DR2PlatformIdentityTests: XCTestCase {
                                audioRegisters: Bool = false, floppyConnector: String? = nil,
                                floppyRegisters: Bool = false, viaType: String? = nil,
                                viaRegisters: Bool = false, followATA: Bool = false,
-                               ataType: String? = nil, ataRegisters: Bool = false) throws {
+                               ataType: String? = nil, ataRegisters: Bool = false, mappedIO: Bool = false,
+                               ioBase: UInt32 = 0x80800000) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -145,32 +154,33 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var floppyProperties: [String] = []
         var viaProperties: [String] = []
         var ataProperties: [String] = []
-        // Distinct sentinel cells test consumption, not a proposed hardware base.
-        let addressWords: [UInt32] = [0x12340000, 0x23450000, 0x34560000, 0x45670000, 0x56780000]
+        // Sentinel cells test consumption. mappedIO instead uses existing Heathrow decodes;
+        // its BAR allocation is diagnostic, not a proposed production firmware contract.
+        let addressWords: [UInt32] = [mappedIO ? ioBase : 0x12340000, 0x23450000, 0x34560000, 0x45670000, 0x56780000]
         let addressBytes = addressWords.prefix(addressProperty == "AAPL,address" ? 1 : 5).flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
-        let registerWords: [UInt32] = [0x00012000, 0x00023000, 0x00034000]
+        let registerWords: [UInt32] = mappedIO ? [0x8000, 0xD00, 0] : [0x00012000, 0x00023000, 0x00034000]
         let registerBytes = registerWords.flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
-        let meshWords: [UInt32] = [0x00045000, 0x00056000, 0x00067000]
+        let meshWords: [UInt32] = mappedIO ? [0x10000, 0x100, 0x8000] : [0x00045000, 0x00056000, 0x00067000]
         let meshBytes = meshWords.flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
-        let audioWords: [UInt32] = [0x00078000, 0x00089000, 0x0009A000]
+        let audioWords: [UInt32] = mappedIO ? [0x14000, 0x100, 0] : [0x00078000, 0x00089000, 0x0009A000]
         let audioBytes = audioWords.flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
-        let floppyWords: [UInt32] = [0x000AB000, 0x000BC000, 0x000CD000]
+        let floppyWords: [UInt32] = mappedIO ? [0x15000, 0x1000, 0] : [0x000AB000, 0x000BC000, 0x000CD000]
         let floppyBytes = floppyWords.flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
-        let viaWords: [UInt32] = [0x000DE000, 0x000EF000, 0x000F1000]
+        let viaWords: [UInt32] = mappedIO ? [0x16000, 0x2000, 0] : [0x000DE000, 0x000EF000, 0x000F1000]
         let viaBytes = viaWords.flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
-        let ataWords: [UInt32] = [0x00123000, 0x00145000, 0x00167000, 0x00189000, 0x001AB000, 0x001CD000]
+        let ataWords: [UInt32] = mappedIO ? [0x20000, 0x1000, 0x21000, 0x1000, 0, 0] : [0x00123000, 0x00145000, 0x00167000, 0x00189000, 0x001AB000, 0x001CD000]
         let ataBytes = ataWords.flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
@@ -383,9 +393,23 @@ final class DR2PlatformIdentityTests: XCTestCase {
         }
         cpu.ibat = [0x1FFE, 2, 0, 0, 0, 0, 0, 0]
         cpu.dbat = cpu.ibat
+        if mappedIO {
+            // Diagnostic firmware allocation, not a measured board reset or production contract.
+            try machine.heathrow.write(offset: 0x10, width: 4, value: addressWords[0].byteSwapped)
+            try machine.heathrow.write(offset: 4, width: 2, value: 0x0200)
+            cpu.dbat[2] = addressWords[0] | 0xE
+            cpu.dbat[3] = addressWords[0] | 0x2A
+            XCTAssertTrue(machine.pciMemory.claims(addressWords[0] + 0x16000, for: machine.heathrow))
+        }
         var fault: (UInt32, UInt32, UInt32)?
         cpu.exceptionHook = { vector, pc, status in fault = (vector, pc, status) }
         try machine.run(42_000_000)
+        var ioWrites: [(UInt32, Int, UInt32)] = []
+        if mappedIO {
+            machine.bus.accessHook = { [unowned machine] address, width, write, value in
+                if write && machine.heathrow.decodes(address) { ioWrites.append((address, width, value)) }
+            }
+        }
         var entered = false
         var unsupported = false
         var comparisons: [String] = []
@@ -475,6 +499,10 @@ final class DR2PlatformIdentityTests: XCTestCase {
             if cpu.pc == 0x123730 { entered = true }
             if entered {
                 let instruction = try cpu.fetchInstruction()
+                if mappedIO && cpu.pc == 0x11E014 {
+                    stop = "serial MMIO write"
+                    break
+                }
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
                 if tail.count > 32 { tail.removeFirst() }
                 if followATA {
@@ -512,7 +540,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
                         ataDestinations.append(cpu.gpr[29] + displacement)
                     }
                     // Both offset stores are complete; sentinel addresses must not be used as hardware.
-                    if cpu.pc == 0x1A815C { stop = "ATA offsets"; break }
+                    if cpu.pc == 0x1A815C && !mappedIO { stop = "ATA offsets"; break }
                 }
                 if let viaType {
                     if cpu.pc == 0x1A8BF0 || cpu.pc == 0x1A8C20 {
@@ -771,7 +799,31 @@ final class DR2PlatformIdentityTests: XCTestCase {
         XCTAssertEqual(supplied, 1)
         XCTAssertEqual(unsupported, propertyName == "model")
         XCTAssertEqual(comparisons.last, propertyName == "compatible" ? "AAPL,Gossamer" : "AAPL,3500")
-        XCTAssertNil(fault)
+        if mappedIO {
+            XCTAssertEqual(cpu.dbat, [0x1FFE, 0x12, 0xF0001FFE, 0xF000003A, 0, 0, 0, 0])
+            XCTAssertEqual(try machine.bus.read(0x11E010), 0x7CA321AE)
+            XCTAssertEqual(machine.heathrow.baseAddress, ioBase)
+            XCTAssertEqual(machine.heathrow.command, 2)
+            XCTAssertTrue(machine.pciMemory.claims(ioBase + 0x12000, for: machine.heathrow))
+            XCTAssertTrue(machine.heathrow.unmodeledAccesses.isEmpty)
+            if ioBase == 0x80800000 {
+                XCTAssertEqual(fault?.0, 0x300)
+                XCTAssertEqual(fault?.1, 0x11E010)
+                XCTAssertEqual(fault?.2, 0)
+                XCTAssertEqual(cpu.dar, ioBase + 0x12000)
+                XCTAssertEqual(cpu.dsisr, 0x42000000)
+                XCTAssertTrue(ioWrites.isEmpty)
+            } else {
+                XCTAssertNil(fault)
+                XCTAssertEqual(cpu.pc, 0x11E014)
+                XCTAssertEqual(ioWrites.count, 1)
+                XCTAssertEqual(ioWrites.first?.0, ioBase + 0x12000)
+                XCTAssertEqual(ioWrites.first?.1, 1)
+                XCTAssertEqual(ioWrites.first?.2, 9)
+            }
+        } else {
+            XCTAssertNil(fault)
+        }
         XCTAssertEqual(dispatchCalls, viaRegisters ? 0 : follow53C94 || addressProperty == nil || (followHammerhead && !dmaRegisters) || (followESCC && !meshRegisters) ? 2 : 0)
         XCTAssertEqual(messages, viaRegisters ? [] : floppyRegisters ? ["panic: Uhmmm.. I can't get this machine's via offset\n"] : audioRegisters ? ["panic: Uhmmm.. I can't get this machine's floppy offset\n"] : follow53C94 ? ["panic: Uhmmm.. I can't get this machine's audio offset\n"] : meshRegisters ? [] : followESCC ? [esccNode
             ? "panic: Uhmmm.. I can't get this machine's scsi internal offset\n"
@@ -821,7 +873,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         if followESCC {
             XCTAssertEqual(esccResult, esccNode ? 1 : UInt32.max)
             XCTAssertEqual(esccProperties, esccNode ? ["device_type", "name"] : [])
-            XCTAssertEqual(stop, followATA ? "ATA offsets" : viaRegisters ? "VIA and NVRAM offsets" : meshRegisters && !follow53C94 ? "MESH successor" : "recursive dispatch")
+            XCTAssertEqual(stop, mappedIO ? (ioBase == 0x80800000 ? "CPU exception" : "serial MMIO write") : followATA ? "ATA offsets" : viaRegisters ? "VIA and NVRAM offsets" : meshRegisters && !follow53C94 ? "MESH successor" : "recursive dispatch")
             XCTAssertEqual(queries, ["compatible", "model", "clock-frequency", "AAPL,address", "reg"])
             XCTAssertEqual(serialOffset, esccNode ? 0x12000 : nil)
             XCTAssertEqual(meshSearch, esccNode ? ["name", "mesh"] : [])

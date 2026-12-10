@@ -590,3 +590,52 @@ Evidence: `/tmp/dr2-method-{build,regression,full-suite,release,survey,strict}.l
 No parity destination was supplied or identified; assuming none configured, no
 mirror was performed. Cross-tab messaging was unavailable. No I860 source or
 media changes were made.
+
+## Cycle 12: bounded counted loops (2026-12-10)
+
+Original implementation `e2db029` adds compiled `do`, `?do`, `loop`, and `leave`,
+with runtime `i` and `j` indices. Nine regression tests are in `40c682e`.
+
+- Loop indices wrap as 32-bit cells; `loop` increments by one and ends when the
+  index reaches the limit. Equal bounds skip `?do`, but enter `do`.
+- Loop frames are separate from user return-stack cells, limited to 128 live
+  frames, and cleaned up on body return or fault. Helper words can read enclosing
+  indices. Nested `leave` targets the innermost compiled counted loop.
+- Existing execution budgets bound long or full-wrap loops. Malformed structures
+  fail before publishing a definition.
+- This remains a subset: `+loop`, `unloop`, and standalone interpreted counted
+  loops are not implemented. Counted loops inside temporary `if` bodies work.
+  Compiler control words take precedence over user definitions with those names;
+  full dictionary shadowing and complete firmware compatibility are not established.
+
+Validation:
+
+- Debug and release builds passed; nine focused loop tests passed.
+- Initial full suite: 331 tests, 10 skipped, one failure. The deferred-recursion
+  fixture used the newly reserved name `loop`. Commit `154adb5` renames it to
+  `cycle`, preserving the recursion-limit assertion.
+- Full suite after that fixture change: **331 tests, 10 skipped, zero failures**.
+- Existing Homebrew dylib deployment-target warnings remain.
+
+Real DR2 runs used the same ROM/CD and options as cycle 11, including 256 MiB
+RAM, flat direct boot, JIT/Ethernet off, `-v`, 200,000 steps, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** request `0x0050A04C` now fails on undefined `4+` instead of `do`.
+  This shows further compilation, not successful keyboard execution.
+- Memory request `0x00509F48` still fails with invalid instance handle; request
+  `0x0050AD4C` still fails on `3drop`. Both client opens return zero.
+- Totals remain **34,176 retired instructions**, 92 interpret calls, four peer,
+  four child, two open, one exit, one empty-service call, and **zero MESH CDBs**.
+  Survey tolerates 103 writes at `0xFF80801C`.
+- **Strict:** first interpret succeeds, then unmapped write32 at `0xFF80801C`
+  stops execution, unchanged.
+
+Kernel boot, installation, and a runnable system remain **unverified**. Remaining
+work includes missing vocabulary, production memory/MMU services, boot devices,
+and the strict-mode write blocker.
+
+Evidence: `/tmp/dr2-loops-{build,regression,full-suite,full-suite-fixed,release,survey,strict}.log`.
+No parity destination was supplied or identified; assuming none configured, no
+mirror was performed. Cross-tab messaging was unavailable. No I860 source or
+media changes were made.

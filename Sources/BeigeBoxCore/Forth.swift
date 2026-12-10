@@ -138,6 +138,10 @@ final class Forth {
         }
         primitive("dup") { f in let x = try f.pop(); try f.push(x); try f.push(x) }
         primitive("drop") { _ = try $0.pop() }
+        primitive("3drop") { f in
+            guard f.stack.count >= 3 else { throw f.underflow() }
+            f.stack.removeLast(3)
+        }
         primitive("swap") { f in let b = try f.pop(), a = try f.pop(); try f.push(b); try f.push(a) }
         primitive("over") { f in guard f.stack.count >= 2 else { throw f.underflow() }; try f.push(f.stack[f.stack.count - 2]) }
         primitive("rot") { f in
@@ -172,6 +176,7 @@ final class Forth {
         unary("invert", ~); unary("not", ~)
         unary("negate", { 0 &- $0 }); unary("0=", { $0 == 0 ? .max : 0 })
         unary("1+", { $0 &+ 1 }); unary("1-", { $0 &- 1 })
+        unary("4+", { $0 &+ 4 })
         unary("2*", { $0 &* 2 }); unary("2/", { UInt32(bitPattern: Int32(bitPattern: $0) >> 1) })
         primitive("hex") { $0.base = 16 }; primitive("decimal") { $0.base = 10 }
         primitive("true") { try $0.push(.max) }; primitive("false") { try $0.push(0) }

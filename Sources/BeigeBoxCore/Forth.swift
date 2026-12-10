@@ -191,6 +191,7 @@ final class Forth {
         binary("and", &); binary("or", |); binary("xor", ^)
         binary("=", { $0 == $1 ? .max : 0 })
         binary("<", { Int32(bitPattern: $0) < Int32(bitPattern: $1) ? .max : 0 })
+        binary(">=", { Int32(bitPattern: $0) >= Int32(bitPattern: $1) ? .max : 0 })
         binary("u<", { $0 < $1 ? .max : 0 })
         binary("lshift", { $1 < 32 ? $0 << $1 : 0 })
         binary("rshift", { $1 < 32 ? $0 >> $1 : 0 })

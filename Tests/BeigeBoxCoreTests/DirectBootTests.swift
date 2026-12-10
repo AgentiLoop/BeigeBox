@@ -683,6 +683,58 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), original)
     }
 
+    func testBootDiskTraceReportsRawAndPartitionTransfers() throws {
+        let (url, code) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try FileHandle(forUpdating: url)
+        try writer.truncate(atOffset: 12 * 512)
+        try writer.close()
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        var lines: [String] = []
+        client.log = { lines.append($0) }
+        let raw = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
+        let partition = try interpret("\" /boot-disk:1\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertTrue(lines.contains("boot-disk open /boot-disk handle=0x00010001 start=0 size=6144"))
+        XCTAssertTrue(lines.contains("boot-disk open /boot-disk:1 handle=0x00010002 start=2048 size=4096"))
+        XCTAssertEqual(try service("seek", [raw, 0, 2048], machine: machine, client: client), 0)
+        XCTAssertEqual(try service("read", [raw, 0x8000, 32], machine: machine, client: client), 32)
+        XCTAssertEqual(try interpret("0 0 \" seek\" \(partition) $call-method", returns: 2,
+                                     machine: machine, client: client), [0, 0])
+        XCTAssertEqual(try interpret("36864 32 \" read\" \(partition) $call-method", returns: 2,
+                                     machine: machine, client: client), [0, 32])
+        let prefix = code.prefix(16).map { String(format: "%02X", $0) }.joined()
+        XCTAssertTrue(lines.contains("boot-disk seek handle=0x00010001 position=2048 absolute=2048"))
+        XCTAssertTrue(lines.contains("boot-disk seek handle=0x00010002 position=0 absolute=2048"))
+        XCTAssertTrue(lines.contains("boot-disk read handle=0x00010001 position=2048 absolute=2048 address=0x00008000 requested=32 actual=32 prefix=\(prefix)"))
+        XCTAssertTrue(lines.contains("boot-disk read handle=0x00010002 position=0 absolute=2048 address=0x00009000 requested=32 actual=32 prefix=\(prefix)"))
+        XCTAssertEqual(Array(machine.bus.ram[0x8000..<0x8020]), Array(code.prefix(32)))
+        XCTAssertEqual(Array(machine.bus.ram[0x9000..<0x9020]), Array(code.prefix(32)))
+        XCTAssertTrue(client.consoleOutput.isEmpty)
+    }
+
+    func testBootDiskTraceDistinguishesShortEOFAndRejectedTransfers() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        var lines: [String] = []
+        client.log = { lines.append($0) }
+        let handle = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertEqual(try service("seek", [handle, 0, 2558], machine: machine, client: client), 0)
+        XCTAssertEqual(try service("seek", [handle, 0, 2561], machine: machine, client: client), .max)
+        XCTAssertEqual(try service("read", [handle, .max, 4], machine: machine, client: client), .max)
+        try machine.bus.write(0x8000, value: 0x11223344)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 2)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0xA5A53344)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 0)
+        XCTAssertTrue(lines.contains("boot-disk seek rejected handle=0x00010001 position=2561"))
+        XCTAssertTrue(lines.contains("boot-disk read rejected handle=0x00010001 address=0xFFFFFFFF requested=4"))
+        XCTAssertTrue(lines.contains("boot-disk read handle=0x00010001 position=2558 absolute=2558 address=0x00008000 requested=4 actual=2 prefix=A5A5"))
+        XCTAssertTrue(lines.contains("boot-disk read handle=0x00010001 position=2560 absolute=2560 address=0x00008000 requested=4 actual=0"))
+        XCTAssertTrue(client.consoleOutput.isEmpty)
+    }
+
     func testPartitionStreamsAreIndependentAndCloseReopenResets() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }

@@ -16,8 +16,8 @@ import Foundation
 /// then the arguments, then room for the return values. The handler returns 0 in r3 when the
 /// call was made and -1 when it was not.
 ///
-/// The direct-boot tree includes memory and a read-only raw /boot-disk stream.
-/// Partition/filesystem loading and MMU methods are not yet supported.
+/// The direct-boot tree includes memory and read-only /boot-disk partition streams.
+/// Filesystem loading and MMU methods are not yet supported.
 public final class OpenFirmwareClient {
     /// How the boot code is placed in memory.
     public enum Mode: String {
@@ -67,7 +67,13 @@ public final class OpenFirmwareClient {
     private let memory: FirmwareMemory
     private let bootMedium: FileHandle
     private let bootMediumSize: UInt64
-    private var streamPositions: [UInt32: UInt64] = [:]
+    private struct Stream {
+        let start: UInt64
+        let size: UInt64
+        var position: UInt64 = 0
+    }
+    private let partitions: [ApplePartitionMap.Entry]
+    private var streams: [UInt32: Stream] = [:]
     private let stringBase: UInt32
     private var stringNext: UInt32
     private var stringSlot = 0
@@ -79,10 +85,12 @@ public final class OpenFirmwareClient {
     private var chosenMemory: UInt32 = 0
 
     private init(machine: Machine, handlerAddress: UInt32, stackPointer: UInt32,
-                 argumentsAddress: UInt32, arguments: String, bootMedium: FileHandle, bootMediumSize: UInt64) {
+                 argumentsAddress: UInt32, arguments: String, bootMedium: FileHandle, bootMediumSize: UInt64,
+                 partitions: [ApplePartitionMap.Entry]) {
         self.machine = machine
         self.bootMedium = bootMedium
         self.bootMediumSize = bootMediumSize
+        self.partitions = partitions
         self.handlerAddress = handlerAddress
         self.stackPointer = stackPointer
         self.argumentsAddress = argumentsAddress
@@ -209,7 +217,8 @@ public final class OpenFirmwareClient {
         let client = OpenFirmwareClient(machine: machine, handlerAddress: handler,
                                         stackPointer: UInt32(ramSize - 0x1_0000),
                                         argumentsAddress: handler + 0x40, arguments: arguments,
-                                        bootMedium: try FileHandle(forReadingFrom: url), bootMediumSize: medium.size)
+                                        bootMedium: try FileHandle(forReadingFrom: url), bootMediumSize: medium.size,
+                                        partitions: map.entries)
         client.log = log
 
         var segments: [String] = []
@@ -273,19 +282,40 @@ public final class OpenFirmwareClient {
     }
 
     private func openDevice(_ path: String) -> UInt32 {
-        // Exact raw-medium path only: no aliases, partition suffixes or filenames.
-        guard path == "/memory" || path == "/boot-disk", let package = packagePaths[path],
-              instances.count < 256, nextInstance < UInt32.max else { return 0 }
+        // /boot-disk:N selects a decimal, 1-based APM entry; zero selects the raw medium.
+        // Aliases and filenames are not supported.
+        guard instances.count < 256, nextInstance < UInt32.max else { return 0 }
+        let package: UInt32
+        var stream: Stream?
+        if path == "/memory" {
+            package = 3
+        } else if path == "/boot-disk" || path.hasPrefix("/boot-disk:") {
+            package = 5
+            let suffix = path == "/boot-disk" ? "0" : String(path.dropFirst("/boot-disk:".count))
+            guard !suffix.isEmpty, suffix.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
+                  let index = UInt32(suffix) else { return 0 }
+            if index == 0 {
+                stream = Stream(start: 0, size: bootMediumSize)
+            } else {
+                guard let entry = partitions.first(where: { $0.index == Int(index) }) else { return 0 }
+                let start = UInt64(entry.start) * UInt64(ApplePartitionMap.blockSize)
+                let size = UInt64(entry.blocks) * UInt64(ApplePartitionMap.blockSize)
+                guard size > 0, start <= bootMediumSize, size <= bootMediumSize - start else { return 0 }
+                stream = Stream(start: start, size: size)
+            }
+        } else {
+            return 0
+        }
         let handle = nextInstance
         nextInstance += 1
         instances[handle] = package
-        if package == 5 { streamPositions[handle] = 0 }
+        if let stream { streams[handle] = stream }
         return handle
     }
 
     private func closeDevice(_ handle: UInt32) {
         instances.removeValue(forKey: handle)
-        streamPositions.removeValue(forKey: handle)
+        streams.removeValue(forKey: handle)
         if handle == chosenMemory {
             properties[2]?.removeValue(forKey: "memory")
             propertyAddresses[2]?.removeValue(forKey: "memory")
@@ -294,23 +324,23 @@ public final class OpenFirmwareClient {
     }
 
     private func seekStream(_ handle: UInt32, position: UInt64) -> UInt32 {
-        guard streamPositions[handle] != nil, position <= bootMediumSize else { return .max }
-        streamPositions[handle] = position
+        guard let stream = streams[handle], position <= stream.size else { return .max }
+        streams[handle]?.position = position
         return 0
     }
 
     private func readStream(_ handle: UInt32, address: UInt32, count: UInt32) -> UInt32 {
         // Bound each host operation, and validate the full requested guest buffer first.
-        guard let position = streamPositions[handle], count <= 0x10_0000,
+        guard let stream = streams[handle], count <= 0x10_0000,
               UInt64(address) + UInt64(count) <= UInt64(machine.bus.ramSize) else { return .max }
-        let length = Int(min(UInt64(count), bootMediumSize - position))
+        let length = Int(min(UInt64(count), stream.size - stream.position))
         if length == 0 { return 0 }
         do {
-            try bootMedium.seek(toOffset: position)
+            try bootMedium.seek(toOffset: stream.start + stream.position)
             let data = try bootMedium.read(upToCount: length) ?? Data()
             let bytes = Array(data)
             machine.bus.writeDMA(address, bytes: bytes[...])
-            streamPositions[handle] = position + UInt64(bytes.count)
+            streams[handle]?.position = stream.position + UInt64(bytes.count)
             return UInt32(bytes.count)
         } catch {
             log?("boot-disk read failed: \(error)")

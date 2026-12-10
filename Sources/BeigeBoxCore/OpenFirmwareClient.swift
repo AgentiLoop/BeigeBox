@@ -213,8 +213,25 @@ public final class OpenFirmwareClient {
                 self.readStream(handle, address: address, count: count)
             },
             seek: { [unowned self] handle, position in self.seekStream(handle, position: position) })
+        let displayMethods = forth.displayMethods { [unowned machine] address, start, count in
+            guard start <= 256, count <= 256 - start,
+                  UInt64(address) + UInt64(count) * 3 <= UInt64(machine.bus.ramSize) else {
+                throw Forth.Fault(code: -9, description: "invalid display palette")
+            }
+            for index in 0..<Int(count) * 3 {
+                machine.video.palette[Int(start) * 3 + index] = machine.bus.ramPointer[Int(address) + index]
+            }
+        }
+        forth.frameBufferAddress = { Self.displayBase }
+        forth.setPackageProperty = { [unowned self] package, name, bytes in
+            guard self.properties[package] != nil else {
+                throw Forth.Fault(code: -9, description: "invalid property package")
+            }
+            self.properties[package]?[name] = bytes
+            self.propertyAddresses[package]?.removeValue(forKey: name)
+        }
         forth.findMethod = { package, name in
-            package == 3 ? memoryMethods[name] : (package == 5 ? streamMethods[name] : nil)
+            package == 3 ? memoryMethods[name] : (package == 5 ? streamMethods[name] : (package == 6 ? displayMethods[name] : nil))
         }
         forth.packageProperty = { [unowned self] handle, name in
             guard let bytes = self.properties[handle]?[name] else { return nil }
@@ -236,13 +253,15 @@ public final class OpenFirmwareClient {
             self.log?("Forth output: " + String(asciiOf: bytes))
         }
         forth.read = { [unowned machine] address, width in
-            guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize) else {
+            guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize)
+                || (address >= Self.displayBase && UInt64(address) + UInt64(width) <= UInt64(Self.displayBase) + UInt64(Self.displayWidth * Self.displayHeight)) else {
                 throw Forth.Fault(code: -9, description: "Forth read outside RAM")
             }
             return try machine.bus.read(address, width: width)
         }
         forth.write = { [unowned machine] address, width, value in
-            guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize) else {
+            guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize)
+                || (address >= Self.displayBase && UInt64(address) + UInt64(width) <= UInt64(Self.displayBase) + UInt64(Self.displayWidth * Self.displayHeight)) else {
                 throw Forth.Fault(code: -9, description: "Forth write outside RAM")
             }
             try machine.bus.write(address, width: width, value: value)
@@ -501,6 +520,18 @@ public final class OpenFirmwareClient {
         case "close":
             guard args.count == 1, returns == 0 else { cpu.gpr[3] = .max; return }
             closeDevice(args[0])
+        case "call-method":
+            guard args.count >= 2, returns >= 1, let method = string(at: args[0]),
+                  method.utf8.allSatisfy({ $0 > 32 && $0 != 34 }) else { cpu.gpr[3] = .max; return }
+            do {
+                results = [0] + (try forth.clientInterpret("\" \(method)\" h# \(String(args[1], radix: 16)) $call-method",
+                    arguments: Array(args.dropFirst(2)), results: returns - 1))
+            } catch let fault as Forth.Fault {
+                results = [UInt32(bitPattern: fault.code)]
+                log?("call-method \(method) failed: \(fault.description)")
+            } catch {
+                results = [UInt32(bitPattern: -9)]
+            }
         case "instance-to-package":
             guard args.count == 1, returns == 1 else { cpu.gpr[3] = .max; return }
             results = [instances[args[0]] ?? .max]

@@ -324,7 +324,7 @@ final class DirectBootTests: XCTestCase {
             XCTAssertEqual(bytes, Array(expected.utf8))
         }
         try value("boot-command", "boot")
-        try value("boot-file", "")
+        try value("boot-file", "/boot-disk,")
         XCTAssertEqual(try interpret("setenv boot-command 0 bootr", machine: machine, client: client), [0])
         try value("boot-command", "0 bootr")
         XCTAssertEqual(try interpret("setenv boot-file Mach_Kernel -v", machine: machine, client: client), [0])
@@ -333,6 +333,48 @@ final class DirectBootTests: XCTestCase {
         try value("boot-command", "0 bootr")
         XCTAssertEqual(String(decoding: client.consoleOutput, as: UTF8.self),
                        "0 bootr\r\nMach_Kernel -v\r\nEmpty configuration value\r\n")
+    }
+
+    func testBootFileDevicePrefixOpensAndReadsTheLoadedMedium() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat, arguments: "-v")
+        let result = try interpret("boot-file", returns: 3, machine: machine, client: client)
+        XCTAssertEqual(result[0], 0)
+        let bytes = Array(machine.bus.ram[Int(result[2])..<Int(result[2] + result[1])])
+        XCTAssertEqual(bytes, Array("/boot-disk,".utf8))
+        let comma = try XCTUnwrap(bytes.lastIndex(of: 44))
+        XCTAssertEqual(comma, bytes.count - 1)
+        // DR2 separates the device and filename at the final comma before open-dev.
+        let path = Array(bytes[..<comma])
+        for (offset, byte) in (path + [0]).enumerated() {
+            try machine.bus.write(0x8000 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        let opened = try interpret("open-dev", arguments: [UInt32(path.count), 0x8000], returns: 2,
+                                   machine: machine, client: client)
+        XCTAssertEqual(opened[0], 0)
+        XCTAssertNotEqual(opened[1], 0)
+        XCTAssertEqual(try service("instance-to-package", [opened[1]], machine: machine, client: client), 5)
+        XCTAssertEqual(try interpret("36864 4 \" read\" \(opened[1]) $call-method", returns: 2,
+                                     machine: machine, client: client), [0, 4])
+        XCTAssertEqual(try machine.bus.read(0x9000), 0x4552_0200)
+        XCTAssertEqual(client.arguments, "-v")
+        XCTAssertTrue(client.consoleOutput.isEmpty)
+    }
+
+    func testBootFileOverrideDoesNotLeakToNextDirectBoot() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        XCTAssertEqual(try interpret("setenv boot-file /missing,", machine: machine, client: client), [0])
+        let changed = try interpret("boot-file", returns: 3, machine: machine, client: client)
+        XCTAssertEqual(Array(machine.bus.ram[Int(changed[2])..<Int(changed[2] + changed[1])]), Array("/missing,".utf8))
+        let (next, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let reset = try interpret("boot-file", returns: 3, machine: machine, client: next)
+        XCTAssertEqual(Array(machine.bus.ram[Int(reset[2])..<Int(reset[2] + reset[1])]), Array("/boot-disk,".utf8))
+        XCTAssertTrue(next.consoleOutput.isEmpty)
     }
 
     func testInterpretPersistsDefinitionsAndOrdersResults() throws {

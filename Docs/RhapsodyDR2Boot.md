@@ -1719,3 +1719,64 @@ strict,survey}.log`. No tracked media was changed. The parity registry was
 `{}` and no destination was supplied; assumed none configured and did not
 mirror.
 
+## Cycle 34: isolate the kernel-entry translation fault (2026-12-10)
+
+Two bounded, opt-in local-media regressions now distinguish the actual handoff
+from a test-only identity-mapping experiment. Commits: `529fbd2`, `6c36a11`,
+`743239b`; `Tests/BeigeBoxCoreTests/DR2KernelTraceTests.swift:7–81`.
+Each runs 42 million steps in a batch and at most two million additional
+single steps, stopping on the first exception. Media remain read-only.
+
+The unmodified direct-boot path executes at the kernel entry, not merely the
+loader's handoff message. The observed sequence is:
+
+| PC | Instruction word | MSR before instruction | r0 before instruction |
+| --- | --- | --- | --- |
+| 0x123730 | 0x38001030 | 0 | 0x123730 |
+| 0x123734 | 0x7C0004AC | 0 | 0x1030 |
+| 0x123738 | 0x7C000124 | 0 | 0x1030 |
+| 0x12373C | 0x4C00012C in physical RAM; fetch faults | 0x1030 | 0x1030 |
+
+At entry, r3 is 0x29B000, r4 is 0xA and r5 is zero. The first exception is
+ISI vector **0x400**, return PC **0x12373C**, status **0x40000000**, after
+**42768741 retired instructions**. The regression asserts that MSR is 0x1030,
+SDR1 is zero, and all IBAT, DBAT and segment registers are zero at this fault.
+The translation enable bits and invalidation behavior are defined in
+`Sources/BeigeBoxCore/PowerPC750.swift:18–21,52–55`; the fetch translation path
+and no-page fault are in `PowerPC750+MMU.swift:64–81,89–133`.
+`OpenFirmwareClient.swift:269–281` starts the loader in real mode and does not
+install mappings there. Thus the measured failure is enabling translation
+without a usable mapping at this address, not failure to reach the entry.
+
+The counterfactual test installs IBAT0 and DBAT0 upper/lower words
+**0x1FFE/2**, leaving the remaining BAT words zero, before running the loader.
+Under the current MMU implementation this supplies supervisor read/write
+identity translation over the fixture's 256 MiB RAM. It reaches **0x123740**,
+past the original failing fetch, then encounters a different first exception:
+program vector **0x700**, PC **0x123BC0**, status **0x80000**, after
+**43020956 retired instructions**. The physical word at that PC is
+**0x00123C00**. MSR remains 0x1030 and the diagnostic BATs are unchanged.
+The test asserts the successor fault; why execution reaches that word remains
+unresolved. No claim is made that it represents a missing CPU instruction.
+
+This experiment isolates the immediate mapping dependency, but does not prove
+the correct firmware mapping contract. No production firmware or CPU behavior
+was changed, and no identity mapping was enabled by default. Next establish
+the intended loader/kernel mapping contract and trace the control flow into
+0x123BC0 in the diagnostic case before selecting a production correction.
+
+Debug/release builds pass. All four local kernel trace tests pass. Final full
+suite with BEIGEBOX_DR2_TRACE_IMAGE: **447 tests, 10 skipped, zero failures**.
+An insertion tool mangled a test declaration during development; it was
+repaired before successful testing and commit. The measurements above are
+bounded test runs with a zero-filled ROM, not fresh release strict/survey
+measurements. Production boot behavior is unchanged by this cycle.
+
+Evidence: `/tmp/dr2-handoff-{trace,identity-fixed,regressions,build,release,
+full-tests}.log`. No external code or QEMU implementation was copied and no
+external specification verification was performed this cycle. No tracked
+media changed. Registry remained `{}`; no parity destinations were supplied,
+so none were assumed and no mirroring was performed. Kernel entry execution
+is now observed, but successful kernel initialization, OS boot, installation
+and running remain unverified.
+

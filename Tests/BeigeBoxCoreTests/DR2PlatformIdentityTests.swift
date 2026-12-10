@@ -11,7 +11,11 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceIdentity(propertyName: "model")
     }
 
-    private func traceIdentity(propertyName: String) throws {
+    func testLocalGossamerDBDMAWithoutRegistersTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true)
+    }
+
+    private func traceIdentity(propertyName: String, dbdmaNode: Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -22,10 +26,11 @@ final class DR2PlatformIdentityTests: XCTestCase {
             guard Int(address) < machine.bus.ramSize else { return "<outside RAM>" }
             return String(decoding: machine.bus.ram[Int(address)..<min(Int(address) + 160, machine.bus.ramSize)].prefix { $0 != 0 }, as: UTF8.self)
         }
-        // Counterfactual at the CI boundary: the real loader must serialize this property.
+        // Counterfactual at the CI boundary: the real loader serializes the added data.
         // No production tree, mapping, guest instruction or media byte is changed.
         let model = Array("AAPL,Gossamer".utf8) + [UInt8(0)]
         var supplied = 0
+        var nodeProperties: [String] = []
         var interfaceError: Error?
         cpu.hostCall = { processor in
             do {
@@ -34,6 +39,31 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let package = try machine.bus.read(array + 12)
                 let property = string(try machine.bus.read(array + 16))
                 client.handle(processor)
+                if dbdmaNode {
+                    if service == "peer" && package == 5 {
+                        try machine.bus.write(array + 16, value: 6)
+                    } else if service == "parent" && package == 6 {
+                        try machine.bus.write(array + 16, value: 1)
+                    } else if package == 6 && service == "nextprop" {
+                        let next = property.isEmpty ? "device_type" : (property == "device_type" ? "name" : "")
+                        let buffer = try machine.bus.read(array + 20)
+                        for (offset, byte) in (Array(next.utf8) + [0]).enumerated() {
+                            try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                        }
+                        try machine.bus.write(array + 24, value: next.isEmpty ? 0 : 1)
+                    } else if package == 6 && (service == "getprop" || service == "getproplen") && (property == "name" || property == "device_type") {
+                        let bytes = Array("dbdma".utf8) + [UInt8(0)]
+                        if service == "getprop" {
+                            nodeProperties.append(property)
+                            let buffer = try machine.bus.read(array + 20)
+                            let count = try machine.bus.read(array + 24)
+                            for (offset, byte) in bytes.prefix(Int(count)).enumerated() {
+                                try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                            }
+                        }
+                        try machine.bus.write(array + (service == "getprop" ? 28 : 20), value: UInt32(bytes.count))
+                    }
+                }
                 guard package == 1 else { return }
                 if service == "nextprop" && property == "name" {
                     let buffer = try machine.bus.read(array + 20)
@@ -71,6 +101,12 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var dispatchCalls = 0
         var messages: [String] = []
         var queries: [String] = []
+        var ioSearches = 0
+        var ioSearchResult: UInt32?
+        var ioNode: UInt32?
+        var addressQueries: [String] = []
+        var addressResults: [UInt32] = []
+        var deviceTypes: [String] = []
         for _ in 0..<2_000_000 {
             if fault != nil || client.exited { break }
             if cpu.pc == 0x123730 { entered = true }
@@ -78,6 +114,26 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let instruction = try cpu.fetchInstruction()
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
                 if tail.count > 32 { tail.removeFirst() }
+                if cpu.pc == 0x1A84A4 {
+                    ioSearches += 1
+                    XCTAssertEqual(string(cpu.gpr[3]), "device_type")
+                    XCTAssertEqual(string(cpu.gpr[4]), "dbdma")
+                }
+                if cpu.pc == 0x1A95F4 && deviceTypes.count < 8 {
+                    XCTAssertEqual(string(cpu.gpr[4]), "dbdma")
+                    deviceTypes.append(string(cpu.gpr[3]))
+                }
+                if cpu.pc == 0x1A84A8 {
+                    ioSearchResult = cpu.gpr[3]
+                    if dbdmaNode { ioNode = try machine.bus.read(cpu.gpr[1] + 0x38) }
+                }
+                if cpu.pc == 0x1A84C4 || cpu.pc == 0x1A84F0 {
+                    XCTAssertEqual(cpu.gpr[3], ioNode)
+                    addressQueries.append(string(cpu.gpr[4]))
+                }
+                if cpu.pc == 0x1A84C8 || cpu.pc == 0x1A84F4 {
+                    addressResults.append(cpu.gpr[3])
+                }
                 if cpu.pc == 0x1172A8 && queries.last != string(cpu.gpr[4]) && queries.count < 32 {
                     queries.append(string(cpu.gpr[4]))
                 }
@@ -109,6 +165,19 @@ final class DR2PlatformIdentityTests: XCTestCase {
         XCTAssertEqual(messages, [propertyName == "compatible"
             ? "panic: Uhmmm.. I can't get this machine's io base address\n"
             : "panic: Unsupported machine\n"])
+        XCTAssertEqual(nodeProperties, dbdmaNode ? ["device_type", "name"] : [])
+        XCTAssertEqual(ioSearches, propertyName == "compatible" ? 1 : 0)
+        if propertyName == "compatible" {
+            XCTAssertEqual(ioSearchResult, dbdmaNode ? 1 : UInt32.max)
+            XCTAssertEqual(deviceTypes, dbdmaNode ? ["memory", "block", "dbdma"] : ["memory", "block"])
+        }
+        if dbdmaNode {
+            XCTAssertNotNil(ioNode)
+            XCTAssertNotEqual(ioNode, 0)
+        }
+        XCTAssertEqual(addressQueries, dbdmaNode ? ["AAPL,address", "assigned-addresses"] : [])
+        XCTAssertEqual(addressResults, dbdmaNode ? [UInt32.max, UInt32.max] : [])
+        print("DR2 io search=\(String(describing: ioSearchResult)) node=\(String(describing: ioNode)) types=\(deviceTypes) addressQueries=\(addressQueries) results=\(addressResults)")
         print("DR2 Gossamer queries=\(queries)")
         print("DR2 Gossamer property=\(propertyName) supplied=\(supplied) comparisons=\(comparisons) retired=\(cpu.retired) stop=\(stop) fault=\(String(describing: fault)) messages=\(messages)")
         print("DR2 Gossamer tail:\n" + tail.joined(separator: "\n"))

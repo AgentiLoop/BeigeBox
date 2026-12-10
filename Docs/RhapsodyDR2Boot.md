@@ -1151,3 +1151,49 @@ earlier in this cycle were unsupported and are retracted. No external lookup
 is evidenced; validation rests on local code, tests, and run logs. No parity
 destination was supplied or identified; the inspected tab registry was empty,
 so no mirroring was performed. No media or I860 source changes were made.
+
+## Cycle 24: direct-boot compatibility scratch cell (2026-12-10)
+
+The baseline strict run stopped at write32 `0xFF80801C` after the first client
+call (exit 2). This cycle adds a four-byte, big-endian scratch cell at that
+address (`1ed91f3`), installed only by direct boot (`5240f5c`). Writes retain
+state, including byte and halfword updates. Neighboring and crossing accesses
+remain unmapped; installation refuses conflicts and resets the existing cell
+on a subsequent direct boot. Normal ROM boot does not install it.
+
+**Compatibility assumption:** this is storage for the observed post-client-call
+store, not a verified model of Apple's firmware workspace or a ROM alias. Its
+hardware meaning and compatibility beyond these runs remain unverified. No
+QEMU code or external implementation was used. No external specification lookup
+was performed or claimed. The mapping persists for the lifetime of its bus;
+only a subsequent direct boot explicitly resets it.
+
+Five regression tests (`9cb5dfe`) cover opt-in installation, big-endian partial
+and unaligned accesses, boundary/invalid-width rejection, repeat installation,
+independent machines, mapping conflicts, a PowerPC store/load sequence after a
+client call, and continued survey accounting for unrelated addresses.
+Debug builds and release build passed; full suite: **411 tests, 10 skipped,
+zero failures**. Homebrew dylib deployment-target warnings remain.
+
+Fresh release measurements used the same G3 ROM and DR2 CD, 256 MiB RAM, flat
+direct boot, JIT/Ethernet off, `-v`, 200,000 steps,
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`, and a 60-second host limit:
+
+- **Strict now reaches 34,304 retired instructions**, rather than stopping at
+  47. It exits 0 after the loader's client `exit` request.
+- **Survey also reaches 34,304 instructions**, now with **zero distinct
+  unmapped accesses tolerated** instead of 103 discarded stores.
+- Both report interpret ×92, child ×4, peer ×4, open ×2, exit ×1 and one
+  empty-service call. Both still print **`?no dev`**, with **zero MESH CDBs**.
+- Both retain two invalid-instance failures, undefined `dev` and `device-end`,
+  and nonassignable `spin`.
+
+This removes the immediate strict-mode store failure through an explicit
+compatibility model; it does **not** advance beyond the former survey endpoint.
+**OS boot, installation, and running remain unverified.** Device access,
+MMU support and remaining Forth hooks still require work.
+
+Evidence: `/tmp/dr2-workspace-{before,bus-build,client-build,tests,release,strict,survey}.log`.
+No parity folder was designated or identified; `.agent/tabs/registry.json`
+was `{}`. Assumed none configured; no mirroring performed. No media or I860
+source changes were made.

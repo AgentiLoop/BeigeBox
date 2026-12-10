@@ -2299,3 +2299,50 @@ bases, the original production mapping fault, functional storage and verified
 OS boot/install/run remain unresolved. No external implementation was copied
 or external specification verification performed. Registry `{}` supplies no
 parity destinations; assumed none configured, so no mirroring was performed.
+
+## Cycle 46: floppy register consumption and VIA discovery (2026-12-10)
+
+Commit `b1f957b` adds three local-media regressions: `AAPL,connector=floppy`
+without `reg`, the same connector with `reg`, and fallback connector `swim`
+with `reg`. Synthetic package 10 follows audio package 9 as a root child.
+The real loader serializes the properties; production firmware, mappings,
+guest instructions and media remain unchanged.
+
+Evidence in `Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:70–88,124–164,360–395,579–583,677–703`:
+
+- A present `floppy` connector skips the `swim` search. Without `reg`, its
+  lookup at **0x1A8ABC** returns **0xFFFFFFFF** at **0x1A8AC0** and the
+  floppy-offset panic persists.
+- Both register-bearing connectors consume the first big-endian cell from
+  sentinel payload **0xAB000, 0xBC000, 0xCD000**. The regression checks the
+  serialized package, property name, complete payload and length.
+- The load at **0x1A8ACC** is **0x80690000**. The caller receives offset
+  **0xAB000** at **0x1A80E8**, adds base **0x12340000**, and stores
+  **0x123EB000** at **0x25AAB4**. The store instruction **0x907D0040** at
+  **0x1A80F0**, effective destination and resulting RAM word are checked.
+- Next comes `AAPL,connector=ethernet` at **0x1A8B48**, returning
+  **0xFFFFFFFF** at **0x1A8B4C**. Its helper returns offset zero at
+  **0x1A80F8**; the caller adds the I/O base and stores **0x12340000** at
+  **0x25AAB8** (instruction **0x907D0044** at **0x1A8100**).
+- Execution then searches `device_type=cuda` at **0x1A8BDC** and
+  `device_type=pmu` at **0x1A8C0C**. Both return **0xFFFFFFFF** at
+  **0x1A8BE0** and **0x1A8C10**. The next captured panic is
+  `panic: Uhmmm.. I can't get this machine's via offset\n`.
+
+All three cases stop on the second recursive console dispatch without a CPU
+exception. Temporary per-instruction prints were removed; the retained tail
+remains bounded to 32 entries. Initial exploratory failures reflected the old
+floppy-search and panic expectations; final assertions match the observed paths.
+
+Debug/release builds passed. Full local-media suite: **467 tests, 10 skipped,
+zero failures**, including all 19 platform-identity cases. Logs:
+`/tmp/dr2-cycle46-trace.log`, `/tmp/dr2-cycle46-final-build.log`,
+`/tmp/dr2-cycle46-release.log`, `/tmp/dr2-cycle46-full-tests.log`.
+Compiler and host-library deployment-target warnings remain nonfatal.
+
+Next investigate CUDA/PMU properties and VIA offset consumption. The diagnostic
+identity BATs and sentinel addresses are not production hardware contracts;
+actual bases, the original mapping fault, functional storage and verified OS
+boot/install/run remain unresolved. No external implementation was copied or
+external specification verification performed. Registry `{}` supplies no parity
+destinations; assumed none configured, so no mirroring was performed.

@@ -237,6 +237,7 @@ public final class OpenFirmwareClient {
         text.withUnsafeBytes { memcpy(ram + Int(client.argumentsAddress), $0.baseAddress!, text.count) }
         for k in 0..<4 { ram[Int(handler) + k] = 0 }
 
+        try machine.bus.installClientScratch()
         let cpu = machine.cpu
         cpu.hostCallAddress = handler
         cpu.hostCall = { [unowned client] in client.handle($0) }

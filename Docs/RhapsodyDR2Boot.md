@@ -2549,3 +2549,54 @@ Production firmware mapping and device-tree integration, functional storage,
 and verified OS boot/install/run remain unresolved. No external
 implementation copied. Registry `{}` lists no parity destinations;
 assumed no mirroring was required.
+
+## Cycle 51: post-serial banner, memory setup and hardware stores (2026-12-10)
+
+Commit `0ab627a` adds `testLocalGossamerPostSerialStartupTrace`. It continues
+from the verified serial boundary using the same synthetic Gossamer packages
+and diagnostic 0xF3000000 allocation. Production firmware, guest instructions
+and media remain unchanged; no external implementation was copied.
+
+Evidence: `Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:126–143,1035–1074`.
+
+The bounded continuation stops immediately after the ninth additional
+Heathrow store, at **0x1ABC10**, rather than overshooting in a 1000-instruction
+batch. The targeted run reached **89,415,485 retired instructions**. Assertions
+check the endpoint, all write PCs/addresses/widths/values, and absence of
+captured exception, panic, client exit and unmodeled Heathrow access.
+
+| Store PC | Address | Width | Value |
+| --- | --- | --- | --- |
+| 0x1ABB74 | 0xF3000024 | 4 | 0 |
+| 0x1ABB7C | 0xF3000014 | 4 | 0 |
+| 0x1ABB8C | 0xF3000028 | 4 | 0xFFFFFFFF |
+| 0x1ABB94 | 0xF3000018 | 4 | 0xFFFFFFFF |
+| 0x1ABBA0 | 0xF3000024 | 4 | 0 |
+| 0x1ABBA8 | 0xF3000014 | 4 | 0 |
+| 0x1ABBD0 | 0xF3017800 | 1 | 0 |
+| 0x1ABBEC | 0xF3017C00 | 1 | 0 |
+| 0x1ABC0C | 0xF3017A00 | 1 | 0x7F |
+
+There are now 79 observed Heathrow writes, including the previous 70 serial
+initialization writes. The test observes character arguments at **0x91C64**,
+including formatted numeric/string arguments, rather than claiming physical
+console or serial delivery. It asserts the Rhapsody 5.1 banner, Gossamer class,
+256 MB, `II. first_avail bc0000 mem_size 10000000`, two free regions, and the
+final `1: base bc0000, first bc0000, end 10000000` line. The trace also prints
+hash-table/physical-mapping allocation diagnostics; these messages alone do
+not prove working address translation or a booted OS.
+
+Exploration beyond this boundary captured vector **0x900** with recorded PC
+**0x6334** around 89,618,000 retired instructions. That run checked exceptions
+only between batches, so its final instruction count is not the exact event
+boundary. The cause and subsequent handler behavior remain unverified; do not
+label this as a fatal boot failure without further tracing.
+
+Debug/release builds and the targeted regression passed. Full local-media suite: **479 tests, 10 skipped, zero failures** (`/tmp/dr2-cycle51-full.log`). Logs:
+`/tmp/dr2-cycle51-final-{debug,release,target}.log`; exploration logs:
+`/tmp/dr2-cycle51-{explore,startup,writes}.log`.
+
+Next trace beyond 0x1ABC10 and investigate the observed vector at an exact
+instruction boundary. Production firmware mapping/tree integration,
+functional storage and verified OS boot/install/run remain unresolved.
+Registry `{}` is assumed to mean no configured parity destinations.

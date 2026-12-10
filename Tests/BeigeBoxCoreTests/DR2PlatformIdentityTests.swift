@@ -55,11 +55,24 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true)
     }
 
+    func testLocalGossamerDAVBUSWithoutRegistersTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus")
+    }
+
+    func testLocalGossamerDAVBUSRegisterTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true)
+    }
+
+    func testLocalGossamerSoundRegisterTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "sound", audioRegisters: true)
+    }
+
     private func traceIdentity(propertyName: String, dbdmaNode: Bool = false, addressProperty: String? = nil,
                                followHammerhead: Bool = false, dmaRegisters: Bool = false,
                                followESCC: Bool = false, esccNode: Bool = false,
                                meshNode: Bool = false, meshRegisters: Bool = false,
-                               follow53C94: Bool = false) throws {
+                               follow53C94: Bool = false, audioType: String? = nil,
+                               audioRegisters: Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -77,6 +90,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var nodeProperties: [String] = []
         var esccProperties: [String] = []
         var meshProperties: [String] = []
+        var audioProperties: [String] = []
         // Distinct sentinel cells test consumption, not a proposed hardware base.
         let addressWords: [UInt32] = [0x12340000, 0x23450000, 0x34560000, 0x45670000, 0x56780000]
         let addressBytes = addressWords.prefix(addressProperty == "AAPL,address" ? 1 : 5).flatMap { word in
@@ -90,6 +104,10 @@ final class DR2PlatformIdentityTests: XCTestCase {
         let meshBytes = meshWords.flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
+        let audioWords: [UInt32] = [0x00078000, 0x00089000, 0x0009A000]
+        let audioBytes = audioWords.flatMap { word in
+            [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
+        }
         var interfaceError: Error?
         cpu.hostCall = { processor in
             do {
@@ -98,6 +116,31 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let package = try machine.bus.read(array + 12)
                 let property = string(try machine.bus.read(array + 16))
                 client.handle(processor)
+                if let audioType {
+                    if service == "peer" && package == 8 {
+                        try machine.bus.write(array + 16, value: 9)
+                    } else if service == "parent" && package == 9 {
+                        try machine.bus.write(array + 16, value: 1)
+                    } else if package == 9 && service == "nextprop" {
+                        let next = property.isEmpty ? "device_type" : (property == "device_type" ? "name" : (property == "name" && audioRegisters ? "reg" : ""))
+                        let buffer = try machine.bus.read(array + 20)
+                        for (offset, byte) in (Array(next.utf8) + [0]).enumerated() {
+                            try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                        }
+                        try machine.bus.write(array + 24, value: next.isEmpty ? 0 : 1)
+                    } else if package == 9 && (service == "getprop" || service == "getproplen") && (property == "name" || property == "device_type" || (property == "reg" && audioRegisters)) {
+                        let bytes = property == "reg" ? audioBytes : Array(audioType.utf8) + [UInt8(0)]
+                        if service == "getprop" {
+                            audioProperties.append(property)
+                            let buffer = try machine.bus.read(array + 20)
+                            let count = try machine.bus.read(array + 24)
+                            for (offset, byte) in bytes.prefix(Int(count)).enumerated() {
+                                try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                            }
+                        }
+                        try machine.bus.write(array + (service == "getprop" ? 28 : 20), value: UInt32(bytes.count))
+                    }
+                }
                 if meshNode {
                     if service == "peer" && package == 7 {
                         try machine.bus.write(array + 16, value: 8)
@@ -245,6 +288,14 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var scsiExternalDestination: UInt32?
         var audioSearches: [[String]] = []
         var audioResults: [UInt32] = []
+        var audioPackage: UInt32?
+        var audioRegisterQuery: String?
+        var audioRegisterResult: UInt32?
+        var audioOffset: UInt32?
+        var audioBase: UInt32?
+        var audioDestination: UInt32?
+        var floppySearches: [[String]] = []
+        var floppyResults: [UInt32] = []
         for _ in 0..<2_000_000 {
             if fault != nil || client.exited { break }
             if cpu.pc == 0x123730 { entered = true }
@@ -252,6 +303,36 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let instruction = try cpu.fetchInstruction()
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
                 if tail.count > 32 { tail.removeFirst() }
+                if audioType != nil {
+                    if cpu.pc == 0x1A89DC { audioPackage = try machine.bus.read(cpu.gpr[1] + 0x38) }
+                    if cpu.pc == 0x1A89F0 {
+                        XCTAssertEqual(cpu.gpr[3], audioPackage)
+                        audioRegisterQuery = string(cpu.gpr[4])
+                    }
+                    if cpu.pc == 0x1A89F4 {
+                        audioRegisterResult = cpu.gpr[3]
+                        if audioRegisters {
+                            let pointer = try machine.bus.read(cpu.gpr[1] + 0x3C)
+                            XCTAssertEqual(try machine.bus.read(cpu.gpr[1] + 0x40), UInt32(audioBytes.count))
+                            for (offset, byte) in audioBytes.enumerated() {
+                                XCTAssertEqual(try machine.bus.read(pointer + UInt32(offset), width: 1), UInt32(byte))
+                            }
+                        }
+                    }
+                    if cpu.pc == 0x1A8A00 { XCTAssertEqual(instruction, 0x80690000) }
+                    if cpu.pc == 0x1A80D8 { audioOffset = cpu.gpr[3] }
+                    if cpu.pc == 0x1A80E0 {
+                        XCTAssertEqual(instruction, 0x907D003C)
+                        audioBase = cpu.gpr[3]
+                        audioDestination = cpu.gpr[29] + 0x3C
+                    }
+                    if cpu.pc == 0x1A8A80 || cpu.pc == 0x1A8A9C {
+                        floppySearches.append([string(cpu.gpr[3]), string(cpu.gpr[4])])
+                    }
+                    if cpu.pc == 0x1A8A84 || cpu.pc == 0x1A8AA0 {
+                        floppyResults.append(cpu.gpr[3])
+                    }
+                }
                 if follow53C94 {
                     if cpu.pc == 0x1A8928 { scsiExternalResult = cpu.gpr[3] }
                     if cpu.pc == 0x1A80C8 { scsiExternalOffset = cpu.gpr[3] }
@@ -405,7 +486,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         XCTAssertEqual(comparisons.last, propertyName == "compatible" ? "AAPL,Gossamer" : "AAPL,3500")
         XCTAssertNil(fault)
         XCTAssertEqual(dispatchCalls, follow53C94 || addressProperty == nil || (followHammerhead && !dmaRegisters) || (followESCC && !meshRegisters) ? 2 : 0)
-        XCTAssertEqual(messages, follow53C94 ? ["panic: Uhmmm.. I can't get this machine's audio offset\n"] : meshRegisters ? [] : followESCC ? [esccNode
+        XCTAssertEqual(messages, audioRegisters ? ["panic: Uhmmm.. I can't get this machine's floppy offset\n"] : follow53C94 ? ["panic: Uhmmm.. I can't get this machine's audio offset\n"] : meshRegisters ? [] : followESCC ? [esccNode
             ? "panic: Uhmmm.. I can't get this machine's scsi internal offset\n"
             : "panic: Uhmmm.. I can't get this machine's serial offset\n"] : followHammerhead && !dmaRegisters ? ["panic: Uhmmm.. I can't get this machine's dma offset\n"] : addressProperty != nil ? [] : [propertyName == "compatible"
             ? "panic: Uhmmm.. I can't get this machine's io base address\n"
@@ -488,9 +569,25 @@ final class DR2PlatformIdentityTests: XCTestCase {
             XCTAssertEqual(scsiExternalBase, addressWords[0])
             XCTAssertEqual(scsiExternalDestination, 0x25AAAC)
             XCTAssertEqual(try machine.bus.read(0x25AAAC), addressWords[0])
-            XCTAssertEqual(audioSearches, [["device_type", "davbus"], ["device_type", "sound"]])
-            XCTAssertEqual(audioResults, [UInt32.max, UInt32.max])
+            XCTAssertEqual(audioSearches, audioType == "davbus" ? [["device_type", "davbus"]] : [["device_type", "davbus"], ["device_type", "sound"]])
+            XCTAssertEqual(audioResults, audioType == "davbus" ? [1] : [UInt32.max, audioType == "sound" ? 1 : UInt32.max])
             print("DR2 absent 53c94 result=\(String(describing: scsiExternalResult)) offset=\(String(describing: scsiExternalOffset)) base=\(String(describing: scsiExternalBase)) audio=\(audioSearches) results=\(audioResults)")
+        }
+        if let audioType {
+            XCTAssertNotNil(audioPackage)
+            XCTAssertNotEqual(audioPackage, 0)
+            XCTAssertEqual(audioProperties, ["device_type", "name"] + (audioRegisters ? ["reg"] : []))
+            XCTAssertEqual(audioRegisterQuery, "reg")
+            XCTAssertEqual(audioRegisterResult, audioRegisters ? 1 : UInt32.max)
+            XCTAssertEqual(audioOffset, audioRegisters ? audioWords[0] : nil)
+            XCTAssertEqual(audioBase, audioRegisters ? addressWords[0] + audioWords[0] : nil)
+            XCTAssertEqual(audioDestination, audioRegisters ? 0x25AAB0 : nil)
+            if audioRegisters {
+                XCTAssertEqual(try machine.bus.read(0x25AAB0), addressWords[0] + audioWords[0])
+            }
+            XCTAssertEqual(floppySearches, audioRegisters ? [["AAPL,connector", "floppy"], ["AAPL,connector", "swim"]] : [])
+            XCTAssertEqual(floppyResults, audioRegisters ? [UInt32.max, UInt32.max] : [])
+            print("DR2 audio type=\(audioType) reg=\(String(describing: audioRegisterResult)) offset=\(String(describing: audioOffset)) base=\(String(describing: audioBase)) next=\(floppySearches)")
         }
         print("DR2 Gossamer property=\(propertyName) supplied=\(supplied) comparisons=\(comparisons) retired=\(cpu.retired) stop=\(stop) fault=\(String(describing: fault)) messages=\(messages)")
         print("DR2 Gossamer tail:\n" + tail.joined(separator: "\n"))

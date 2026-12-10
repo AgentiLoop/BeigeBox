@@ -17,7 +17,7 @@ import Foundation
 /// call was made and -1 when it was not.
 ///
 /// The direct-boot tree exposes root, chosen, memory and openprom packages only.
-/// Memory-instance lifecycle is supported; device methods and disk I/O are not yet.
+/// Memory-instance lifecycle and allocation methods are supported; disk I/O is not yet.
 public final class OpenFirmwareClient {
     /// How the boot code is placed in memory.
     public enum Mode: String {
@@ -108,6 +108,14 @@ public final class OpenFirmwareClient {
         forth.openDevice = { [unowned self] path in self.openDevice(path) }
         forth.closeDevice = { [unowned self] handle in self.closeDevice(handle) }
         forth.instancePackage = { [unowned self] handle in self.instances[handle] }
+        let memoryMethods = forth.memoryMethods(
+            claim: { [unowned self] address, size, alignment in
+                self.memory.claim(address: address, size: size, alignment: alignment)
+            },
+            release: { [unowned self] address, size in
+                self.memory.release(address: address, size: size)
+            })
+        forth.findMethod = { package, name in package == 3 ? memoryMethods[name] : nil }
         forth.packageProperty = { [unowned self] handle, name in
             guard let bytes = self.properties[handle]?[name] else { return nil }
             if let address = self.propertyAddresses[handle]?[name] {

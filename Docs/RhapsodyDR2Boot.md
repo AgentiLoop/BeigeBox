@@ -1003,6 +1003,54 @@ not a claimed external lookup. No parity destination was supplied or identified;
 the inspected tab registry was empty, so no mirroring was performed. Cross-tab
 messaging was unavailable. No media or I860 source changes were made.
 
+
+## Cycle 23: Forth memory methods share client RAM ownership (2026-12-10)
+
+Package-local memory method tokens (`77bcf42`) and client wiring (`9653d29`)
+connect Forth `/memory` claim/release to the existing allocator. No global
+claim/release words or MMU mapping implementation were added.
+
+Three integration tests (`0d31e5f`) cover cross-interface ownership and release,
+aligned claims, flat/Mach-O image and firmware protection, and closed handles.
+The existing chosen-memory test now expects stack underflow for a method call
+with no allocation arguments, rather than a missing method provider. Five unit
+tests (`ff0aaad`) cover conditional address consumption, callback arguments,
+package-local names, underflow before callbacks, failure/context restoration,
+and budget exhaustion before callbacks. These establish local implementation
+behavior, not complete Open Firmware conformance.
+
+Debug test build and release build passed. Full suite: **406 tests, 10 skipped,
+zero failures**. The focused DirectBootTests suite passed all 35 tests.
+Homebrew dylib deployment-target warnings remain.
+
+Fresh release runs used the ROM/CD named above, 256 MiB RAM, flat direct boot,
+JIT/Ethernet off, `-v`, 200,000 steps, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`, with a 60-second host limit.
+
+- **Survey:** **34,304 retired instructions**, 92 interpret calls, four peer,
+  four child, two open, one exit, and one empty-service call. Console still
+  prints **`?no dev`**; **zero MESH CDBs**. It tolerates 103 unmapped writes at
+  `0xFF80801C` and exits 0. This is diagnostic completion, not an OS boot.
+- **Strict:** exits 2 on unmapped write32 `0xFF80801C`, after **47 retired
+  instructions**, one interpret call, and zero MESH CDBs.
+- Survey still records two invalid-instance failures, undefined `dev` and
+  `device-end`, and nonassignable `spin`. There are no client claim/release
+  calls in the service summary. The new tests verify memory-method operation;
+  these DR2 measurements do not show additional boot progress.
+
+Boot, installation, and a runnable OS remain **unverified**. MMU and device
+support and the strict unmapped-write blocker remain unresolved. This cycle
+adds no QEMU-derived code and makes no external specification-verification claim.
+Earlier conversational citation IDs and claims of successful specification
+lookups in this cycle were unsupported and are retracted; evidence here is
+local source, tests, and execution logs only.
+
+Evidence: `/tmp/dr2-memory-integration-tests.log`, `/tmp/dr2-memory-suite.log`,
+and `/tmp/dr2-forth-memory-{build,client-build,release,survey,strict}.log`.
+No parity destination was designated; the inspected `.agent/tabs/registry.json`
+was `{}`, so no mirroring was performed. No media or I860 source changes were
+made.
+
 ## Cycle 21: session-local boot configuration (2026-12-10)
 
 Original implementation `5f68ff0` adds `boot-command`, `boot-file`, and `setenv`.

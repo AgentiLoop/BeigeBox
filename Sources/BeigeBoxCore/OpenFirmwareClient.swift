@@ -99,6 +99,7 @@ public final class OpenFirmwareClient {
         ]
         chosenMemory = openDevice("/memory")
         properties[2]?["memory"] = cell(chosenMemory)
+        forth.milliseconds = { [unowned self] in self.milliseconds }
         forth.findPackage = { [unowned self] path in self.packagePaths[path] }
         forth.openDevice = { [unowned self] path in self.openDevice(path) }
         forth.closeDevice = { [unowned self] handle in self.closeDevice(handle) }
@@ -237,6 +238,11 @@ public final class OpenFirmwareClient {
         return (client, Loaded(partition: partition, mode: mode, entry: entry, bytes: code.count, segments: segments))
     }
 
+    private var milliseconds: UInt32 {
+        let perMillisecond = UInt64(max(1, machine.cuda.instructionsPerSecond / 1000))
+        return UInt32(truncatingIfNeeded: machine.cpu.elapsedCycles / perMillisecond)
+    }
+
     private func openDevice(_ path: String) -> UInt32 {
         // Only the memory package has a host-backed lifecycle. Other nodes are
         // discoverable, but must not pretend to be usable devices.
@@ -335,8 +341,7 @@ public final class OpenFirmwareClient {
         case "read":
             results = [0]                              // nothing is typed at the console
         case "milliseconds":
-            let perMillisecond = UInt64(max(1, machine.cuda.instructionsPerSecond / 1000))
-            results = [UInt32(truncatingIfNeeded: cpu.elapsedCycles / perMillisecond)]
+            results = [milliseconds]
         case "claim":
             // virtual address, size, alignment. Alignment 0 means "exactly there".
             let size = args.count > 1 ? args[1] : 0

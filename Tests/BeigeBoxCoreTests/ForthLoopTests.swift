@@ -58,11 +58,76 @@ final class ForthLoopTests: XCTestCase {
                 XCTAssertEqual((error as? Forth.Fault)?.code, -13)
             }
         }
-        for source in ["do", "?do", "loop", "leave"] {
+        for source in ["loop", "leave"] {
             XCTAssertThrowsError(try forth.interpret(source)) { error in
                 XCTAssertEqual((error as? Forth.Fault)?.code, -14)
             }
         }
+        XCTAssertTrue(forth.stack.isEmpty)
+    }
+
+    func testTemporaryCountedLoopsAndContinuation() throws {
+        let forth = Forth()
+        XCTAssertEqual(try forth.interpret("4 1 do i loop 99", results: 4), [99, 3, 2, 1])
+        XCTAssertEqual(try forth.interpret("7 7 ?do 999 loop 42", results: 1), [42])
+        XCTAssertEqual(try forth.interpret("7 7 do i leave loop", results: 1), [7])
+        XCTAssertEqual(try forth.interpret("1 -2 do i loop", results: 3), [0, .max, .max - 1])
+        XCTAssertEqual(try forth.interpret("2 0 do i loop 4 2 ?do i loop", results: 4), [3, 2, 1, 0])
+    }
+
+    func testTemporaryNestedLoopsAndConditionalLeave() throws {
+        let forth = Forth()
+        XCTAssertEqual(try forth.interpret("3 1 do 4 2 do j 10 * i + i 2 = if leave then loop i loop 99",
+                                           results: 5), [99, 2, 22, 1, 12])
+        XCTAssertEqual(try forth.interpret("3 0 do i 1 = if 77 else i then loop", results: 3), [2, 77, 0])
+        XCTAssertThrowsError(try forth.interpret("i"))
+    }
+
+    func testTemporaryMalformedLoopsRestoreStacksWithoutExecutingBody() throws {
+        let forth = Forth()
+        var writes = 0
+        forth.write = { _, _, _ in writes += 1 }
+        _ = try forth.interpret("73 74 >r")
+        for source in ["do", "?do", "3 0 do 1 100 !", "3 0 do if loop then", "3 0 do ;"] {
+            XCTAssertThrowsError(try forth.interpret(source)) { error in
+                XCTAssertEqual((error as? Forth.Fault)?.code, -22)
+            }
+            XCTAssertEqual(forth.stack, [73])
+        }
+        XCTAssertEqual(writes, 0)
+        XCTAssertEqual(try forth.interpret("r>", results: 1), [74])
+    }
+
+    func testTemporaryLoopFaultBudgetAndClientIsolation() throws {
+        let forth = Forth()
+        _ = try forth.interpret("73 74 >r")
+        XCTAssertThrowsError(try forth.clientInterpret("3 0 do 99 >r -7 throw loop", arguments: [], results: 0)) { error in
+            XCTAssertEqual((error as? Forth.Fault)?.code, -7)
+        }
+        XCTAssertThrowsError(try forth.interpret("0 0 do loop", budget: 50)) { error in
+            XCTAssertEqual((error as? Forth.Fault)?.code, -256)
+        }
+        XCTAssertEqual(try forth.clientInterpret("0 do i loop", arguments: [3], results: 3), [2, 1, 0])
+        XCTAssertEqual(forth.stack, [73])
+        XCTAssertEqual(try forth.interpret("r>", results: 1), [74])
+        XCTAssertThrowsError(try forth.interpret("i"))
+    }
+
+    func testDR2TemporaryDiagnosticStopsAtZeroAndConvertsNewline() throws {
+        let forth = Forth()
+        let bytes: [UInt32] = [65, 10, 66, 0, 67]
+        var addresses: [UInt32] = []
+        var output: [UInt8] = []
+        forth.read = { address, width in
+            XCTAssertEqual(width, 1)
+            addresses.append(address)
+            return bytes[Int(address - 0x1000)]
+        }
+        forth.output = { output += $0 }
+        let source = "hex 200 bounds do i c@ ?dup 0= if leave then dup 0A = if drop cr else emit then loop"
+        XCTAssertEqual(try forth.clientInterpret(source, arguments: [0x1000], results: 1), [])
+        XCTAssertEqual(output, [65, 13, 10, 66])
+        XCTAssertEqual(addresses, [0x1000, 0x1001, 0x1002, 0x1003])
         XCTAssertTrue(forth.stack.isEmpty)
     }
 

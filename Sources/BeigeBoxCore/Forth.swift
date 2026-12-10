@@ -222,6 +222,23 @@ final class Forth {
             }
             try f.push(0)
         }
+        primitive("decode-string") { f in
+            let count = try f.pop(), address = try f.pop()
+            guard count > 0, UInt64(address) + UInt64(count) <= UInt64(UInt32.max),
+                  let read = f.read else {
+                throw Fault(code: -9, description: "invalid Forth encoded string")
+            }
+            for offset in 0..<count {
+                try f.tick()
+                if try read(address + offset, 1) & 0xFF == 0 {
+                    let consumed = offset + 1
+                    try f.push(address + consumed); try f.push(count - consumed)
+                    try f.push(address); try f.push(offset)
+                    return
+                }
+            }
+            throw Fault(code: -9, description: "unterminated Forth encoded string")
+        }
         primitive("decode-int") { f in
             let count = try f.pop(), address = try f.pop()
             guard count >= 4, UInt64(address) + UInt64(count) <= UInt64(UInt32.max),

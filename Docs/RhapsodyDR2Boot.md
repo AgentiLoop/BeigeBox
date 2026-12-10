@@ -901,3 +901,51 @@ retracted. No parity destination was supplied or identified; assuming none
 configured, no mirror was performed. The local `vm-bus-error` worktree was not
 designated a parity target and was left untouched. Cross-tab messaging was
 unavailable. No media or I860 source changes were made.
+
+## Cycle 19: bounded string decoding and loader diagnostics (2026-12-10)
+
+Original implementation `69151b6` adds `decode-string`. It scans guest bytes to
+the first NUL, returning the remaining array and the string address/length
+without copying or modifying guest memory. Each read consumes execution budget.
+The string/remainder contract and NUL encoding were checked against Oracle's
+*Writing FCode 3.x Programs*, document 806-1379-10, FCode Dictionary entry
+`decode-string` and Properties chapter, using a successful web lookup this cycle.
+No other emulator implementation was used.
+
+Explicit defensive policies: zero-length or unterminated input faults with -9;
+the entire supplied range must have a representable 32-bit end address; missing
+memory readers fault; reader errors propagate. These malformed-input policies
+are implementation choices, not a claim of complete firmware compatibility.
+
+Eight regression tests in `d978fe0` cover unaligned data, byte masking, early
+termination, empty strings, remaining bytes, address bounds, compiled and token
+calls, chained strings, provider failures, stack restoration, byte-by-byte budget
+accounting, client result truncation, and the loader's diagnostic sequence with
+fixture text.
+
+Debug and release builds passed. Full suite: **371 tests, 10 skipped, zero
+failures**. Homebrew dylib deployment-target warnings remain.
+
+Fresh before/after real DR2 runs used the same ROM/CD, 256 MiB RAM, flat direct
+boot, JIT/Ethernet off, `-v`, 200,000 steps, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** request `0x00509EB0` previously failed on undefined
+  `decode-string`; it now prints **`?no dev`** and returns success. This exposes
+  the loader's failure diagnostic; it does not fix device access or establish
+  successful boot.
+- Totals remain **34,176 retired instructions**, 92 interpret calls, four peer,
+  four child, two open, one exit, one empty-service call, and **zero MESH CDBs**.
+  Survey tolerates 103 writes at `0xFF80801C` and is not faithful execution.
+- **Strict:** still stops on unmapped write32 at `0xFF80801C`, after 47 retired
+  instructions and one interpret call (exit status 2).
+
+Boot, installation, and a runnable OS remain **unverified**. Device and memory/MMU
+methods, boot services, firmware hooks, and the strict-mode write blocker remain
+work for subsequent cycles.
+
+Evidence: `/tmp/dr2-decode-string-{before,build,tests,release,survey,strict}.log`.
+Earlier citation IDs emitted in this cycle before the actual web lookup were
+unsupported and are retracted. No parity destination was specified or identified;
+the tab registry was empty. Assuming none configured, no mirroring was performed.
+Cross-tab messaging was unavailable. No media or I860 source changes were made.

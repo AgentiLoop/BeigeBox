@@ -2214,3 +2214,44 @@ running remain unverified; the original production kernel-entry mapping fault
 is unresolved. No external implementation was copied or external specification
 verification performed. Registry `{}` supplies no parity destinations; assumed
 none configured, so no mirroring was performed.
+
+## Cycle 44: absent 53c94 and audio discovery (2026-12-10)
+
+Commit `9f2bec0` adds a bounded local-media regression continuing after the
+MESH successor search. No production firmware, mappings or media are changed.
+The test retains diagnostic identity BATs and sentinel I/O addresses; it does
+not demonstrate a production boot.
+
+Evidence in `Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:254–268,288–295,407–412,484–493`:
+
+- The `name=53c94` search at **0x1A8924** returns **0xFFFFFFFF** at
+  **0x1A8928**. Its helper returns offset **0** to the caller at **0x1A80C8**.
+- The caller nevertheless adds the selected I/O base. At **0x1A80D0**, the
+  regression checks instruction **0x907D0038**, its effective destination
+  **0x25AAAC**, and the value **0x12340000** subsequently stored there.
+  Thus absence does not produce a null stored address in this fixture.
+- Execution continues to **device_type=davbus** at **0x1A89B4**, then
+  **device_type=sound** at **0x1A89D0**. Both searches return **0xFFFFFFFF**
+  at **0x1A89B8** and **0x1A89D4**, respectively.
+- The next captured panic is
+  `panic: Uhmmm.. I can't get this machine's audio offset\n`.
+  The test stops on the second recursive console dispatch with no CPU
+  exception, rather than running out its instruction budget.
+
+The exploratory run initially failed the previous no-panic/early-stop
+expectations; final assertions encode the observed successor behavior.
+Temporary instruction prints were removed. The existing MESH test still stops
+before `53c94`, while the new case explicitly opts into following it
+(lines 50–62,288–295,456).
+
+Debug/release builds passed. Full local-media suite: **461 tests, 10 skipped,
+zero failures**; all 13 platform-identity tests passed. Logs:
+`/tmp/dr2-cycle44-trace.log`, `/tmp/dr2-cycle44-final-build.log`,
+`/tmp/dr2-cycle44-release.log`, `/tmp/dr2-cycle44-full-tests.log`.
+Compiler warnings and host-library deployment-target warnings were nonfatal.
+
+Next investigate the audio node/property requirements. Actual hardware bases,
+the original production mapping fault, functional SCSI, and verified OS
+boot/install/run remain unresolved. No external implementation was copied.
+Registry `{}` provides no parity destinations; assumed none configured, so no
+mirroring was performed.

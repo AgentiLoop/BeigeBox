@@ -335,6 +335,36 @@ final class DirectBootTests: XCTestCase {
                        "0 bootr\r\nMach_Kernel -v\r\nEmpty configuration value\r\n")
     }
 
+    func testBootFileSelectsUFSPartitionUsingHexadecimalIndex() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var image = [UInt8](try Data(contentsOf: url))
+        let loader = Array(image[512..<1024])
+        image += [UInt8](repeating: 0, count: 32 * 512 - image.count)
+        image.replaceSubrange(20 * 512..<(20 * 512 + Self.bootSize), with: machO())
+        for index in 1...10 {
+            let offset = index * 512
+            image.replaceSubrange(offset..<(offset + 512), with: loader)
+            image.replaceSubrange((offset + 4)..<(offset + 8), with: be32(10))
+            image.replaceSubrange((offset + 8)..<(offset + 12), with: be32(index == 1 ? 20 : 24))
+            image.replaceSubrange((offset + 48)..<(offset + 80),
+                                  with: field(index == 1 ? "Apple_Rhapsody_Loader" : "Apple_Free", 32))
+        }
+        image.replaceSubrange((10 * 512 + 48)..<(10 * 512 + 80), with: field("Apple_Rhapsody_UFS", 32))
+        try Data(image).write(to: url)
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let result = try interpret("boot-file", returns: 3, machine: machine, client: client)
+        XCTAssertEqual(result[0], 0)
+        XCTAssertEqual(String(decoding: machine.bus.ram[Int(result[2])..<Int(result[2] + result[1])], as: UTF8.self),
+                       "/boot-disk:a,")
+        // DR2 strips the suffix and opens the whole disk; direct firmware partition
+        // streams remain decimal and must not inherit the loader's addressing rules.
+        let raw = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertEqual(try service("read", [raw, 0x9000, 4], machine: machine, client: client), 4)
+        XCTAssertEqual(try machine.bus.read(0x9000), 0x4552_0200)
+    }
+
     func testBootFileDevicePrefixOpensAndReadsTheLoadedMedium() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }

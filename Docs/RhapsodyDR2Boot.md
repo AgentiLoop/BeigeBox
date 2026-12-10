@@ -1585,3 +1585,73 @@ the bounded test, and the read-only source-image comparison output.
 No QEMU or other emulator implementation was copied; no tracked media changed.
 Parity registry `.agent/tabs/registry.json` was `{}`; no parity destination was
 supplied, so none was assumed configured and no mirroring was performed.
+
+## Cycle 32: request the named kernel through UFS (2026-12-10)
+
+The new read-only local-media regression (`86a932f`,
+`Tests/BeigeBoxCoreTests/DR2KernelTraceTests.swift:6–72`) compares an empty
+filename with `mach_kernel` after the same `/boot-disk:a,` prefix. Both paths
+reach the label code with their respective filename intact. The empty name
+reproduces the sector-297028 zero header, the unrecognized-binary message,
+and the first program exception at PC 0 (vector 0x700, status 0x80000).
+
+With `mach_kernel`, the loader instead reads 8192 bytes at byte 152086528,
+then continues through filesystem reads to byte **278087680**. At **992452
+retired instructions**, after **19 disk reads**, guest buffer 0x00F03800
+starts with **FEEDFACE 00000012**: the PowerPC Mach-O header. The regression
+compares all **8192 guest bytes** with a separate read-only source-image read,
+not just a logged prefix, and asserts that no CPU exception occurred before
+that header. Each case has a five-million-step bound; the local-media test
+skips unless `BEIGEBOX_DR2_TRACE_IMAGE` is supplied. It does not bundle media.
+
+The default correction (`68a4272`,
+`Sources/BeigeBoxCore/OpenFirmwareClient.swift:94–100`) supplies
+`/boot-disk:<hex-UFS-index>,mach_kernel` when an Apple_Rhapsody_UFS partition
+exists. No-UFS media retain `/boot-disk,`. Firmware stream addressing is
+unchanged. The generated-media fixture now checks the named default
+(`d26e48f`, `Tests/BeigeBoxCoreTests/DirectBootTests.swift:338–366`); existing
+fallback/configuration tests pass. This is a boot-configuration correction,
+not a new host filesystem implementation or a Forth interpreter shortcut:
+the loaded DR2 program performs the filesystem lookup.
+
+Debug and release builds passed. Full suite with both local-media traces
+enabled: **441 tests, 10 skipped, zero failures**. The direct-boot subset
+passed all 55 tests. Existing dylib deployment-target warnings remain.
+
+Release measurements used the v3 G3 ROM, DR2 CD, 256 MiB RAM, flat direct
+boot, JIT/Ethernet off, `-v`, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`:
+
+- Strict and survey runs of **50 million attempted steps** both retire all
+  50 million instructions with no exceptions, ending at loader PC 0x005088A8.
+  Console output reports the kernel's Mach-O segments and entry **0x123730**,
+  opens `/usr/standalone/ppc/sarld`, reports its segments, and opens several
+  driver configuration files. One IONDRV Default.table open fails; subsequent
+  named NDRV files are opened. These are loader observations, not kernel boot.
+- Both runs make **339 disk reads**. A read-only comparison of all logged
+  actual counts and 16-byte prefixes against the CD passes for both runs.
+- Extended strict and survey runs of **200 million attempted steps** both
+  retire **197966894** instructions and end at PC **0x0000302C**, MSR 0x1000.
+  The client reports **nextprop unimplemented x26041**, getprop x26040,
+  interpret x457, peer x16, child x15 and open x2. The extended strict console
+  includes **Device Tree too big!** and **LoaderLongJmp (... 1)**. It reports
+  2033105 instruction-storage exceptions and one program exception; survey
+  reports the same counts. The strict extended run's 339 read counts/prefixes
+  also match the CD. No additional disk progress is demonstrated by extending
+  the budget.
+- Both budgets report zero MESH CDBs. Both survey runs tolerate zero unmapped
+  accesses. The loader prints `boot args = ''` despite the host `-v` argument;
+  argument propagation is not established by these runs.
+
+The next concrete investigation is the missing **nextprop** client service
+and the loader's device-tree serialization failure. The observed call count
+and diagnostic make that a candidate, not a proven complete explanation.
+**Kernel execution, OS boot, installation and running remain unverified.**
+Do not equate the loader's segment messages with a successful kernel handoff.
+
+Evidence: `/tmp/dr2-kernel-{regression,fixture-tests,full-tests,release,strict,
+survey,extended,extended-survey}.log` and the source-image comparison output.
+No external implementation or QEMU code was copied; no external specification
+audit was performed. No tracked media was modified. The parity registry was
+`{}` and no destination was supplied; assumed none configured, so no mirroring
+was performed.

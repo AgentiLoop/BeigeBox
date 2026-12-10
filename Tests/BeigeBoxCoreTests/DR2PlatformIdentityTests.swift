@@ -43,9 +43,18 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true)
     }
 
+    func testLocalGossamerMESHWithoutRegistersTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true)
+    }
+
+    func testLocalGossamerMESHRegisterTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true)
+    }
+
     private func traceIdentity(propertyName: String, dbdmaNode: Bool = false, addressProperty: String? = nil,
                                followHammerhead: Bool = false, dmaRegisters: Bool = false,
-                               followESCC: Bool = false, esccNode: Bool = false) throws {
+                               followESCC: Bool = false, esccNode: Bool = false,
+                               meshNode: Bool = false, meshRegisters: Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -62,6 +71,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var supplied = 0
         var nodeProperties: [String] = []
         var esccProperties: [String] = []
+        var meshProperties: [String] = []
         // Distinct sentinel cells test consumption, not a proposed hardware base.
         let addressWords: [UInt32] = [0x12340000, 0x23450000, 0x34560000, 0x45670000, 0x56780000]
         let addressBytes = addressWords.prefix(addressProperty == "AAPL,address" ? 1 : 5).flatMap { word in
@@ -69,6 +79,10 @@ final class DR2PlatformIdentityTests: XCTestCase {
         }
         let registerWords: [UInt32] = [0x00012000, 0x00023000, 0x00034000]
         let registerBytes = registerWords.flatMap { word in
+            [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
+        }
+        let meshWords: [UInt32] = [0x00045000, 0x00056000, 0x00067000]
+        let meshBytes = meshWords.flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
         var interfaceError: Error?
@@ -79,6 +93,31 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let package = try machine.bus.read(array + 12)
                 let property = string(try machine.bus.read(array + 16))
                 client.handle(processor)
+                if meshNode {
+                    if service == "peer" && package == 7 {
+                        try machine.bus.write(array + 16, value: 8)
+                    } else if service == "parent" && package == 8 {
+                        try machine.bus.write(array + 16, value: 1)
+                    } else if package == 8 && service == "nextprop" {
+                        let next = property.isEmpty ? "name" : (property == "name" && meshRegisters ? "reg" : "")
+                        let buffer = try machine.bus.read(array + 20)
+                        for (offset, byte) in (Array(next.utf8) + [0]).enumerated() {
+                            try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                        }
+                        try machine.bus.write(array + 24, value: next.isEmpty ? 0 : 1)
+                    } else if package == 8 && (service == "getprop" || service == "getproplen") && (property == "name" || (property == "reg" && meshRegisters)) {
+                        let bytes = property == "reg" ? meshBytes : Array("mesh".utf8) + [UInt8(0)]
+                        if service == "getprop" {
+                            meshProperties.append(property)
+                            let buffer = try machine.bus.read(array + 20)
+                            let count = try machine.bus.read(array + 24)
+                            for (offset, byte) in bytes.prefix(Int(count)).enumerated() {
+                                try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                            }
+                        }
+                        try machine.bus.write(array + (service == "getprop" ? 28 : 20), value: UInt32(bytes.count))
+                    }
+                }
                 if esccNode {
                     if service == "peer" && package == 6 {
                         try machine.bus.write(array + 16, value: 7)
@@ -188,6 +227,13 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var serialBase: UInt32?
         var meshSearch: [String] = []
         var meshResult: UInt32?
+        var meshPackage: UInt32?
+        var meshRegisterQueries: [String] = []
+        var meshRegisterResults: [UInt32] = []
+        var meshOffsets: [UInt32] = []
+        var meshBases: [UInt32] = []
+        var meshSecondSearch: [String] = []
+        var meshNextSearch: [String] = []
         for _ in 0..<2_000_000 {
             if fault != nil || client.exited { break }
             if cpu.pc == 0x123730 { entered = true }
@@ -195,6 +241,31 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let instruction = try cpu.fetchInstruction()
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
                 if tail.count > 32 { tail.removeFirst() }
+                if meshNode {
+                    if cpu.pc == 0x1A87D8 { meshPackage = try machine.bus.read(cpu.gpr[1] + 0x38) }
+                    if cpu.pc == 0x1A887C { meshSecondSearch = [string(cpu.gpr[3]), string(cpu.gpr[4])] }
+                    if cpu.pc == 0x1A87F4 || cpu.pc == 0x1A889C {
+                        XCTAssertEqual(cpu.gpr[3], meshPackage)
+                        meshRegisterQueries.append(string(cpu.gpr[4]))
+                    }
+                    if cpu.pc == 0x1A87F8 || cpu.pc == 0x1A88A0 {
+                        meshRegisterResults.append(cpu.gpr[3])
+                        if meshRegisters {
+                            let pointer = try machine.bus.read(cpu.gpr[1] + 0x3C)
+                            XCTAssertEqual(try machine.bus.read(cpu.gpr[1] + 0x40), UInt32(meshBytes.count))
+                            for (offset, byte) in meshBytes.enumerated() {
+                                XCTAssertEqual(try machine.bus.read(pointer + UInt32(offset), width: 1), UInt32(byte))
+                            }
+                        }
+                    }
+                    if cpu.pc == 0x1A80A8 || cpu.pc == 0x1A80B8 { meshOffsets.append(cpu.gpr[3]) }
+                    if cpu.pc == 0x1A80B0 || cpu.pc == 0x1A80C0 { meshBases.append(cpu.gpr[3]) }
+                    if cpu.pc == 0x1A8924 {
+                        meshNextSearch = [string(cpu.gpr[3]), string(cpu.gpr[4])]
+                        stop = "MESH successor"
+                        break
+                    }
+                }
                 if followESCC && cpu.pc == 0x1A8760 { esccResult = cpu.gpr[3] }
                 if followESCC {
                     if cpu.pc == 0x1A877C { XCTAssertEqual(instruction, 0x3C600001) }
@@ -305,8 +376,8 @@ final class DR2PlatformIdentityTests: XCTestCase {
         XCTAssertEqual(unsupported, propertyName == "model")
         XCTAssertEqual(comparisons.last, propertyName == "compatible" ? "AAPL,Gossamer" : "AAPL,3500")
         XCTAssertNil(fault)
-        XCTAssertEqual(dispatchCalls, addressProperty == nil || (followHammerhead && !dmaRegisters) || followESCC ? 2 : 0)
-        XCTAssertEqual(messages, followESCC ? [esccNode
+        XCTAssertEqual(dispatchCalls, addressProperty == nil || (followHammerhead && !dmaRegisters) || (followESCC && !meshRegisters) ? 2 : 0)
+        XCTAssertEqual(messages, meshRegisters ? [] : followESCC ? [esccNode
             ? "panic: Uhmmm.. I can't get this machine's scsi internal offset\n"
             : "panic: Uhmmm.. I can't get this machine's serial offset\n"] : followHammerhead && !dmaRegisters ? ["panic: Uhmmm.. I can't get this machine's dma offset\n"] : addressProperty != nil ? [] : [propertyName == "compatible"
             ? "panic: Uhmmm.. I can't get this machine's io base address\n"
@@ -354,11 +425,11 @@ final class DR2PlatformIdentityTests: XCTestCase {
         if followESCC {
             XCTAssertEqual(esccResult, esccNode ? 1 : UInt32.max)
             XCTAssertEqual(esccProperties, esccNode ? ["device_type", "name"] : [])
-            XCTAssertEqual(stop, "recursive dispatch")
+            XCTAssertEqual(stop, meshRegisters ? "MESH successor" : "recursive dispatch")
             XCTAssertEqual(queries, ["compatible", "model", "clock-frequency", "AAPL,address", "reg"])
             XCTAssertEqual(serialOffset, esccNode ? 0x12000 : nil)
             XCTAssertEqual(meshSearch, esccNode ? ["name", "mesh"] : [])
-            XCTAssertEqual(meshResult, esccNode ? UInt32.max : nil)
+            XCTAssertEqual(meshResult, meshNode ? 1 : esccNode ? UInt32.max : nil)
             if esccNode {
                 XCTAssertEqual(serialBase, addressWords[0] + 0x12000)
                 XCTAssertEqual(try machine.bus.read(0x25AAA0), addressWords[0] + 0x12000)
@@ -366,6 +437,22 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 XCTAssertNil(serialBase)
             }
             print("DR2 serial offset=\(String(describing: serialOffset)) base=\(String(describing: serialBase)) mesh=\(meshSearch) result=\(String(describing: meshResult))")
+        }
+        if meshNode {
+            XCTAssertNotNil(meshPackage)
+            XCTAssertNotEqual(meshPackage, 0)
+            XCTAssertEqual(meshProperties, meshRegisters ? ["name", "reg"] : ["name"])
+            XCTAssertEqual(meshRegisterQueries, meshRegisters ? ["reg", "reg"] : ["reg"])
+            XCTAssertEqual(meshRegisterResults, meshRegisters ? [1, 1] : [UInt32.max])
+            XCTAssertEqual(meshOffsets, meshRegisters ? [meshWords[0], meshWords[2]] : [])
+            XCTAssertEqual(meshBases, meshRegisters ? [addressWords[0] + meshWords[0], addressWords[0] + meshWords[2]] : [])
+            XCTAssertEqual(meshSecondSearch, meshRegisters ? ["name", "mesh"] : [])
+            XCTAssertEqual(meshNextSearch, meshRegisters ? ["name", "53c94"] : [])
+            if meshRegisters {
+                XCTAssertEqual(try machine.bus.read(0x25AAA4), addressWords[0] + meshWords[0])
+                XCTAssertEqual(try machine.bus.read(0x25AAA8), addressWords[0] + meshWords[2])
+            }
+            print("DR2 MESH reg=\(meshRegisterResults) offsets=\(meshOffsets) bases=\(meshBases) next=\(meshNextSearch)")
         }
         print("DR2 Gossamer property=\(propertyName) supplied=\(supplied) comparisons=\(comparisons) retired=\(cpu.retired) stop=\(stop) fault=\(String(describing: fault)) messages=\(messages)")
         print("DR2 Gossamer tail:\n" + tail.joined(separator: "\n"))

@@ -123,6 +123,10 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceATA(type: "ide", registers: true, mappedIO: true, ioBase: 0xF3000000, followSerial: true)
     }
 
+    func testLocalGossamerPostSerialStartupTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true, viaType: "cuda", viaRegisters: true, followATA: true, ataType: "ide", ataRegisters: true, mappedIO: true, ioBase: 0xF3000000, followSerial: true, followStartup: true)
+    }
+
     private func traceATA(type: String? = nil, registers: Bool = false, mappedIO: Bool = false, ioBase: UInt32 = 0x80800000, followSerial: Bool = false) throws {
         try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true, viaType: "cuda", viaRegisters: true, followATA: true, ataType: type, ataRegisters: registers, mappedIO: mappedIO, ioBase: ioBase, followSerial: followSerial)
     }
@@ -136,7 +140,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
                                floppyRegisters: Bool = false, viaType: String? = nil,
                                viaRegisters: Bool = false, followATA: Bool = false,
                                ataType: String? = nil, ataRegisters: Bool = false, mappedIO: Bool = false,
-                               ioBase: UInt32 = 0x80800000, followSerial: Bool = false) throws {
+                               ioBase: UInt32 = 0x80800000, followSerial: Bool = false, followStartup: Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -1027,6 +1031,46 @@ final class DR2PlatformIdentityTests: XCTestCase {
             XCTAssertEqual(try machine.bus.read(0x25AAC8), addressWords[0] + offsets[0])
             XCTAssertEqual(try machine.bus.read(0x25AACC), addressWords[0] + offsets[1])
             print("DR2 ATA type=\(ataType ?? "absent") reg=\(ataRegisterResults) searches=\(ataSearches) offsets=\(ataOffsets) bases=\(ataBases)")
+        }
+        if followStartup {
+            var writePCs: [UInt32] = []
+            machine.bus.accessHook = { [unowned machine, unowned cpu] address, width, write, value in
+                if write && machine.heathrow.decodes(address) {
+                    ioWrites.append((address, width, value))
+                    writePCs.append(cpu.pc)
+                }
+            }
+            var console: [UInt8] = []
+            // Stop immediately after the ninth post-serial store, not at a batch boundary.
+            // Observe formatted output at its common character entry, including arguments.
+            for _ in 0..<45_000_000 {
+                if fault != nil || client.exited || !messages.isEmpty || ioWrites.count >= 79 { break }
+                if cpu.pc == 0x91B5C { messages.append(string(cpu.gpr[3])); break }
+                if cpu.pc == 0x91C64 && console.count < 4096 {
+                    console.append(UInt8(truncatingIfNeeded: cpu.gpr[3]))
+                }
+                try machine.run(1)
+            }
+            XCTAssertNil(fault)
+            XCTAssertFalse(client.exited)
+            XCTAssertTrue(messages.isEmpty)
+            XCTAssertTrue(machine.heathrow.unmodeledAccesses.isEmpty)
+            XCTAssertEqual(cpu.pc, 0x1ABC10)
+            XCTAssertEqual(ioWrites.count, 79)
+            XCTAssertEqual(writePCs, [0x1ABB74, 0x1ABB7C, 0x1ABB8C, 0x1ABB94, 0x1ABBA0, 0x1ABBA8, 0x1ABBD0, 0x1ABBEC, 0x1ABC0C])
+            let startupWrites = Array(ioWrites.dropFirst(70))
+            XCTAssertEqual(startupWrites.map { $0.0 }, [0xF3000024, 0xF3000014, 0xF3000028, 0xF3000018, 0xF3000024, 0xF3000014, 0xF3017800, 0xF3017C00, 0xF3017A00])
+            XCTAssertEqual(startupWrites.map { $0.1 }, [4, 4, 4, 4, 4, 4, 1, 1, 1])
+            XCTAssertEqual(startupWrites.map { $0.2 }, [0, 0, UInt32.max, UInt32.max, 0, 0, 0, 0, 127])
+            let output = String(decoding: console, as: UTF8.self)
+            XCTAssertTrue(output.hasPrefix("Rhapsody Operating System Release 5.1:\n"))
+            XCTAssertTrue(output.contains("MACH microkernel is booting on a Power Macintosh Gossamer class machine\n"))
+            XCTAssertTrue(output.contains("mem_size = 256 M\n"))
+            XCTAssertTrue(output.contains("II. first_avail bc0000 mem_size 10000000\n"))
+            XCTAssertTrue(output.contains("free_regions_count = 2\n"))
+            XCTAssertTrue(output.hasSuffix("1: base bc0000, first bc0000, end 10000000\n"))
+            stop = "post-serial hardware initialization"
+            print("DR2 startup pc=\(hex(cpu.pc)) writes=\(startupWrites) retired=\(cpu.retired) console:\n\(output)")
         }
         print("DR2 Gossamer property=\(propertyName) supplied=\(supplied) comparisons=\(comparisons) retired=\(cpu.retired) stop=\(stop) fault=\(String(describing: fault)) messages=\(messages)")
         print("DR2 Gossamer tail:\n" + tail.joined(separator: "\n"))

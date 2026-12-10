@@ -436,9 +436,9 @@ final class Forth {
             while let token = try parser.next() {
                 try tick()
                 switch token.lowercased() {
-                case "if": try executeBody(compile(parser, temporary: true))
+                case "if", "do", "?do": try executeBody(compile(parser, temporary: token.lowercased()))
                 case "else", "then": throw Fault(code: -22, description: "unbalanced Forth control structure")
-                case "do", "?do", "loop", "leave":
+                case "loop", "leave":
                     throw Fault(code: -14, description: "compile-only Forth word: \(token)")
                 case ":":
                     let name = try parser.required()
@@ -595,9 +595,13 @@ final class Forth {
         }
     }
 
-    private func compile(_ parser: Parser, temporary: Bool = false) throws -> [Instruction] {
-        var code: [Instruction] = temporary ? [.branchZero(0)] : []
-        var controls: [(String, Int)] = temporary ? [("if", 0)] : []
+    private func compile(_ parser: Parser, temporary: String? = nil) throws -> [Instruction] {
+        var code: [Instruction] = []
+        var controls: [(String, Int)] = []
+        if let temporary {
+            code.append(temporary == "if" ? .branchZero(0) : .doLoop(0, temporary == "?do"))
+            controls.append((temporary, 0))
+        }
         var leaves: [Int: [Int]] = [:]
         var locals: [String: Int] = [:]
         func mismatch() -> Fault { Fault(code: -22, description: "unbalanced Forth control structure") }
@@ -627,7 +631,7 @@ final class Forth {
                 }
                 code.append(.locals(inputs, locals.count))
             case ";":
-                guard !temporary, controls.isEmpty else { throw mismatch() }; return code
+                guard temporary == nil, controls.isEmpty else { throw mismatch() }; return code
             case "if": controls.append(("if", code.count)); code.append(.branchZero(0))
             case "else":
                 guard let (kind, at) = controls.popLast(), kind == "if" else { throw mismatch() }
@@ -636,7 +640,7 @@ final class Forth {
             case "then":
                 guard let (kind, at) = controls.popLast(), kind == "if" || kind == "else" else { throw mismatch() }
                 code[at] = kind == "if" ? .branchZero(code.count) : .branch(code.count)
-                if temporary && controls.isEmpty { return code }
+                if temporary != nil && controls.isEmpty { return code }
             case "begin": controls.append(("begin", code.count))
             case "do", "?do":
                 controls.append((token.lowercased(), code.count))
@@ -646,6 +650,7 @@ final class Forth {
                 code.append(.loop(at + 1))
                 code[at] = .doLoop(code.count, kind == "?do")
                 for leave in leaves.removeValue(forKey: at) ?? [] { code[leave] = .leave(code.count) }
+                if temporary != nil && controls.isEmpty { return code }
             case "leave":
                 guard let (_, at) = controls.last(where: { $0.0 == "do" || $0.0 == "?do" }) else { throw mismatch() }
                 leaves[at, default: []].append(code.count)

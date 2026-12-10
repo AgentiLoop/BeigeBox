@@ -568,12 +568,12 @@ final class DirectBootTests: XCTestCase {
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
         XCTAssertEqual(try service("peer", [0], machine: machine, client: client), 1)
         XCTAssertEqual(try service("child", [1], machine: machine, client: client), 2)
-        for handle: UInt32 in 2...4 {
+        for handle: UInt32 in 2...5 {
             XCTAssertEqual(try service("parent", [handle], machine: machine, client: client), 1)
             XCTAssertEqual(try service("child", [handle], machine: machine, client: client), 0)
-            XCTAssertEqual(try service("peer", [handle], machine: machine, client: client), handle == 4 ? 0 : handle + 1)
+            XCTAssertEqual(try service("peer", [handle], machine: machine, client: client), handle == 5 ? 0 : handle + 1)
         }
-        for (path, handle) in [("/", UInt32(1)), ("/chosen", 2), ("/memory", 3), ("/openprom", 4)] {
+        for (path, handle) in [("/", UInt32(1)), ("/chosen", 2), ("/memory", 3), ("/openprom", 4), ("/boot-disk", 5)] {
             for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
                 try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
             }
@@ -583,6 +583,135 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try interpret("\" /missing\" find-package", returns: 2, machine: machine, client: client), [0, 0])
         XCTAssertEqual(try service("finddevice", [], machine: machine, client: client, status: .max), 0xDEAD_BEEF)
         XCTAssertNil(client.unimplemented["peer"])
+    }
+
+    func testBootDiskReadsAndSeeksShareForthAndClientPosition() throws {
+        let (url, code) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let handle = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertNotEqual(handle, 0)
+        XCTAssertEqual(try service("instance-to-package", [handle], machine: machine, client: client), 5)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 4)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0x4552_0200)
+        XCTAssertEqual(try interpret("2048 0 \" seek\" \(handle) $call-method", returns: 2,
+                                     machine: machine, client: client), [0, 0])
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 4)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0xFEED_FACE)
+        XCTAssertEqual(try interpret("32772 4 \" read\" \(handle) $call-method", returns: 2,
+                                     machine: machine, client: client), [0, 4])
+        XCTAssertEqual(Array(machine.bus.ram[0x8000..<0x8008]), Array(code.prefix(8)))
+        XCTAssertEqual(try service("seek", [handle, 0, 512], machine: machine, client: client), 0)
+        XCTAssertEqual(try interpret("32768 4 \" read\" \(handle) $call-method", returns: 2,
+                                     machine: machine, client: client), [0, 4])
+        XCTAssertEqual(try machine.bus.read(0x8000), 0x504D_0000)
+    }
+
+    func testBootDiskInstancesHaveIndependentPositionsAndCloseInvalidates() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        for (offset, byte) in (Array("/boot-disk".utf8) + [0]).enumerated() {
+            try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        let first = try service("open", [0x4000], machine: machine, client: client)
+        let second = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(try service("seek", [first, 0, 512], machine: machine, client: client), 0)
+        for (handle, expected) in [(second, UInt32(0x4552_0200)), (first, 0x504D_0000)] {
+            XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 4)
+            XCTAssertEqual(try machine.bus.read(0x8000), expected)
+        }
+        XCTAssertEqual(try interpret("\(first) close-dev", machine: machine, client: client), [0])
+        XCTAssertEqual(try service("read", [first, 0x8000, 4], machine: machine, client: client), .max)
+        XCTAssertEqual(try service("seek", [first, 0, 0], machine: machine, client: client), .max)
+        XCTAssertEqual(try interpret("32768 4 \" read\" \(first) $call-method", machine: machine, client: client),
+                       [UInt32(bitPattern: -9)])
+        let third = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertGreaterThan(third, second)
+        XCTAssertEqual(try service("read", [third, 0x8000, 4], machine: machine, client: client), 4)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0x4552_0200)
+        for path in ["/boot-disk:1", "/boot-disk/kernel", "cd", "/Boot-Disk"] {
+            XCTAssertEqual(try interpret("\" \(path)\" open-dev", returns: 2, machine: machine, client: client), [0, 0])
+        }
+    }
+
+    func testBootDiskBoundsEOFAndReadOnlyBehavior() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let original = try Data(contentsOf: url)
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let handle = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
+        for (address, count): (UInt32, UInt32) in [(.max, 4), (UInt32(machine.bus.ramSize - 1), 4), (0x8000, 0x10_0001)] {
+            XCTAssertEqual(try service("read", [handle, address, count], machine: machine, client: client), .max)
+        }
+        for args: [UInt32] in [[handle, 1, 0], [handle, 0, UInt32(original.count + 1)]] {
+            XCTAssertEqual(try service("seek", args, machine: machine, client: client), .max)
+        }
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 4)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0x4552_0200)
+        XCTAssertEqual(try service("seek", [handle, 0, UInt32(original.count - 2)], machine: machine, client: client), 0)
+        try machine.bus.write(0x8000, value: 0x1122_3344)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 2)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0xA5A5_3344)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 0)
+        XCTAssertEqual(try service("read", [handle, UInt32(machine.bus.ramSize), 0], machine: machine, client: client), 0)
+        XCTAssertEqual(try service("write", [handle, 0x8000, 4], machine: machine, client: client), .max)
+        XCTAssertEqual(try interpret("32768 4 \" write\" \(handle) $call-method", machine: machine, client: client),
+                       [UInt32(bitPattern: -13)])
+        XCTAssertTrue(client.consoleOutput.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    func testBootDiskMalformedCallsPreserveResultsAndPosition() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let handle = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
+        for name in ["read", "seek", "write"] {
+            for args: [UInt32] in [[], [handle], [handle, 0], [handle, 0, 0, 0]] {
+                XCTAssertEqual(try service(name, args, machine: machine, client: client, status: .max), 0xDEAD_BEEF)
+            }
+        }
+        for name in ["read", "seek"] {
+            XCTAssertEqual(try interpret("\" \(name)\" \(handle) $call-method", machine: machine, client: client),
+                           [UInt32(bitPattern: -4)])
+        }
+        XCTAssertEqual(try service("read", [0, 0x8000, 4], machine: machine, client: client), .max)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 4)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0x4552_0200)
+    }
+
+    func testBootDiskSeekSupportsHighCellAndActualShortHostReads() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try FileHandle(forUpdating: url)
+        defer { try? writer.close() }
+        let highOffset: UInt64 = 0x1_0000_0010
+        try writer.truncate(atOffset: highOffset + 4)
+        try writer.seek(toOffset: highOffset)
+        try writer.write(contentsOf: Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let handle = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertEqual(try service("seek", [handle, 1, 16], machine: machine, client: client), 0)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 4)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0xDEAD_BEEF)
+        XCTAssertEqual(try interpret("16 1 \" seek\" \(handle) $call-method", returns: 2,
+                                     machine: machine, client: client), [0, 0])
+        XCTAssertEqual(try interpret("32768 4 \" read\" \(handle) $call-method", returns: 2,
+                                     machine: machine, client: client), [0, 4])
+        XCTAssertEqual(try machine.bus.read(0x8000), 0xDEAD_BEEF)
+        try writer.truncate(atOffset: 2)
+        XCTAssertEqual(try service("seek", [handle, 0, 0], machine: machine, client: client), 0)
+        try machine.bus.write(0x8000, value: .max)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 2)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0x4552_FFFF)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 0)
     }
 
     func testForthPropertiesArePersistentAndRAMSizeIsEncoded() throws {

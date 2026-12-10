@@ -61,7 +61,7 @@ public final class OpenFirmwareClient {
 
     /// BEIGEBOX_OF_PRETEND_INTERPRET=1: see the `interpret` case in `handle`.
     private let pretendsInterpret = ProcessInfo.processInfo.environment["BEIGEBOX_OF_PRETEND_INTERPRET"] == "1"
-    private let forth = Forth(bootFile: "/boot-disk,")
+    private let forth: Forth
     private unowned let machine: Machine
     /// Real-mode RAM ownership shared by client claim/release calls.
     private let memory: FirmwareMemory
@@ -91,6 +91,11 @@ public final class OpenFirmwareClient {
         self.bootMedium = bootMedium
         self.bootMediumSize = bootMediumSize
         self.partitions = partitions
+        // DR2 consumes this hexadecimal partition suffix before opening the raw device;
+        // its own reader adds the APM start. Do not offset the firmware stream as well.
+        let suffix = partitions.first(where: { $0.type == "Apple_Rhapsody_UFS" })
+            .map { ":" + String($0.index, radix: 16) } ?? ""
+        forth = Forth(bootFile: "/boot-disk\(suffix),")
         self.handlerAddress = handlerAddress
         self.stackPointer = stackPointer
         self.argumentsAddress = argumentsAddress

@@ -584,6 +584,108 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try service("finddevice", [], machine: machine, client: client, status: .max), 0xDEAD_BEEF)
         XCTAssertNil(client.unimplemented["peer"])
     }
+    func testPartitionStreamUsesRelativeOffsetsAcrossForthAndClient() throws {
+        let (url, code) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try FileHandle(forUpdating: url)
+        defer { try? writer.close() }
+        try writer.truncate(atOffset: 13 * 512)
+        try writer.seek(toOffset: 12 * 512 - 2)
+        try writer.write(contentsOf: Data([0x12, 0x34, 0xDE, 0xAD]))
+        let original = try Data(contentsOf: url)
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        for (offset, byte) in (Array("/boot-disk:1".utf8) + [0]).enumerated() {
+            try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        let handle = try service("open", [0x4000], machine: machine, client: client)
+        XCTAssertNotEqual(handle, 0)
+        XCTAssertEqual(try service("instance-to-package", [handle], machine: machine, client: client), 5)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 4)
+        XCTAssertEqual(try interpret("32772 4 \" read\" \(handle) $call-method", returns: 2,
+                                     machine: machine, client: client), [0, 4])
+        XCTAssertEqual(Array(machine.bus.ram[0x8000..<0x8008]), Array(code.prefix(8)))
+        XCTAssertEqual(try interpret("4094 0 \" seek\" \(handle) $call-method", returns: 2,
+                                     machine: machine, client: client), [0, 0])
+        try machine.bus.write(0x8000, value: 0xFFFF_FFFF)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 2)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0x1234_FFFF)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 0)
+        XCTAssertEqual(try service("seek", [handle, 0, 4097], machine: machine, client: client), .max)
+        XCTAssertEqual(try service("seek", [handle, 1, 0], machine: machine, client: client), .max)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 0)
+        XCTAssertEqual(try service("seek", [handle, 0, 4096], machine: machine, client: client), 0)
+        XCTAssertEqual(try service("write", [handle, 0x8000, 4], machine: machine, client: client), .max)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    func testPartitionStreamsAreIndependentAndCloseReopenResets() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try FileHandle(forUpdating: url)
+        try writer.truncate(atOffset: 12 * 512)
+        try writer.close()
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        var handles: [UInt32] = []
+        for path in ["/boot-disk:1", "/boot-disk:1", "/boot-disk:0", "/boot-disk"] {
+            let handle = try interpret("\" \(path)\" open-dev", returns: 2, machine: machine, client: client)[1]
+            XCTAssertNotEqual(handle, 0)
+            handles.append(handle)
+        }
+        XCTAssertEqual(Set(handles).count, 4)
+        XCTAssertEqual(try service("seek", [handles[0], 0, 4], machine: machine, client: client), 0)
+        for (handle, expected) in zip(handles, [UInt32(18), 0xFEED_FACE, 0x4552_0200, 0x4552_0200]) {
+            XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 4)
+            XCTAssertEqual(try machine.bus.read(0x8000), expected)
+        }
+        XCTAssertEqual(try interpret("\(handles[0]) close-dev", machine: machine, client: client), [0])
+        XCTAssertEqual(try service("read", [handles[0], 0x8000, 4], machine: machine, client: client), .max)
+        XCTAssertEqual(try service("seek", [handles[0], 0, 0], machine: machine, client: client), .max)
+        let reopened = try interpret("\" /boot-disk:1\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertGreaterThan(reopened, handles.last!)
+        XCTAssertEqual(try service("read", [reopened, 0x8000, 4], machine: machine, client: client), 4)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0xFEED_FACE)
+    }
+
+    func testPartitionStreamRejectsInvalidSelectorsAndExtents() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        for path in ["/boot-disk:1", "/boot-disk:2", "/boot-disk:", "/boot-disk:-1", "/boot-disk:+1",
+                     "/boot-disk:4294967296", "/boot-disk:1,kernel", "/boot-disk:0,kernel", "/boot-disk: 0"] {
+            XCTAssertEqual(try interpret("\" \(path)\" open-dev", returns: 2, machine: machine, client: client), [0, 0])
+        }
+        // Keep the loader readable while declaring an empty or oversized partition.
+        let writer = try FileHandle(forUpdating: url)
+        defer { try? writer.close() }
+        for blocks: UInt32 in [0, .max] {
+            try writer.seek(toOffset: 512 + 12)
+            try writer.write(contentsOf: Data(be32(blocks)))
+            let (next, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+            XCTAssertEqual(try interpret("\" /boot-disk:1\" open-dev", returns: 2, machine: machine, client: next), [0, 0])
+        }
+    }
+
+    func testPartitionStreamReturnsActualBytesAfterHostTruncation() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try FileHandle(forUpdating: url)
+        defer { try? writer.close() }
+        try writer.truncate(atOffset: 12 * 512)
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let handle = try interpret("\" /boot-disk:1\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertNotEqual(handle, 0)
+        try writer.truncate(atOffset: 4 * 512 + 2)
+        try machine.bus.write(0x8000, value: .max)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 2)
+        XCTAssertEqual(try machine.bus.read(0x8000), 0xFEED_FFFF)
+        XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), 0)
+    }
+
+
 
     func testBootDiskReadsAndSeeksShareForthAndClientPosition() throws {
         let (url, code) = try medium()

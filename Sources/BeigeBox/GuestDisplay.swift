@@ -21,7 +21,12 @@ import BeigeBoxCore
 final class GuestFrame: @unchecked Sendable {
     private let lock = NSLock()
     private var state: DisplayState?
-    var status = "starting"
+    private var statusText = "starting"
+    var status: String {
+        get { lock.lock(); defer { lock.unlock() }; return statusText }
+        set { lock.lock(); statusText = newValue; lock.unlock() }
+    }
+    var hasVideo: Bool { lock.lock(); defer { lock.unlock() }; return state != nil }
     var stop = false
     /// Set by the emulation thread when the guest switched the machine off; the window then quits.
     var poweredOff = false
@@ -96,6 +101,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private var view: GuestView?
     private var shownSize = CGSize.zero
     private var title = ""
+    private var diagnostic: NSTextField?
     /// Receives host keyboard and mouse input (the machine's CUDA/ADB controller).
     var input: Cuda?
 
@@ -132,6 +138,21 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         view.delegate = self
         view.autoresizingMask = [.width, .height]
         window.contentView = view
+        let diagnostic = NSTextField(wrappingLabelWithString: "")
+        diagnostic.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
+        diagnostic.textColor = .white
+        diagnostic.backgroundColor = NSColor(white: 0.12, alpha: 1)
+        diagnostic.drawsBackground = true
+        diagnostic.isSelectable = true
+        diagnostic.isHidden = true
+        diagnostic.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(diagnostic)
+        NSLayoutConstraint.activate([
+            diagnostic.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+            diagnostic.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
+            diagnostic.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+        ])
+        self.diagnostic = diagnostic
         window.delegate = self
         window.acceptsMouseMovedEvents = true
         window.center()
@@ -159,8 +180,20 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
             NSApplication.shared.terminate(nil)
             return
         }
+        let status = shared.status
+        let stopped = status.hasPrefix("STOP:")
+        let hasVideo = shared.hasVideo
+        diagnostic?.isHidden = hasVideo && !stopped
+        if !hasVideo || stopped {
+            diagnostic?.stringValue = "BeigeBox — host diagnostics (not guest video)\n\n"
+                + (hasVideo ? "Emulation halted.\n\n" : "Guest video is unavailable.\n\n")
+                + status
+                + (stopped ? "\n\nEmulation has stopped; this is not a successful reboot."
+                           : "\n\nWaiting for the guest to enable its display.")
+            if stopped, view?.captured == true { view?.releaseInput() }
+        }
         let hint = view?.captured == true ? "Esc releases the mouse" : "click to capture mouse"
-        let title = "BeigeBox — Power Macintosh G3 — \(shared.status) — \(hint)"
+        let title = "BeigeBox — Power Macintosh G3 — \(status.components(separatedBy: "\n").first ?? status) — \(hint)"
         if title != self.title { self.title = title; window?.title = title }
     }
 

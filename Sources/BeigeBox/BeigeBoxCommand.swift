@@ -424,7 +424,11 @@ struct BeigeBoxCommand {
                             if m.cpu.pc & ~0xFFF != page { page = m.cpu.pc & ~0xFFF; pageChanges += 1 }
                         }
                     } catch {
-                        shared.status = "STOP: \(error)"
+                        shared.status = "STOP: \(error)\n"
+                            + "PC \(hex(m.cpu.pc))  MSR \(hex(m.cpu.msr))\n"
+                            + "68k PC \(hex(m.cpu.gpr[24]))  Restarts \(m.resetCount)\n"
+                            + "Guest video: \(m.video.displayState() == nil ? "unavailable" : "enabled")\n"
+                            + "IDE commands \(m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal)  SCSI commands \(m.heathrow.mesh.cdbCount)"
                         log("STOP: \(error)\n\(m.diagnostics())\nDIAG \(m.cpu.m68kState)")
                         break
                     }
@@ -526,6 +530,11 @@ struct BeigeBoxCommand {
                     }
 
                     shared.status = "\(m.cpu.retired / 1_000_000)M instructions"
+                    if m.video.displayState() == nil {
+                        shared.status += "\nRestarts \(m.resetCount)  PC \(hex(m.cpu.pc))  MSR \(hex(m.cpu.msr))\n"
+                            + "68k PC \(hex(m.cpu.gpr[24]))\n"
+                            + "IDE commands \(m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal)  SCSI commands \(m.heathrow.mesh.cdbCount)"
+                    }
                     let c = m.cpu
                     pages[(c.pc >> 24 == 0x68 ? c.gpr[24] : c.pc) & ~0xFF, default: 0] += 1
                     if done - logged >= healthEvery {

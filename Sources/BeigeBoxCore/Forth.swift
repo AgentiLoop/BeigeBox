@@ -50,7 +50,8 @@ final class Forth {
     /// Resolve a package method to an execution token in this Forth dictionary.
     var findMethod: ((UInt32, String) throws -> UInt32?)?
 
-    init() {
+    init(bootFile: String = "") {
+        configuration["boot-file"] = Array(bootFile.utf8)
         // A session-local subset, not persistent NVRAM. Reads use temporary guest storage.
         for name in ["boot-command", "boot-file"] {
             primitive(name) { f in

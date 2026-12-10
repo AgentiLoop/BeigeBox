@@ -134,14 +134,14 @@ final class DirectBootTests: XCTestCase {
         XCTAssertNotEqual(try machine.bus.read(array + 12), 0xDEAD_BEEF)
 
         // An unimplemented service is reported as a failed call and counted by name.
-        for (k, byte) in Array("getprop".utf8 + [0]).enumerated() {
+        for (k, byte) in Array("unknown-service".utf8 + [0]).enumerated() {
             try machine.bus.write(name + UInt32(k), width: 1, value: UInt32(byte))
         }
         cpu.gpr[3] = array
         cpu.pc = client.handlerAddress
         try machine.run(1)
         XCTAssertEqual(cpu.gpr[3], UInt32(bitPattern: -1))
-        XCTAssertEqual(client.unimplemented["getprop"], 1)
+        XCTAssertEqual(client.unimplemented["unknown-service"], 1)
     }
     private func interpret(_ source: String, arguments: [UInt32] = [], returns: Int = 1,
                            machine: Machine, client: OpenFirmwareClient) throws -> [UInt32] {
@@ -312,6 +312,96 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try interpret("depth", returns: 2, machine: machine, client: client), [0, 0])
     }
 
+
+    private func service(_ name: String, _ args: [UInt32], machine: Machine,
+                         client: OpenFirmwareClient, status: UInt32 = 0) throws -> UInt32 {
+        for (offset, byte) in (Array(name.utf8) + [0]).enumerated() {
+            try machine.bus.write(0x1100 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        let cells = [UInt32(0x1100), UInt32(args.count), 1] + args + [0xDEAD_BEEF]
+        for (offset, cell) in cells.enumerated() {
+            try machine.bus.write(0x1000 + UInt32(offset * 4), value: cell)
+        }
+        machine.cpu.gpr[3] = 0x1000
+        client.handle(machine.cpu)
+        XCTAssertEqual(machine.cpu.gpr[3], status)
+        return try machine.bus.read(0x1000 + UInt32((3 + args.count) * 4))
+    }
+
+    func testPackageTreeTraversalAndSharedForthHandles() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        XCTAssertEqual(try service("peer", [0], machine: machine, client: client), 1)
+        XCTAssertEqual(try service("child", [1], machine: machine, client: client), 2)
+        for handle: UInt32 in 2...4 {
+            XCTAssertEqual(try service("parent", [handle], machine: machine, client: client), 1)
+            XCTAssertEqual(try service("child", [handle], machine: machine, client: client), 0)
+            XCTAssertEqual(try service("peer", [handle], machine: machine, client: client), handle == 4 ? 0 : handle + 1)
+        }
+        for (path, handle) in [("/", UInt32(1)), ("/chosen", 2), ("/memory", 3), ("/openprom", 4)] {
+            for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
+                try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+            }
+            XCTAssertEqual(try service("finddevice", [0x4000], machine: machine, client: client), handle)
+            XCTAssertEqual(try interpret("\" \(path)\" find-package", returns: 3, machine: machine, client: client), [0, .max, handle])
+        }
+        XCTAssertEqual(try interpret("\" /missing\" find-package", returns: 2, machine: machine, client: client), [0, 0])
+        XCTAssertEqual(try service("finddevice", [], machine: machine, client: client, status: .max), 0xDEAD_BEEF)
+        XCTAssertNil(client.unimplemented["peer"])
+    }
+
+    func testForthPropertiesArePersistentAndRAMSizeIsEncoded() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat, arguments: "-v")
+        let source = "\" reg\" 3 get-package-property"
+        let property = try interpret(source, returns: 4, machine: machine, client: client)
+        XCTAssertEqual(Array(property.prefix(3)), [0, 0, 8])
+        XCTAssertEqual(try machine.bus.read(property[3]), 0)
+        XCTAssertEqual(try machine.bus.read(property[3] + 4), UInt32(machine.bus.ramSize))
+        for _ in 0..<4 { _ = try interpret("\" overwrite\"", machine: machine, client: client) }
+        XCTAssertEqual(try interpret(source, returns: 4, machine: machine, client: client), property)
+        XCTAssertEqual(try interpret("\" reg\" 3 get-package-property drop decode-int drop decode-int nip nip",
+                                     returns: 2, machine: machine, client: client), [0, UInt32(machine.bus.ramSize)])
+        let bootargs = try interpret("\" bootargs\" 2 get-package-property", returns: 4, machine: machine, client: client)
+        XCTAssertEqual(Array(bootargs.prefix(3)), [0, 0, 3])
+        XCTAssertEqual(try machine.bus.read(bootargs[3], width: 2), 0x2D76)
+        XCTAssertEqual(try machine.bus.read(bootargs[3] + 2, width: 1), 0)
+    }
+
+    func testMissingPackagePropertiesDoNotInventInstanceHandles() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        for source in ["\" memory\" 2 get-package-property", "\" mmu\" 2 get-package-property",
+                       "\" reg\" 99 get-package-property", "\" Reg\" 3 get-package-property"] {
+            XCTAssertEqual(try interpret(source, returns: 2, machine: machine, client: client), [0, .max])
+        }
+        XCTAssertEqual(try interpret(": GPP$ get-package-property 0= ; \" name\" 2 GPP$",
+                                     returns: 2, machine: machine, client: client), [0, .max])
+        XCTAssertEqual(try interpret("depth", returns: 2, machine: machine, client: client), [0, 0])
+    }
+
+    func testClientPropertyCopiesAreBoundedAndReturnFullLength() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        try machine.bus.write(0x4000, value: 0x72656700) // reg
+        try machine.bus.write(0x5000, value: .max)
+        XCTAssertEqual(try service("getproplen", [3, 0x4000], machine: machine, client: client), 8)
+        XCTAssertEqual(try service("getprop", [3, 0x4000, 0x5000, 2], machine: machine, client: client), 8)
+        XCTAssertEqual(try machine.bus.read(0x5000), 0x0000FFFF)
+        XCTAssertEqual(try service("getprop", [3, 0x4000, .max, 0], machine: machine, client: client), 8)
+        XCTAssertEqual(try service("getprop", [3, 0x4000, UInt32(machine.bus.ramSize - 1), 8],
+                                   machine: machine, client: client, status: .max), 0xDEAD_BEEF)
+        XCTAssertEqual(try service("getprop", [99, 0x4000, 0x5000, 8], machine: machine, client: client), .max)
+        XCTAssertEqual(try service("getproplen", [3, .max], machine: machine, client: client, status: .max), 0xDEAD_BEEF)
+    }
 
     /// The real Rhapsody DR2 CD, when it is in the working copy: the figures
     /// docs/RhapsodyDR2Boot.md was written from.

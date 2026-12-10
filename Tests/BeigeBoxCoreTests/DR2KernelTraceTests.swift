@@ -4,236 +4,43 @@ import XCTest
 
 /// Read-only comparison of DR2's empty-name and filesystem-name paths on local media.
 final class DR2KernelTraceTests: XCTestCase {
-    func testLocalDispatchInitializationTrace() throws {
+    /// The production path, with no test counterfactual: the firmware's own device tree,
+    /// BAT mapping and cache state carry DR2's kernel from the loader's handoff into its
+    /// own initialization. Reaching the kernel log is not a booted OS: it has no root
+    /// device yet (see Docs/RhapsodyDR2Boot.md).
+    func testLocalKernelInitializesOnProductionFirmware() throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
         let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 256 << 20)
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: URL(fileURLWithPath: path), mode: .flat)
         let cpu = machine.cpu
-        // Test-only counterfactual; production firmware mapping is unchanged.
-        cpu.ibat = [0x1FFE, 2, 0, 0, 0, 0, 0, 0]
-        cpu.dbat = cpu.ibat
-        var fault = false
-        cpu.exceptionHook = { _, _, _ in fault = true }
-        try machine.run(42_000_000)
-        var entered = false
-        var calls = 0
-        var tail: [String] = []
-        var accesses = 0
-        var panicText: String?
-        var formattedPanic: String?
-        var propertyQueries: [String] = []
-        var machineNames: [String] = []
-        var dispatchChanges = 0
-        for _ in 0..<1_000_000 {
-            if fault || client.exited || calls == 2 { break }
-            if cpu.pc == 0x123730 {
-                entered = true
-                XCTAssertEqual(try machine.bus.read(0x23EC28), 0)
-                XCTAssertEqual(try machine.bus.read(0x1E02EC), 0x123B78)
-                print("DR2 dispatch at entry selector=\(try machine.bus.read(0x23EC28)) target=\(String(try machine.bus.read(0x1E02EC), radix: 16))")
-            }
-            if entered {
-                let instruction = try cpu.fetchInstruction()
-                tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16)) r5=\(String(cpu.gpr[5], radix: 16))")
-                if tail.count > 24 { tail.removeFirst() }
-                let op = instruction >> 26
-                if cpu.pc == 0x6974 && (0x1A9200..<0x1A9480).contains(cpu.lr) {
-                    XCTAssertEqual(cpu.gpr[3], 0)
-                    let address = Int(cpu.gpr[4])
-                    if address < machine.bus.ramSize {
-                        let bytes = machine.bus.ram[address..<min(address + 128, machine.bus.ramSize)].prefix { $0 != 0 }
-                        machineNames.append(String(decoding: bytes, as: UTF8.self))
-                        print("DR2 machine compare lr=\(String(cpu.lr, radix: 16)) input=\(String(cpu.gpr[3], radix: 16)) expected=\(machineNames.last!)")
-                    }
-                }
-                if cpu.pc == 0x1172A8 {
-                    let address = Int(cpu.gpr[4])
-                    if address < machine.bus.ramSize {
-                        let bytes = machine.bus.ram[address..<min(address + 128, machine.bus.ramSize)].prefix { $0 != 0 }
-                        let query = String(decoding: bytes, as: UTF8.self)
-                        if propertyQueries.last != query { propertyQueries.append(query) }
-                    }
-                }
-                if cpu.pc == 0x1A9488 { print("DR2 panic path:\n" + tail.joined(separator: "\n")) }
-                if instruction & 1 != 0 && (op == 18 || instruction == 0x4E80_0021) && calls == 0 {
-                    let address = Int(cpu.gpr[3])
-                    if address < machine.bus.ramSize {
-                        let bytes = machine.bus.ram[address..<min(address + 160, machine.bus.ramSize)].prefix { $0 != 0 }
-                        if bytes.count > 3 && bytes.allSatisfy({ $0 == 10 || (32...126).contains($0) }) {
-                            if cpu.pc == 0x1A9488 { panicText = String(decoding: bytes, as: UTF8.self) }
-                            if cpu.pc == 0x91B5C { formattedPanic = String(decoding: bytes, as: UTF8.self) }
-                            print("DR2 early call pc=\(String(cpu.pc, radix: 16)) r3=\(String(address, radix: 16)) text=\(String(decoding: bytes, as: UTF8.self))")
-                        }
-                    }
-                }
-                if (32...47).contains(op) {
-                    let ra = Int((instruction >> 16) & 31)
-                    let displacement = UInt32(bitPattern: Int32(Int16(bitPattern: UInt16(truncatingIfNeeded: instruction))))
-                    let address = (ra == 0 ? 0 : cpu.gpr[ra]) &+ displacement
-                    if address == 0x23EC28 || address == 0x1E02EC {
-                        accesses += 1
-                        let register = Int((instruction >> 21) & 31)
-                        print("DR2 dispatch access address=\(String(address, radix: 16)) register=\(register) value=\(String(cpu.gpr[register], radix: 16)) tail:\n" + tail.joined(separator: "\n"))
-                    }
-                }
-                if cpu.pc == 0x123B78 { calls += 1 }
-            }
-            let selector = try machine.bus.read(0x23EC28)
-            let target = try machine.bus.read(0x1E02EC)
-            try machine.run(1)
-            let nextSelector = try machine.bus.read(0x23EC28)
-            let nextTarget = try machine.bus.read(0x1E02EC)
-            if entered && (selector != nextSelector || target != nextTarget) {
-                dispatchChanges += 1
-            }
+        var vectors: [UInt32: Int] = [:]
+        cpu.exceptionHook = { vector, _, _ in vectors[vector, default: 0] += 1 }
+        let banner = Array("MACH microkernel is booting on a Power Macintosh Gossamer class machine".utf8)
+        func kernelLog() -> String? {
+            guard let start = machine.bus.ram.firstRange(of: banner)?.lowerBound else { return nil }
+            let text = machine.bus.ram[start..<min(start + 4096, machine.bus.ramSize)].prefix { $0 != 0 }
+            return String(decoding: text, as: UTF8.self)
         }
-        XCTAssertTrue(entered)
-        XCTAssertFalse(fault)
-        XCTAssertEqual(calls, 2)
-        XCTAssertEqual(accesses, 2)
-        XCTAssertEqual(panicText, "Unsupported machine\n")
-        XCTAssertEqual(formattedPanic, "panic: Unsupported machine\n")
-        XCTAssertEqual(propertyQueries, ["compatible", "model"])
-        XCTAssertEqual(dispatchChanges, 0)
-        XCTAssertEqual(machineNames, ["AAPL,6100", "AAPL,7100", "AAPL,8100", "AAPL,7300",
-                                     "AAPL,7500", "AAPL,8500", "AAPL,9500", "AAPL,9700",
-                                     "AAPL,Gossamer", "AAPL,PowerBook1998", "AAPL,e407",
-                                     "AAPL,3400-2400", "AAPL,3500"])
-        print("DR2 property queries=\(propertyQueries)")
-        print("DR2 dispatch stopped retired=\(cpu.retired)")
+        var log: String?
+        for _ in 0..<40 {
+            if client.exited { break }
+            try machine.run(10_000_000)
+            if let text = kernelLog(), text.contains("Registering: kmDevice0") { log = text; break }
+        }
+        let text = try XCTUnwrap(log, "Kernel log did not reach device registration")
+        XCTAssertFalse(client.exited)
+        XCTAssertTrue(machine.heathrow.unmodeledAccesses.isEmpty)
+        // Only the decrementer: no alignment, ISI, DSI, program or system exception.
+        XCTAssertEqual(vectors.keys.sorted(), [0x900])
+        XCTAssertTrue(text.contains("mem_size = 256 M\n"))
+        XCTAssertTrue(text.contains("physical memory = 256.00 megabytes.\n"))
+        XCTAssertTrue(text.contains("PPC bus support enabled\n"))
+        XCTAssertTrue(text.contains("Registering: event0\n"))
+        print("DR2 production kernel log retired=\(cpu.retired) exceptions=\(vectors):\n\(text)")
     }
 
-    func testLocalKernelEntryTranslationTrace() throws {
-        guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
-            throw XCTSkip("Requires a local DR2 CD image")
-        }
-        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 256 << 20)
-        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: URL(fileURLWithPath: path), mode: .flat)
-        let cpu = machine.cpu
-        var fault: (UInt32, UInt32, UInt32)?
-        cpu.exceptionHook = { vector, pc, status in
-            if fault == nil {
-                fault = (vector, pc, status)
-                XCTAssertEqual(cpu.msr, 0x1030)
-                XCTAssertEqual(cpu.sdr1, 0)
-                XCTAssertEqual(cpu.ibat, Array(repeating: 0, count: 8))
-                XCTAssertEqual(cpu.dbat, Array(repeating: 0, count: 8))
-                XCTAssertEqual(cpu.segments, Array(repeating: 0, count: 16))
-                print("DR2 fault msr=\(String(cpu.msr, radix: 16)) sdr1=\(String(cpu.sdr1, radix: 16)) ibat=\(cpu.ibat) dbat=\(cpu.dbat) sr=\(cpu.segments)")
-            }
-        }
-        var handoff = false
-        client.log = { if $0.contains("Call kernel!") { handoff = true } }
-        // Stop batch execution before the previously measured handoff, then single-step.
-        try machine.run(42_000_000)
-        XCTAssertNil(fault)
-        var entryPCs: [UInt32] = []
-        for _ in 0..<2_000_000 {
-            if fault != nil || client.exited { break }
-            if (0x123730..<0x123780).contains(cpu.pc) {
-                entryPCs.append(cpu.pc)
-                let instruction = try machine.bus.read(cpu.pc)
-                print("DR2 entry pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) msr=\(String(cpu.msr, radix: 16)) r0=\(String(cpu.gpr[0], radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16)) r5=\(String(cpu.gpr[5], radix: 16)) ibat=\(cpu.ibat)")
-            }
-            try machine.run(1)
-        }
-        XCTAssertTrue(handoff)
-        XCTAssertEqual(entryPCs, [0x123730, 0x123734, 0x123738, 0x12373C])
-        XCTAssertEqual(fault?.0, 0x400)
-        XCTAssertEqual(fault?.1, 0x12373C)
-        XCTAssertEqual(fault?.2, 0x4000_0000)
-        print("DR2 first fault retired=\(cpu.retired)")
-    }
-
-    func testLocalKernelEntryWithDiagnosticIdentityBATs() throws {
-        guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
-            throw XCTSkip("Requires a local DR2 CD image")
-        }
-        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 256 << 20)
-        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: URL(fileURLWithPath: path), mode: .flat)
-        let cpu = machine.cpu
-        // Diagnostic counterfactual only: one supervisor read/write identity BAT
-        // for the fixture's 256 MiB RAM. This is not the firmware boot policy.
-        cpu.ibat = [0x1FFE, 2, 0, 0, 0, 0, 0, 0]
-        cpu.dbat = cpu.ibat
-        var fault: (UInt32, UInt32, UInt32)?
-        cpu.exceptionHook = { vector, pc, status in
-            if fault == nil {
-                fault = (vector, pc, status)
-                print("DR2 identity fault pc=\(String(pc, radix: 16)) vector=\(String(vector, radix: 16)) status=\(String(status, radix: 16)) msr=\(String(cpu.msr, radix: 16)) dar=\(String(cpu.dar, radix: 16)) ibat=\(cpu.ibat) dbat=\(cpu.dbat)")
-            }
-        }
-        try machine.run(42_000_000)
-        XCTAssertNil(fault)
-        var passedOriginalFault = false
-        var tail: [String] = []
-        var entryWord: UInt32?
-        var recursiveEntries = 0
-        var writes = 0
-        var firstCallTrace: [String] = []
-        var recursiveCalls = 0
-        var previousEntryStack: UInt32?
-        for _ in 0..<2_000_000 {
-            if fault != nil || client.exited { break }
-            if cpu.pc == 0x123730 { entryWord = try machine.bus.read(0x123BC0) }
-            if passedOriginalFault {
-                let instruction = try cpu.fetchInstruction()
-                tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) lr=\(String(cpu.lr, radix: 16)) ctr=\(String(cpu.ctr, radix: 16)) r0=\(String(cpu.gpr[0], radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
-                if tail.count > 32 { tail.removeFirst() }
-                if cpu.pc == 0x123B78 {
-                    recursiveEntries += 1
-                    if let previousEntryStack {
-                        XCTAssertEqual(cpu.gpr[1], previousEntryStack - 64)
-                        XCTAssertEqual(cpu.lr, 0x123BD4)
-                    }
-                    previousEntryStack = cpu.gpr[1]
-                    if recursiveEntries <= 2 {
-                        print("DR2 recursive entry \(recursiveEntries) stack=\(String(cpu.gpr[1], radix: 16)) tail:\n" + tail.joined(separator: "\n"))
-                    }
-                }
-                if cpu.pc == 0x123BD0 {
-                    recursiveCalls += 1
-                    XCTAssertEqual(instruction, 0x4E80_0021)
-                    XCTAssertEqual(cpu.lr, 0x123B78)
-                    XCTAssertEqual(cpu.gpr[3], 0)
-                    XCTAssertEqual(try machine.bus.read(0x23EC28), 0)
-                    XCTAssertEqual(try machine.bus.read(0x1E02EC), 0x123B78)
-                }
-                if recursiveEntries == 1 && firstCallTrace.count < 64 {
-                    firstCallTrace.append(tail.last!)
-                }
-            }
-            if cpu.pc == 0x123740 { passedOriginalFault = true }
-            let before = try machine.bus.read(0x123BC0)
-            let writerPC = cpu.pc
-            let registers = (0..<32).map { cpu.gpr[$0] }
-            try machine.run(1)
-            let after = try machine.bus.read(0x123BC0)
-            if entryWord != nil && before != after {
-                writes += 1
-                XCTAssertEqual(writerPC, 0x123B80)
-                XCTAssertEqual(before, 0x7D29_5A14)
-                XCTAssertEqual(after, 0x123C00)
-                XCTAssertEqual(registers[1], 0x123C00)
-                XCTAssertEqual(cpu.gpr[1], 0x123BC0)
-                print("DR2 code write pc=\(String(writerPC, radix: 16)) before=\(String(before, radix: 16)) after=\(String(after, radix: 16)) regs=\(registers.map { String($0, radix: 16) })")
-            }
-        }
-        XCTAssertEqual(entryWord, 0x7D29_5A14)
-        XCTAssertEqual(writes, 1)
-        XCTAssertEqual(recursiveEntries, 11778)
-        XCTAssertEqual(recursiveCalls, recursiveEntries - 1)
-        print("DR2 recursive entries=\(recursiveEntries) first call:\n" + firstCallTrace.joined(separator: "\n"))
-        print("DR2 successor entryWord=\(String(describing: entryWord)) tail:\n" + tail.joined(separator: "\n"))
-        XCTAssertTrue(passedOriginalFault)
-        XCTAssertEqual(fault?.0, 0x700)
-        XCTAssertEqual(fault?.1, 0x123BC0)
-        XCTAssertEqual(fault?.2, 0x80000)
-        print("DR2 identity fault instruction=\(String(try machine.bus.read(0x123BC0), radix: 16))")
-        print("DR2 identity retired=\(cpu.retired) pc=\(String(cpu.pc, radix: 16)) firstException=\(String(describing: fault)) console=\(String(decoding: client.consoleOutput.suffix(1024), as: UTF8.self))")
-    }
 
     func testLocalDeviceTreeSerializationReachesHandoff() throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
@@ -255,11 +62,11 @@ final class DR2KernelTraceTests: XCTestCase {
         }
         let console = String(decoding: client.consoleOutput, as: UTF8.self)
         XCTAssertTrue(handoff, "Loader handoff message not reached within 200 million steps")
-        XCTAssertTrue(console.contains("DeviceTree base=0x0029B1FC, length=624 bytes"))
+        XCTAssertTrue(console.contains("DeviceTree base=0x0029B1FC, length=1692 bytes"))
         XCTAssertFalse(console.contains("Device Tree too big!"))
         XCTAssertFalse(console.contains("LoaderLongJmp"))
-        XCTAssertEqual(client.calls["nextprop"], 18)
-        XCTAssertEqual(client.calls["getprop"], 13)
+        XCTAssertEqual(client.calls["nextprop"], 47)
+        XCTAssertEqual(client.calls["getprop"], 35)
         XCTAssertNil(client.unimplemented["nextprop"])
         // The message alone does not establish execution at the kernel entry.
         print("DR2 tree retired=\(machine.cpu.retired) pc=\(String(machine.cpu.pc, radix: 16)) firstException=\(String(describing: firstException))")

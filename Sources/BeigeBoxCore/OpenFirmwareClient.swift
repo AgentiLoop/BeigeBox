@@ -77,7 +77,15 @@ public final class OpenFirmwareClient {
     private let stringBase: UInt32
     private var stringNext: UInt32
     private var stringSlot = 0
-    private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4, "/boot-disk": 5]
+    private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4, "/boot-disk": 5,
+                                                  "/mac-io": 6, "/mac-io/escc": 7, "/mac-io/mesh": 8, "/mac-io/davbus": 9,
+                                                  "/mac-io/floppy": 10, "/mac-io/via-cuda": 11, "/mac-io/ide": 12]
+    /// The last child of the root: peer enumeration ends here.
+    private let lastChildPackage: UInt32 = 12
+    /// Where this firmware puts the mac-io controller. A firmware assignment, not a
+    /// measured board reset: `boot` programs the same value into Heathrow's BAR, and
+    /// the /mac-io node publishes it as AAPL,address.
+    public static let platformIOBase: UInt32 = 0xF300_0000
     private var properties: [UInt32: [String: [UInt8]]] = [:]
     private var propertyAddresses: [UInt32: [String: UInt32]] = [:]
     private var instances: [UInt32: UInt32] = [:]
@@ -109,12 +117,31 @@ public final class OpenFirmwareClient {
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: value >> $0) }
         }
         properties = [
-            1: ["name": text("/"), "#address-cells": cell(1), "#size-cells": cell(1)],
+            1: ["name": text("/"), "#address-cells": cell(1), "#size-cells": cell(1),
+                "compatible": text("AAPL,Gossamer"), "model": text("AAPL,Gossamer")],
             2: ["name": text("chosen"), "bootargs": text(arguments)],
             3: ["name": text("memory"), "device_type": text("memory"),
                 "reg": cell(0) + cell(UInt32(machine.bus.ramSize))],
             4: ["name": text("openprom"), "model": text("BeigeBox original firmware")],
-            5: ["name": text("boot-disk"), "device_type": text("block")]
+            5: ["name": text("boot-disk"), "device_type": text("block")],
+            // The platform nodes Rhapsody's kernel walks. It finds the I/O base from a
+            // dbdma node's AAPL,address, then each controller's own offset from its reg,
+            // and adds the two. The offsets are this machine's modeled Heathrow decodes;
+            // the base is the firmware assignment `boot` writes to Heathrow's BAR.
+            6: ["name": text("dbdma"), "device_type": text("dbdma"),
+                "AAPL,address": cell(Self.platformIOBase),
+                "reg": cell(0x8000) + cell(0xD00) + cell(0)],
+            // The serial offset is the kernel's own constant; this node only has to exist.
+            7: ["name": text("escc"), "device_type": text("escc")],
+            8: ["name": text("mesh"), "reg": cell(0x1_0000) + cell(0x100) + cell(0x8000)],
+            9: ["name": text("davbus"), "device_type": text("davbus"),
+                "reg": cell(0x1_4000) + cell(0x100) + cell(0)],
+            10: ["name": text("floppy"), "AAPL,connector": text("floppy"),
+                 "reg": cell(0x1_5000) + cell(0x1000) + cell(0)],
+            11: ["name": text("via-cuda"), "device_type": text("cuda"),
+                 "reg": cell(0x1_6000) + cell(0x2000) + cell(0)],
+            12: ["name": text("ide"), "device_type": text("ide"),
+                 "reg": cell(0x2_0000) + cell(0x1000) + cell(0x2_1000) + cell(0x1000) + cell(0) + cell(0)]
         ]
         chosenMemory = openDevice("/memory")
         properties[2]?["memory"] = cell(chosenMemory)
@@ -267,7 +294,23 @@ public final class OpenFirmwareClient {
         for k in 0..<4 { ram[Int(handler) + k] = 0 }
 
         try machine.bus.installClientScratch()
+        // Put the mac-io controller where the /mac-io node says it is and enable its memory
+        // decode, before the client program or the kernel it loads reads either. Firmware
+        // policy, not a measured board reset. Config space is little-endian.
+        try machine.heathrow.write(offset: 0x10, width: 4, value: platformIOBase.byteSwapped)
+        try machine.heathrow.write(offset: 4, width: 2, value: 0x0200)
         let cpu = machine.cpu
+        // The mapping Open Firmware leaves behind for its client: BAT0 identity-maps the
+        // first 256 MiB of RAM, BAT1 the guarded 0xF0000000 I/O window. The client is still
+        // entered in real mode (MSR below); these only matter once it enables the MMU, which
+        // Rhapsody's kernel does on its first instruction. Sizes are firmware choices.
+        cpu.ibat = [0x1FFE, 2, 0, 0, 0, 0, 0, 0]
+        cpu.dbat = [0x1FFE, 2, 0xF000_1FFE, 0xF000_003A, 0, 0, 0, 0]
+        // The caches the ROM's firmware leaves enabled: HID0[ICE] and HID0[DCE]
+        // (MPC750UM Table 2-6). Rhapsody's kernel zeroes pages with dcbz, which takes an
+        // alignment exception on a 750 while the data cache is disabled, so a client
+        // entered with HID0 = 0 cannot get past its first page zero.
+        cpu.hid0 |= 0x0000_C000
         cpu.hostCallAddress = handler
         cpu.hostCall = { [unowned client] in client.handle($0) }
         cpu.msr = 0                       // real mode, interrupts off: the firmware's own state
@@ -415,11 +458,11 @@ public final class OpenFirmwareClient {
             guard args.count == 1, returns == 1 else { cpu.gpr[3] = .max; return }
             let handle = args[0]
             if name == "peer" {
-                results = [handle == 0 ? 1 : (handle >= 2 && handle < 5 ? handle + 1 : 0)]
+                results = [handle == 0 ? 1 : (handle >= 2 && handle < lastChildPackage ? handle + 1 : 0)]
             } else if name == "child" {
                 results = [handle == 1 ? 2 : 0]
             } else {
-                results = [handle >= 2 && handle <= 5 ? 1 : 0]
+                results = [handle >= 2 && handle <= lastChildPackage ? 1 : 0]
             }
         case "nextprop":
             guard args.count == 3, returns == 1,

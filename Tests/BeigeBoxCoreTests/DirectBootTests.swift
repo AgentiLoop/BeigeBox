@@ -62,11 +62,18 @@ final class DirectBootTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
-        let expected = [1: ["#address-cells", "#size-cells", "name"],
+        let expected = [1: ["#address-cells", "#size-cells", "compatible", "model", "name"],
                         2: ["bootargs", "memory", "name"],
                         3: ["device_type", "name", "reg"],
-                        4: ["model", "name"], 5: ["device_type", "name"]]
-        for handle in 1...5 {
+                        4: ["model", "name"], 5: ["device_type", "name"],
+                        6: ["AAPL,address", "device_type", "name", "reg"],
+                        7: ["device_type", "name"],
+                        8: ["name", "reg"],
+                        9: ["device_type", "name", "reg"],
+                        10: ["AAPL,connector", "name", "reg"],
+                        11: ["device_type", "name", "reg"],
+                        12: ["device_type", "name", "reg"]]
+        for handle in 1...12 {
             try machine.bus.write(0x4000, value: 0)
             for name in expected[handle]! {
                 XCTAssertEqual(try service("nextprop", [UInt32(handle), 0x4000, 0x4000],
@@ -740,12 +747,14 @@ final class DirectBootTests: XCTestCase {
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
         XCTAssertEqual(try service("peer", [0], machine: machine, client: client), 1)
         XCTAssertEqual(try service("child", [1], machine: machine, client: client), 2)
-        for handle: UInt32 in 2...5 {
+        for handle: UInt32 in 2...12 {
             XCTAssertEqual(try service("parent", [handle], machine: machine, client: client), 1)
             XCTAssertEqual(try service("child", [handle], machine: machine, client: client), 0)
-            XCTAssertEqual(try service("peer", [handle], machine: machine, client: client), handle == 5 ? 0 : handle + 1)
+            XCTAssertEqual(try service("peer", [handle], machine: machine, client: client), handle == 12 ? 0 : handle + 1)
         }
-        for (path, handle) in [("/", UInt32(1)), ("/chosen", 2), ("/memory", 3), ("/openprom", 4), ("/boot-disk", 5)] {
+        for (path, handle) in [("/", UInt32(1)), ("/chosen", 2), ("/memory", 3), ("/openprom", 4), ("/boot-disk", 5),
+                               ("/mac-io", 6), ("/mac-io/escc", 7), ("/mac-io/mesh", 8), ("/mac-io/davbus", 9),
+                               ("/mac-io/floppy", 10), ("/mac-io/via-cuda", 11), ("/mac-io/ide", 12)] {
             for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
                 try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
             }

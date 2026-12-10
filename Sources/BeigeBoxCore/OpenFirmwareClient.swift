@@ -78,7 +78,7 @@ public final class OpenFirmwareClient {
     private var stringNext: UInt32
     private var stringSlot = 0
     private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4, "/boot-disk": 5,
-                                                  "/display": 6, "/mac-io/escc": 7, "/mac-io/mesh": 8, "/mac-io/davbus": 9,
+                                                  "/ATY,mach64": 6, "/mac-io/escc": 7, "/mac-io/mesh": 8, "/mac-io/davbus": 9,
                                                   "/mac-io/floppy": 10, "/mac-io/via-cuda": 11, "/mac-io/ide": 12,
                                                   "/mac-io": 13]
     /// Each package's parent. Rhapsody's autoconf matches its driver config table
@@ -173,7 +173,7 @@ public final class OpenFirmwareClient {
             // The loader looks for this node by name when it loads a native display
             // driver ("Looking for device ATY,mach64"), and the kernel matches its own
             // framebuffer driver on device_type display.
-            6: ["name": text("display"), "device_type": text("display"),
+            6: ["name": text("ATY,mach64"), "device_type": text("display"),
                  "AAPL,address": cell(Self.displayBase), "address": cell(Self.displayBase),
                  "width": cell(UInt32(Self.displayWidth)), "height": cell(UInt32(Self.displayHeight)),
                  "depth": cell(UInt32(Self.displayDepth)),
@@ -190,7 +190,7 @@ public final class OpenFirmwareClient {
         properties[2]?["memory"] = cell(chosenMemory)
         // IEEE 1275-1994 3.5: /chosen's stdout is the console's open instance. It is how
         // an OS finds the display the firmware was using, so it points at /display.
-        properties[2]?["stdout"] = cell(openDevice("/display"))
+        properties[2]?["stdout"] = cell(openDevice("/ATY,mach64"))
         forth.milliseconds = { [unowned self] in self.milliseconds }
         forth.delayMilliseconds = { [unowned machine] duration in
             let perMillisecond = UInt64(max(1, machine.cuda.instructionsPerSecond / 1000))
@@ -389,7 +389,9 @@ public final class OpenFirmwareClient {
         guard instances.count < 256, nextInstance < UInt32.max else { return 0 }
         let package: UInt32
         var stream: Stream?
-        if path == "/memory" {
+        if path == "/ATY,mach64" {
+            package = 6
+        } else if path == "/memory" {
             package = 3
         } else if path == "/boot-disk" || path.hasPrefix("/boot-disk:") {
             package = 5
@@ -507,6 +509,23 @@ public final class OpenFirmwareClient {
                 cpu.gpr[3] = .max; return
             }
             results = [packagePaths[path] ?? .max]
+        case "package-to-path":
+            // IEEE 1275-1994 6.3.2.2: phandle, buffer, length -> the node's path length.
+            // DR2's loader asks for the display's path before it attaches that device's
+            // native driver, so without this the display never gets one.
+            guard args.count == 3, returns == 1,
+                  let path = packagePaths.first(where: { $0.value == args[0] })?.key else {
+                results = [.max]; break
+            }
+            let bytes = Array(path.utf8)
+            let room = Int(args[2])
+            guard room > 0, UInt64(args[1]) + UInt64(min(bytes.count, room) + 1) <= UInt64(machine.bus.ramSize) else {
+                results = [.max]; break
+            }
+            let written = min(bytes.count, room)
+            for offset in 0..<written { machine.bus.ramPointer[Int(args[1]) + offset] = bytes[offset] }
+            machine.bus.ramPointer[Int(args[1]) + written] = 0
+            results = [UInt32(written)]
         case "peer", "child", "parent":
             guard args.count == 1, returns == 1 else { cpu.gpr[3] = .max; return }
             let handle = args[0]

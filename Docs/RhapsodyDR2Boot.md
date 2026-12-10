@@ -1292,3 +1292,54 @@ Evidence: `/tmp/dr2-partition-{build,tests,release,strict,survey}.log`. No exter
 code was copied or web conformance audit performed. `.agent/tabs/registry.json`
 contained `{}`; no parity destination was supplied in the task. Assumed none
 configured and performed no mirroring. No media or I860 source changes were made.
+
+## Cycle 27: DR2 opens the boot medium (2026-12-10)
+
+`Forth` accepts an initial session-local boot-file string while retaining an empty
+standalone default (`Sources/BeigeBoxCore/Forth.swift:53–59`, `2f7e291`). The direct
+client seeds `/boot-disk,` (`Sources/BeigeBoxCore/OpenFirmwareClient.swift:64`,
+`194385c` followed by `566c3e8`). Explicit `setenv boot-file` still overrides it.
+No partition or kernel filename is guessed, and no guest instruction is patched.
+This is a direct-loader compatibility default, not a general firmware boot policy.
+
+The initial bare `/boot-disk` experiment reached 34,880 instructions but still
+passed length zero to open-dev. Local decoding of the supplied loader's PowerPC
+instructions at 0x00501DBC–0x00501E60 showed its backward scan for a comma, followed
+by device/filename separation. A trailing comma retains the device prefix and
+supplies an empty filename. With that delimiter, the unmodified loader now passes
+length 10 and receives live instance 0x00010001, then executes `to bIH`.
+
+Tests in `Tests/BeigeBoxCoreTests/DirectBootTests.swift:312–378` update the exact
+configuration expectation and add two regressions: split the default at its comma,
+open/read the real fixture bytes through Forth, and confirm an explicit override
+does not leak into the next direct-boot session (`58d21f7`). Existing standalone
+Forth configuration tests retain the empty default. Debug test compilation and
+release builds passed; full suite: **422 tests, 10 skipped, zero failures**.
+Homebrew dylib deployment-target warnings remain.
+
+Strict and survey release runs used the same G3 ROM/DR2 CD, 256 MiB RAM, flat direct
+boot, JIT/Ethernet off, `-v`, 200,000 steps, a 60-second host limit, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`. Both commands exited 0:
+
+- Both retire **90,368 instructions**, versus cycle 26's 34,624.
+- Both report interpret x34, peer x5, child x5, open x2, exit x1. The previous
+  empty-service call is absent. The stream is opened through Forth, not client open.
+- The loader now submits its sector-read sequence twice. Each fails at undefined
+  `erase`, before its seek/read methods execute. A later diagnostic fails at
+  undefined `bounds`. The previous invalid-instance, `dev`, `spin` and
+  `device-end` failures remain.
+- Both still print **`?no dev`**, report **zero MESH CDBs**, and exit the loader.
+  Survey reports **zero tolerated unmapped accesses**.
+
+This is measured boot-device-selection progress, not demonstrated sector I/O or
+kernel boot. **OS boot, installation and running remain unverified.** The next
+concrete step is the missing Forth operations in the sector-read sequence, starting
+with `erase`; MMU, filesystem and other firmware requirements remain unresolved.
+
+Evidence: `/tmp/dr2-selection-{forth-build,client-build,release,config-test,tests}.log`,
+`/tmp/dr2-selection-strict.log` (bare path), and
+`/tmp/dr2-selection-delimiter-{build,strict,survey}.log` (final path). The loader was
+read locally and decoded with Homebrew LLVM; no QEMU or other implementation code
+was copied. No external specification audit was performed. `.agent/tabs/registry.json`
+was `{}` and no parity destination was supplied; assumed none configured and did
+not mirror. No tracked media or I860 source changes were made.

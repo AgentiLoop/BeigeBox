@@ -23,7 +23,12 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "assigned-addresses")
     }
 
-    private func traceIdentity(propertyName: String, dbdmaNode: Bool = false, addressProperty: String? = nil) throws {
+    func testLocalGossamerMissingHammerheadTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true)
+    }
+
+    private func traceIdentity(propertyName: String, dbdmaNode: Bool = false, addressProperty: String? = nil,
+                               followHammerhead: Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -122,6 +127,12 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var deviceTypes: [String] = []
         var consumedAddress: UInt32?
         var nextSearch: [String] = []
+        var hammerheadResult: UInt32?
+        var successorSearches: [[String]] = []
+        var successorResults: [UInt32] = []
+        var optionalBases: [UInt32] = []
+        var dmaRegisterQuery: String?
+        var dmaRegisterResult: UInt32?
         for _ in 0..<2_000_000 {
             if fault != nil || client.exited { break }
             if cpu.pc == 0x123730 { entered = true }
@@ -129,20 +140,39 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let instruction = try cpu.fetchInstruction()
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
                 if tail.count > 32 { tail.removeFirst() }
+                if followHammerhead && cpu.pc == 0x1A8580 { hammerheadResult = cpu.gpr[3] }
+                if followHammerhead {
+                    if [0x1A8598, 0x1A8628, 0x1A86B4].contains(cpu.pc) {
+                        successorSearches.append([string(cpu.gpr[3]), string(cpu.gpr[4])])
+                    }
+                    if [0x1A859C, 0x1A862C, 0x1A86B8].contains(cpu.pc) {
+                        successorResults.append(cpu.gpr[3])
+                    }
+                    if cpu.pc == 0x1A8078 || cpu.pc == 0x1A8080 {
+                        optionalBases.append(cpu.gpr[3])
+                    }
+                    if cpu.pc == 0x1A86D4 {
+                        XCTAssertEqual(cpu.gpr[3], ioNode)
+                        dmaRegisterQuery = string(cpu.gpr[4])
+                    }
+                    if cpu.pc == 0x1A86D8 { dmaRegisterResult = cpu.gpr[3] }
+                }
                 if addressProperty != nil && cpu.pc == 0x1A805C {
                     consumedAddress = cpu.gpr[3]
                 }
                 if addressProperty != nil && cpu.pc == 0x1A857C {
                     nextSearch = [string(cpu.gpr[3]), string(cpu.gpr[4])]
-                    stop = "next device search"
-                    break
+                    if !followHammerhead {
+                        stop = "next device search"
+                        break
+                    }
                 }
                 if cpu.pc == 0x1A84A4 {
                     ioSearches += 1
                     XCTAssertEqual(string(cpu.gpr[3]), "device_type")
                     XCTAssertEqual(string(cpu.gpr[4]), "dbdma")
                 }
-                if cpu.pc == 0x1A95F4 && deviceTypes.count < 8 {
+                if cpu.pc == 0x1A95F4 && nextSearch.isEmpty && deviceTypes.count < 8 {
                     XCTAssertEqual(string(cpu.gpr[4]), "dbdma")
                     deviceTypes.append(string(cpu.gpr[3]))
                 }
@@ -191,8 +221,8 @@ final class DR2PlatformIdentityTests: XCTestCase {
         XCTAssertEqual(unsupported, propertyName == "model")
         XCTAssertEqual(comparisons.last, propertyName == "compatible" ? "AAPL,Gossamer" : "AAPL,3500")
         XCTAssertNil(fault)
-        XCTAssertEqual(dispatchCalls, addressProperty == nil ? 2 : 0)
-        XCTAssertEqual(messages, addressProperty != nil ? [] : [propertyName == "compatible"
+        XCTAssertEqual(dispatchCalls, addressProperty == nil || followHammerhead ? 2 : 0)
+        XCTAssertEqual(messages, followHammerhead ? ["panic: Uhmmm.. I can't get this machine's dma offset\n"] : addressProperty != nil ? [] : [propertyName == "compatible"
             ? "panic: Uhmmm.. I can't get this machine's io base address\n"
             : "panic: Unsupported machine\n"])
         XCTAssertEqual(nodeProperties, dbdmaNode ? ["device_type", "name"] + (addressProperty.map { [$0] } ?? []) : [])
@@ -216,6 +246,16 @@ final class DR2PlatformIdentityTests: XCTestCase {
             print("DR2 consumed property=\(addressProperty) base=\(String(expected, radix: 16)) nextSearch=\(nextSearch)")
         }
         print("DR2 io search=\(String(describing: ioSearchResult)) node=\(String(describing: ioNode)) types=\(deviceTypes) addressQueries=\(addressQueries) results=\(addressResults)")
+        if followHammerhead {
+            XCTAssertEqual(hammerheadResult, UInt32.max)
+            XCTAssertEqual(successorSearches, [["name", "fatman"], ["device_type", "open-pic"], ["device_type", "dbdma"]])
+            XCTAssertEqual(successorResults, [UInt32.max, UInt32.max, 1])
+            XCTAssertEqual(optionalBases, [0, 0])
+            XCTAssertEqual(dmaRegisterQuery, "reg")
+            XCTAssertEqual(dmaRegisterResult, UInt32.max)
+            XCTAssertEqual(stop, "recursive dispatch")
+            print("DR2 hammerhead absent; successors=\(successorSearches) results=\(successorResults) optionalBases=\(optionalBases) dmaReg=\(String(describing: dmaRegisterResult))")
+        }
         print("DR2 Gossamer queries=\(queries)")
         print("DR2 Gossamer property=\(propertyName) supplied=\(supplied) comparisons=\(comparisons) retired=\(cpu.retired) stop=\(stop) fault=\(String(describing: fault)) messages=\(messages)")
         print("DR2 Gossamer tail:\n" + tail.joined(separator: "\n"))

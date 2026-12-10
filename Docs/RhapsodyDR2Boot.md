@@ -255,3 +255,46 @@ Temporary evidence: `/tmp/dr2-output-regression.log`, `/tmp/dr2-output-full-suit
 `/tmp/dr2-output-release.log`, `/tmp/dr2-output-survey.log`, and `/tmp/dr2-output-strict.log`.
 No parity destination was supplied for this cycle; the assumption remains that none is
 configured. No mirror copy was performed and unrelated worktrees were left untouched.
+
+## Property integer decoder (2026-12-10)
+
+Implemented original `decode-int` in `Sources/BeigeBoxCore/Forth.swift:121–133`.
+It reads four bytes in big-endian order and leaves the remaining address/length
+below the decoded cell. Each byte consumes execution budget. Short arrays, missing
+memory readers, and arrays whose end address cannot fit in a 32-bit cell are rejected;
+this last restriction is an explicit safety policy, including an end at 2^32.
+Unaligned inputs work through byte reads. No emulator source was used.
+The stack contract was checked against IEEE 1275-1994 section 5.3.5.2 and the
+Sun/Oracle Writing FCode 3.x Programs, chapter 14, `decode-int` dictionary entry.
+
+Eight tests in `Tests/BeigeBoxCoreTests/ForthPropertyTests.swift` cover byte order,
+remainders, compiled/chained decoding, boundary addresses, short arrays, underflow,
+missing memory, read faults, budget exhaustion, and client result truncation.
+Debug build, all eight focused tests, and release build passed. The full suite
+executed **274 tests, 10 skipped, zero failures**. Existing Sendable and linker
+deployment-target warnings remain.
+
+Real DR2 was rerun with the same ROM/CD, 256 MiB, real interpretation, JIT off,
+Ethernet off, flat direct boot, `-v`, and a 200,000-step budget:
+
+- **Survey:** the request at `0x0050A6EC` gets past the undefined `decode-int`
+  blocker and now fails on undefined `get-package-property`, after printing the
+  Rhapsody Kernel Loader banner. This does not prove the guest executed the decoder;
+  accepting it during definition compilation also removes an undefined-word fault.
+- **Survey totals:** 32,896 instructions, 88 interpret calls, two open calls, one
+  peer, one exit, one empty service call; zero MESH CDBs; 92 tolerated writes at
+  `0xFF80801C`. First overall undefined word remains `open-dev`; `find-package`
+  and locals (`{`) still fail.
+- **Strict:** first interpret succeeds, then execution stops at unmapped write32
+  `0xFF80801C`.
+
+Kernel boot, installation, and an operational DR2 system remain **unverified**.
+Next work is package/device property access and opening, locals, and the strict
+write blocker, not more claims of boot progress from unchanged survey totals.
+
+Evidence: `/tmp/dr2-decode-build.log`, `/tmp/dr2-decode-regression.log`,
+`/tmp/dr2-decode-full-suite.log`, `/tmp/dr2-decode-release.log`,
+`/tmp/dr2-decode-survey.log`, and `/tmp/dr2-decode-strict.log`.
+No parity destination was supplied or identified in project metadata; assuming none
+is configured, no mirroring was performed. Cross-tab messaging was unavailable
+(the named tab was not a running sub-agent); the working tree was clean before work.

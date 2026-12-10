@@ -62,11 +62,11 @@ final class DR2KernelTraceTests: XCTestCase {
         }
         let console = String(decoding: client.consoleOutput, as: UTF8.self)
         XCTAssertTrue(handoff, "Loader handoff message not reached within 200 million steps")
-        XCTAssertTrue(console.contains("DeviceTree base=0x0029B1FC, length=1692 bytes"))
+        XCTAssertTrue(console.contains("DeviceTree base=0x0029B1FC, length=2108 bytes"))
         XCTAssertFalse(console.contains("Device Tree too big!"))
         XCTAssertFalse(console.contains("LoaderLongJmp"))
-        XCTAssertEqual(client.calls["nextprop"], 47)
-        XCTAssertEqual(client.calls["getprop"], 35)
+        XCTAssertEqual(client.calls["nextprop"], 57)
+        XCTAssertEqual(client.calls["getprop"], 45)
         XCTAssertNil(client.unimplemented["nextprop"])
         // The message alone does not establish execution at the kernel entry.
         print("DR2 tree retired=\(machine.cpu.retired) pc=\(String(machine.cpu.pc, radix: 16)) firstException=\(String(describing: firstException))")

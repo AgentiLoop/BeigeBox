@@ -69,9 +69,11 @@ extension Heathrow: PCIMemoryTarget {
 
     public func memoryRead(_ address: UInt32, width: Int) throws -> UInt32 {
         let offset = address &- baseAddress
-        if offset >= 0x10 && offset < 0x40 && width != 4 && offset & UInt32(width - 1) == 0 {
+        if (offset >= 0x10 && offset < 0x40 || offset >= 0x14000 && offset < 0x14100)
+            && width != 4 && offset & UInt32(width - 1) == 0 {
             // Sub-word access to a little-endian register: byte k of the
-            // register is at address +k.
+            // register is at address +k. Rhapsody's sound driver reads the
+            // sound cell a byte at a time.
             let raw = try memoryRead(address & ~3, width: 4).byteSwapped
             var value: UInt32 = 0
             for lane in 0..<width { value = value << 8 | (raw >> (UInt32((Int(offset & 3) + lane) * 8)) & 0xFF) }

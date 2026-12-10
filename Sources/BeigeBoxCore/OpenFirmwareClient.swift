@@ -80,8 +80,10 @@ public final class OpenFirmwareClient {
     private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4, "/boot-disk": 5,
                                                   "/mac-io": 6, "/mac-io/escc": 7, "/mac-io/mesh": 8, "/mac-io/davbus": 9,
                                                   "/mac-io/floppy": 10, "/mac-io/via-cuda": 11, "/mac-io/ide": 12]
-    /// The last child of the root: peer enumeration ends here.
-    private let lastChildPackage: UInt32 = 12
+    /// Each package's parent. The mac-io children sit under /mac-io, as they do on the
+    /// machine: the kernel's own drivers match on a node's name within that subtree.
+    private let parents: [UInt32: UInt32] = [2: 1, 3: 1, 4: 1, 5: 1, 6: 1,
+                                             7: 6, 8: 6, 9: 6, 10: 6, 11: 6, 12: 6]
     /// Where this firmware puts the mac-io controller. A firmware assignment, not a
     /// measured board reset: `boot` programs the same value into Heathrow's BAR, and
     /// the /mac-io node publishes it as AAPL,address.
@@ -117,9 +119,15 @@ public final class OpenFirmwareClient {
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: value >> $0) }
         }
         properties = [
-            1: ["name": text("/"), "#address-cells": cell(1), "#size-cells": cell(1),
+            // IEEE 1275-1994: the root node's name is "device-tree". Rhapsody's kernel
+            // matches its IODeviceTreeBus driver on that name, and that bus is what
+            // enumerates every other node, so the root cannot be called "/".
+            1: ["name": text("device-tree"), "#address-cells": cell(1), "#size-cells": cell(1),
                 "compatible": text("AAPL,Gossamer"), "model": text("AAPL,Gossamer")],
-            2: ["name": text("chosen"), "bootargs": text(arguments)],
+            // DR2's loader reads the kernel's arguments from /chosen's machargs property
+            // (its Forth: `" /chosen" find-package if " machargs" rot GPP$ ...`), so the
+            // run's --boot-args have to appear there as well as in bootargs.
+            2: ["name": text("chosen"), "bootargs": text(arguments), "machargs": text(arguments)],
             3: ["name": text("memory"), "device_type": text("memory"),
                 "reg": cell(0) + cell(UInt32(machine.bus.ramSize))],
             4: ["name": text("openprom"), "model": text("BeigeBox original firmware")],
@@ -132,16 +140,27 @@ public final class OpenFirmwareClient {
                 "AAPL,address": cell(Self.platformIOBase),
                 "reg": cell(0x8000) + cell(0xD00) + cell(0)],
             // The serial offset is the kernel's own constant; this node only has to exist.
-            7: ["name": text("escc"), "device_type": text("escc")],
-            8: ["name": text("mesh"), "reg": cell(0x1_0000) + cell(0x100) + cell(0x8000)],
+            7: ["name": text("escc"), "device_type": text("escc"),
+                "AAPL,address": cell(Self.platformIOBase + 0x1_2000)],
+            // interrupts are this machine's own Heathrow wiring (Machine.swift): MESH 12,
+            // IDE channels 13 and 14, VIA 18. The kernel's drivers need them to build a
+            // device description before they will attach to a node.
+            8: ["name": text("mesh"), "reg": cell(0x1_0000) + cell(0x100) + cell(0x8000),
+                "interrupts": cell(12),
+                "AAPL,address": cell(Self.platformIOBase + 0x1_0000)],
             9: ["name": text("davbus"), "device_type": text("davbus"),
-                "reg": cell(0x1_4000) + cell(0x100) + cell(0)],
+                "reg": cell(0x1_4000) + cell(0x100) + cell(0),
+                "AAPL,address": cell(Self.platformIOBase + 0x1_4000)],
             10: ["name": text("floppy"), "AAPL,connector": text("floppy"),
-                 "reg": cell(0x1_5000) + cell(0x1000) + cell(0)],
+                 "reg": cell(0x1_5000) + cell(0x1000) + cell(0),
+                 "AAPL,address": cell(Self.platformIOBase + 0x1_5000)],
             11: ["name": text("via-cuda"), "device_type": text("cuda"),
-                 "reg": cell(0x1_6000) + cell(0x2000) + cell(0)],
+                 "reg": cell(0x1_6000) + cell(0x2000) + cell(0), "interrupts": cell(18),
+                 "AAPL,address": cell(Self.platformIOBase + 0x1_6000)],
             12: ["name": text("ide"), "device_type": text("ide"),
-                 "reg": cell(0x2_0000) + cell(0x1000) + cell(0x2_1000) + cell(0x1000) + cell(0) + cell(0)]
+                 "reg": cell(0x2_0000) + cell(0x1000) + cell(0x2_1000) + cell(0x1000) + cell(0) + cell(0),
+                 "interrupts": cell(13) + cell(14),
+                 "AAPL,address": cell(Self.platformIOBase + 0x2_0000) + cell(Self.platformIOBase + 0x2_1000)]
         ]
         chosenMemory = openDevice("/memory")
         properties[2]?["memory"] = cell(chosenMemory)
@@ -458,11 +477,14 @@ public final class OpenFirmwareClient {
             guard args.count == 1, returns == 1 else { cpu.gpr[3] = .max; return }
             let handle = args[0]
             if name == "peer" {
-                results = [handle == 0 ? 1 : (handle >= 2 && handle < lastChildPackage ? handle + 1 : 0)]
+                // The next package with the same parent, in handle order.
+                results = [handle == 0 ? 1 : (parents[handle].flatMap { parent in
+                    parents.keys.filter { parents[$0] == parent && $0 > handle }.min()
+                } ?? 0)]
             } else if name == "child" {
-                results = [handle == 1 ? 2 : 0]
+                results = [parents.keys.filter { parents[$0] == handle }.min() ?? 0]
             } else {
-                results = [handle >= 2 && handle <= lastChildPackage ? 1 : 0]
+                results = [parents[handle] ?? 0]
             }
         case "nextprop":
             guard args.count == 3, returns == 1,

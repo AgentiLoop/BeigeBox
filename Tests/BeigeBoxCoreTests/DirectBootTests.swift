@@ -220,6 +220,32 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try service("milliseconds", [], machine: machine, client: client), 449)
     }
 
+    func testBootConfigurationReturnsGuestStringsAndPersistsUpdates() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        func value(_ word: String, _ expected: String) throws {
+            let result = try interpret(word, returns: 3, machine: machine, client: client)
+            XCTAssertEqual(result[0], 0)
+            XCTAssertEqual(result[1], UInt32(expected.utf8.count))
+            let bytes = try (0..<Int(result[1])).map {
+                UInt8(truncatingIfNeeded: try machine.bus.read(result[2] + UInt32($0), width: 1))
+            }
+            XCTAssertEqual(bytes, Array(expected.utf8))
+        }
+        try value("boot-command", "boot")
+        try value("boot-file", "")
+        XCTAssertEqual(try interpret("setenv boot-command 0 bootr", machine: machine, client: client), [0])
+        try value("boot-command", "0 bootr")
+        XCTAssertEqual(try interpret("setenv boot-file Mach_Kernel -v", machine: machine, client: client), [0])
+        try value("boot-file", "Mach_Kernel -v")
+        XCTAssertEqual(try interpret("setenv boot-command   ", machine: machine, client: client), [0])
+        try value("boot-command", "0 bootr")
+        XCTAssertEqual(String(decoding: client.consoleOutput, as: UTF8.self),
+                       "0 bootr\r\nMach_Kernel -v\r\nEmpty configuration value\r\n")
+    }
+
     func testInterpretPersistsDefinitionsAndOrdersResults() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }

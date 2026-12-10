@@ -83,6 +83,7 @@ extension Heathrow: PCIMemoryTarget {
             interruptLevels[bank] |= bit
         } else {
             interruptLevels[bank] &= ~bit
+            if !edge { interruptEvents[bank] &= ~bit }
         }
     }
 

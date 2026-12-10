@@ -21,6 +21,10 @@ final class DR2KernelTraceTests: XCTestCase {
         var calls = 0
         var tail: [String] = []
         var accesses = 0
+        var panicText: String?
+        var formattedPanic: String?
+        var propertyQueries: [String] = []
+        var machineNames: [String] = []
         for _ in 0..<1_000_000 {
             if fault || client.exited || calls == 2 { break }
             if cpu.pc == 0x123730 {
@@ -32,11 +36,30 @@ final class DR2KernelTraceTests: XCTestCase {
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16)) r5=\(String(cpu.gpr[5], radix: 16))")
                 if tail.count > 24 { tail.removeFirst() }
                 let op = instruction >> 26
+                if cpu.pc == 0x6974 && (0x1A9400..<0x1A9480).contains(cpu.lr) {
+                    let address = Int(cpu.gpr[4])
+                    if address < machine.bus.ramSize {
+                        let bytes = machine.bus.ram[address..<min(address + 128, machine.bus.ramSize)].prefix { $0 != 0 }
+                        machineNames.append(String(decoding: bytes, as: UTF8.self))
+                        print("DR2 machine compare lr=\(String(cpu.lr, radix: 16)) input=\(String(cpu.gpr[3], radix: 16)) expected=\(machineNames.last!)")
+                    }
+                }
+                if cpu.pc == 0x1172A8 {
+                    let address = Int(cpu.gpr[4])
+                    if address < machine.bus.ramSize {
+                        let bytes = machine.bus.ram[address..<min(address + 128, machine.bus.ramSize)].prefix { $0 != 0 }
+                        let query = String(decoding: bytes, as: UTF8.self)
+                        if propertyQueries.last != query { propertyQueries.append(query) }
+                    }
+                }
+                if cpu.pc == 0x1A9488 { print("DR2 panic path:\n" + tail.joined(separator: "\n")) }
                 if instruction & 1 != 0 && (op == 18 || instruction == 0x4E80_0021) && calls == 0 {
                     let address = Int(cpu.gpr[3])
                     if address < machine.bus.ramSize {
                         let bytes = machine.bus.ram[address..<min(address + 160, machine.bus.ramSize)].prefix { $0 != 0 }
                         if bytes.count > 3 && bytes.allSatisfy({ $0 == 10 || (32...126).contains($0) }) {
+                            if cpu.pc == 0x1A9488 { panicText = String(decoding: bytes, as: UTF8.self) }
+                            if cpu.pc == 0x91B5C { formattedPanic = String(decoding: bytes, as: UTF8.self) }
                             print("DR2 early call pc=\(String(cpu.pc, radix: 16)) r3=\(String(address, radix: 16)) text=\(String(decoding: bytes, as: UTF8.self))")
                         }
                     }
@@ -59,6 +82,10 @@ final class DR2KernelTraceTests: XCTestCase {
         XCTAssertFalse(fault)
         XCTAssertEqual(calls, 2)
         XCTAssertGreaterThan(accesses, 0)
+        XCTAssertEqual(panicText, "Unsupported machine\n")
+        XCTAssertEqual(formattedPanic, "panic: Unsupported machine\n")
+        XCTAssertEqual(propertyQueries, ["compatible", "model"])
+        print("DR2 property queries=\(propertyQueries)")
         print("DR2 dispatch stopped retired=\(cpu.retired)")
     }
 

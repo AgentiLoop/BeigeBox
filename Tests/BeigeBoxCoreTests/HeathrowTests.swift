@@ -2,6 +2,34 @@ import XCTest
 @testable import BeigeBoxCore
 
 final class HeathrowTests: XCTestCase {
+    func testLevelInterruptReassertsAfterROMAcknowledgesAndDeviceDeasserts() throws {
+        let chip = Heathrow()
+        try chip.write(offset: 0x10, width: 4, value: UInt32(0xF3000000).byteSwapped)
+        try chip.memoryWrite(0xF3000024, width: 4, value: UInt32(1 << 18).byteSwapped)
+        for _ in 0..<3 {
+            chip.setInterrupt(18, true)
+            XCTAssertTrue(chip.interruptPending)
+            XCTAssertEqual(try handler(chip).0, 1 << 18)
+            XCTAssertFalse(chip.interruptPending)
+            chip.setInterrupt(18, false)
+            XCTAssertFalse(chip.interruptPending)
+            XCTAssertEqual(try chip.memoryRead(0xF3000020, width: 4), 0)
+            XCTAssertEqual(try chip.memoryRead(0xF300002C, width: 4), 0)
+        }
+    }
+
+    func testEdgeInterruptRemainsLatchedAfterInputDeasserts() throws {
+        let chip = Heathrow()
+        try chip.write(offset: 0x10, width: 4, value: UInt32(0xF3000000).byteSwapped)
+        try chip.memoryWrite(0xF3000024, width: 4, value: UInt32(1 << 2).byteSwapped)
+        chip.setInterrupt(2, true, edge: true)
+        chip.setInterrupt(2, false, edge: true)
+        XCTAssertTrue(chip.interruptPending)
+        XCTAssertEqual(try chip.memoryRead(0xF3000020, width: 4).byteSwapped, 1 << 2)
+        try chip.memoryWrite(0xF3000028, width: 4, value: UInt32(1 << 2).byteSwapped)
+        XCTAssertFalse(chip.interruptPending)
+    }
+
     func testCommandStartupReadLanesAndClear() throws {
         let chip = Heathrow()
         XCTAssertEqual(chip.command, 0)

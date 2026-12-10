@@ -1780,3 +1780,57 @@ so none were assumed and no mirroring was performed. Kernel entry execution
 is now observed, but successful kernel initialization, OS boot, installation
 and running remain unverified.
 
+## Cycle 35: explain the diagnostic successor fault (2026-12-10)
+
+The identity-BAT experiment now checks the origin of its program exception,
+rather than treating the final word as an unsupported opcode. Changes are
+limited to the bounded local-media regression and this report. Commits:
+`7484e1c`, `acfbf2e`, `630f306`, `4852346`;
+`Tests/BeigeBoxCoreTests/DR2KernelTraceTests.swift:49–135`.
+
+At kernel entry the physical word at 0x123BC0 is **0x7D295A14**, not the
+eventual **0x00123C00**. The first observed call into 0x123B78 comes from
+0x91E0C, with LR 0x91E10, r3 0x70 and stack pointer 0x1DBC40. The routine's
+first dispatch takes this measured path:
+
+- At 0x123BA4 the load from 0x23EC28 yields zero.
+- At 0x123BC4 the load from 0x1E02EC yields **0x123B78**, the same routine's
+  entry address. At 0x123BD0 the instruction word is 0x4E800021, LR is
+  0x123B78 and r3 is zero. Execution re-enters 0x123B78 with LR 0x123BD4.
+- The regression observes **11778 entries** and **11777 recursive calls**.
+  Each subsequent entry has a stack pointer exactly **64 bytes** below the
+  preceding entry. It checks the dispatch table word and selector on each
+  recursive call, not just their final values.
+- At PC **0x123B80**, instruction 0x9421FFC0, the stack pointer changes from
+  **0x123C00** to **0x123BC0**. That guest store changes the watched code word
+  from **0x7D295A14** to **0x00123C00**. The regression asserts the writer PC,
+  both values, and both stack pointers; exactly one watched mutation occurs.
+- Execution subsequently falls through to the corrupted word at 0x123BC0
+  and raises the already measured program exception. Thus this diagnostic
+  successor is recursive dispatch exhausting the stack into kernel text,
+  not evidence that the original instruction is unimplemented.
+
+Trace retention is bounded to the last 32 instructions plus at most 64
+instructions from the first call. A temporary stack-transition print recorded
+11857 transitions during investigation; that verbose print was removed before
+the final regression commit. No guest bytes or production mapping policy were
+patched to bypass the fault.
+
+Next trace the selection/initialization of the dispatch entry at 0x1E02EC and
+the selector at 0x23EC28, including the kernel's platform discovery inputs.
+Their intended meanings and why this path selects itself have not yet been
+established. The original production ISI at 0x12373C still requires a justified
+firmware mapping contract; this diagnostic does not supply that contract.
+
+Debug and release builds pass. Full suite with BEIGEBOX_DR2_TRACE_IMAGE:
+**447 tests, 10 skipped, zero failures**. These are bounded zero-ROM test
+measurements under test-only identity BATs, not new production strict/survey
+results. Production boot behavior is unchanged. Successful kernel
+initialization, OS boot, installation and running remain unverified.
+
+Evidence: `/tmp/dr2-successor-{trace,writer,stack,recursion,build,release,
+full-tests}.log`. No external implementation was copied, no external
+specification verification was performed and no tracked media was changed.
+The parity registry was `{}`; assumed no destinations configured and performed
+no mirroring.
+

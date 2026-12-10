@@ -2505,3 +2505,47 @@ properties, functional storage, and OS boot/install/run remain unresolved.
 No production code, guest instructions or media were modified; no external
 implementation copied. Registry `{}` has no configured parity folders;
 assumed no mirroring was required.
+
+## Cycle 50: serial initialization and the counted delay (2026-12-10)
+
+Commit `ea499c2` adds a local-media regression that follows the first SCC
+write through serial initialization, retaining the diagnostic BAR allocation
+0xF3000000 and synthetic device tree. No production firmware, guest
+instructions, counters, or media bytes were changed.
+
+Evidence: `Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:122–139,412–419,508–520,815–865`.
+
+- The loop at **0x11DC64–0x11DC7C** executes **1,000,000** iterations.
+  On reaching **0x11DC80**, its stack counter at r1+0x38 is **1,000,000**.
+  The regression checks all seven loop instruction words and lets the
+  emulator execute every iteration rather than skipping or patching it.
+  The earlier short trace was not evidence of an infinite loop.
+- The kernel performs **70 byte writes** through the existing SCC MMIO
+  decode: **36** at **0xF3012000** and **34** at **0xF3012002**. The test
+  checks every address, width and value, not only a count. The initial
+  writes are 9 and 0xC0; the following two 34-byte sequences differ at
+  their second byte (0x40 versus 0x80).
+- It sets the word at **0x1CF1E0** to **1**, then reaches **0x11DD54**,
+  the boundary before the function's epilogue. There is no captured CPU
+  exception, panic, client exit, or unmodeled Heathrow access. The bounded
+  exploration reached this boundary at **49,836,001 retired instructions**.
+
+This verifies the initialization register sequence, not functional serial
+transmission, reception, or interrupts. The new test has a 25-million-step
+post-first-write budget and asserts the exact endpoint, so exhaustion or
+an early fault cannot masquerade as successful initialization. An initial
+20-million-instruction continuation reached PC 0x6334 with the same 70
+writes and no captured fault; that later code was not analyzed here.
+
+Debug/release builds passed. Three targeted serial/Heathrow regressions
+passed. Full local-media suite: **478 tests, 10 skipped, zero failures**.
+Logs: `/tmp/dr2-cycle50-{final-build,release,targeted,full-tests}.log`;
+explorations: `/tmp/dr2-cycle50-{serial,bounded}.log`. An initial diagnostic
+print failed compilation because RegisterFile is not a Sequence; it was
+corrected and the temporary prints were removed before committing.
+
+Next follow the serial routine's return and subsequent kernel startup.
+Production firmware mapping and device-tree integration, functional storage,
+and verified OS boot/install/run remain unresolved. No external
+implementation copied. Registry `{}` lists no parity destinations;
+assumed no mirroring was required.

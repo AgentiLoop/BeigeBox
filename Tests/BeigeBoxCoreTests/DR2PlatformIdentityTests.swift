@@ -79,13 +79,26 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "swim", floppyRegisters: true)
     }
 
+    func testLocalGossamerCUDAWithoutRegistersTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true, viaType: "cuda")
+    }
+
+    func testLocalGossamerCUDARegisterTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true, viaType: "cuda", viaRegisters: true)
+    }
+
+    func testLocalGossamerPMURegisterTrace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true, viaType: "pmu", viaRegisters: true)
+    }
+
     private func traceIdentity(propertyName: String, dbdmaNode: Bool = false, addressProperty: String? = nil,
                                followHammerhead: Bool = false, dmaRegisters: Bool = false,
                                followESCC: Bool = false, esccNode: Bool = false,
                                meshNode: Bool = false, meshRegisters: Bool = false,
                                follow53C94: Bool = false, audioType: String? = nil,
                                audioRegisters: Bool = false, floppyConnector: String? = nil,
-                               floppyRegisters: Bool = false) throws {
+                               floppyRegisters: Bool = false, viaType: String? = nil,
+                               viaRegisters: Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -105,6 +118,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var meshProperties: [String] = []
         var audioProperties: [String] = []
         var floppyProperties: [String] = []
+        var viaProperties: [String] = []
         // Distinct sentinel cells test consumption, not a proposed hardware base.
         let addressWords: [UInt32] = [0x12340000, 0x23450000, 0x34560000, 0x45670000, 0x56780000]
         let addressBytes = addressWords.prefix(addressProperty == "AAPL,address" ? 1 : 5).flatMap { word in
@@ -126,6 +140,10 @@ final class DR2PlatformIdentityTests: XCTestCase {
         let floppyBytes = floppyWords.flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
+        let viaWords: [UInt32] = [0x000DE000, 0x000EF000, 0x000F1000]
+        let viaBytes = viaWords.flatMap { word in
+            [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
+        }
         var interfaceError: Error?
         cpu.hostCall = { processor in
             do {
@@ -134,6 +152,31 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let package = try machine.bus.read(array + 12)
                 let property = string(try machine.bus.read(array + 16))
                 client.handle(processor)
+                if let viaType {
+                    if service == "peer" && package == 10 {
+                        try machine.bus.write(array + 16, value: 11)
+                    } else if service == "parent" && package == 11 {
+                        try machine.bus.write(array + 16, value: 1)
+                    } else if package == 11 && service == "nextprop" {
+                        let next = property.isEmpty ? "device_type" : (property == "device_type" ? "name" : (property == "name" && viaRegisters ? "reg" : ""))
+                        let buffer = try machine.bus.read(array + 20)
+                        for (offset, byte) in (Array(next.utf8) + [0]).enumerated() {
+                            try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                        }
+                        try machine.bus.write(array + 24, value: next.isEmpty ? 0 : 1)
+                    } else if package == 11 && (service == "getprop" || service == "getproplen") && (property == "name" || property == "device_type" || (property == "reg" && viaRegisters)) {
+                        let bytes = property == "reg" ? viaBytes : Array(viaType.utf8) + [UInt8(0)]
+                        if service == "getprop" {
+                            viaProperties.append(property)
+                            let buffer = try machine.bus.read(array + 20)
+                            let count = try machine.bus.read(array + 24)
+                            for (offset, byte) in bytes.prefix(Int(count)).enumerated() {
+                                try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                            }
+                        }
+                        try machine.bus.write(array + (service == "getprop" ? 28 : 20), value: UInt32(bytes.count))
+                    }
+                }
                 if let floppyConnector {
                     if service == "peer" && package == 9 {
                         try machine.bus.write(array + 16, value: 10)
@@ -350,13 +393,65 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var ethernetOffset: UInt32?
         var ethernetBase: UInt32?
         var ethernetDestination: UInt32?
+        var viaPackage: UInt32?
+        var viaRegisterQuery: String?
+        var viaRegisterResult: UInt32?
+        var viaOffset: UInt32?
+        var viaBase: UInt32?
+        var viaDestination: UInt32?
+        var viaController: UInt32?
+        var nvramSearches: [[String]] = []
+        var nvramResults: [UInt32] = []
+        var nvramOffsets: [UInt32] = []
+        var nvramBases: [UInt32] = []
         for _ in 0..<2_000_000 {
-            if fault != nil || client.exited { break }
+            if fault != nil { stop = "CPU exception"; break }
+            if client.exited { stop = "client exit"; break }
             if cpu.pc == 0x123730 { entered = true }
             if entered {
                 let instruction = try cpu.fetchInstruction()
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
                 if tail.count > 32 { tail.removeFirst() }
+                if let viaType {
+                    if cpu.pc == 0x1A8BF0 || cpu.pc == 0x1A8C20 {
+                        XCTAssertEqual(instruction, viaType == "cuda" ? 0x93E90018 : 0x90690018)
+                        XCTAssertEqual(cpu.gpr[9] + 0x18, 0x25AA50)
+                        viaController = cpu.gpr[viaType == "cuda" ? 31 : 3]
+                    }
+                    if cpu.pc == 0x1A8C30 { viaPackage = try machine.bus.read(cpu.gpr[1] + 0x38) }
+                    if cpu.pc == 0x1A8C44 {
+                        XCTAssertEqual(cpu.gpr[3], viaPackage)
+                        viaRegisterQuery = string(cpu.gpr[4])
+                    }
+                    if cpu.pc == 0x1A8C48 {
+                        viaRegisterResult = cpu.gpr[3]
+                        if viaRegisters {
+                            let pointer = try machine.bus.read(cpu.gpr[1] + 0x3C)
+                            XCTAssertEqual(try machine.bus.read(cpu.gpr[1] + 0x40), UInt32(viaBytes.count))
+                            for (offset, byte) in viaBytes.enumerated() {
+                                XCTAssertEqual(try machine.bus.read(pointer + UInt32(offset), width: 1), UInt32(byte))
+                            }
+                        }
+                    }
+                    if cpu.pc == 0x1A8C54 { XCTAssertEqual(instruction, 0x80690000) }
+                    if cpu.pc == 0x1A8108 { viaOffset = cpu.gpr[3] }
+                    if cpu.pc == 0x1A8110 {
+                        XCTAssertEqual(instruction, 0x907D0048)
+                        viaBase = cpu.gpr[3]
+                        viaDestination = cpu.gpr[29] + 0x48
+                    }
+                    if cpu.pc == 0x1A8CD0 || cpu.pc == 0x1A8D5C {
+                        nvramSearches.append([string(cpu.gpr[3]), string(cpu.gpr[4])])
+                    }
+                    if cpu.pc == 0x1A8CD4 || cpu.pc == 0x1A8D60 { nvramResults.append(cpu.gpr[3]) }
+                    if cpu.pc == 0x1A8118 || cpu.pc == 0x1A8128 { nvramOffsets.append(cpu.gpr[3]) }
+                    if cpu.pc == 0x1A8120 || cpu.pc == 0x1A8130 {
+                        XCTAssertEqual(instruction, cpu.pc == 0x1A8120 ? 0x907D004C : 0x907D0050)
+                        nvramBases.append(cpu.gpr[3])
+                    }
+                    // Stop before any access to the deliberately unmapped sentinel bases.
+                    if cpu.pc == 0x1A8134 { stop = "VIA and NVRAM offsets"; break }
+                }
                 if floppyConnector != nil {
                     if cpu.pc == 0x1A8AA8 { floppyPackage = try machine.bus.read(cpu.gpr[1] + 0x38) }
                     if cpu.pc == 0x1A8ABC {
@@ -575,8 +670,8 @@ final class DR2PlatformIdentityTests: XCTestCase {
         XCTAssertEqual(unsupported, propertyName == "model")
         XCTAssertEqual(comparisons.last, propertyName == "compatible" ? "AAPL,Gossamer" : "AAPL,3500")
         XCTAssertNil(fault)
-        XCTAssertEqual(dispatchCalls, follow53C94 || addressProperty == nil || (followHammerhead && !dmaRegisters) || (followESCC && !meshRegisters) ? 2 : 0)
-        XCTAssertEqual(messages, floppyRegisters ? ["panic: Uhmmm.. I can't get this machine's via offset\n"] : audioRegisters ? ["panic: Uhmmm.. I can't get this machine's floppy offset\n"] : follow53C94 ? ["panic: Uhmmm.. I can't get this machine's audio offset\n"] : meshRegisters ? [] : followESCC ? [esccNode
+        XCTAssertEqual(dispatchCalls, viaRegisters ? 0 : follow53C94 || addressProperty == nil || (followHammerhead && !dmaRegisters) || (followESCC && !meshRegisters) ? 2 : 0)
+        XCTAssertEqual(messages, viaRegisters ? [] : floppyRegisters ? ["panic: Uhmmm.. I can't get this machine's via offset\n"] : audioRegisters ? ["panic: Uhmmm.. I can't get this machine's floppy offset\n"] : follow53C94 ? ["panic: Uhmmm.. I can't get this machine's audio offset\n"] : meshRegisters ? [] : followESCC ? [esccNode
             ? "panic: Uhmmm.. I can't get this machine's scsi internal offset\n"
             : "panic: Uhmmm.. I can't get this machine's serial offset\n"] : followHammerhead && !dmaRegisters ? ["panic: Uhmmm.. I can't get this machine's dma offset\n"] : addressProperty != nil ? [] : [propertyName == "compatible"
             ? "panic: Uhmmm.. I can't get this machine's io base address\n"
@@ -624,7 +719,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         if followESCC {
             XCTAssertEqual(esccResult, esccNode ? 1 : UInt32.max)
             XCTAssertEqual(esccProperties, esccNode ? ["device_type", "name"] : [])
-            XCTAssertEqual(stop, meshRegisters && !follow53C94 ? "MESH successor" : "recursive dispatch")
+            XCTAssertEqual(stop, viaRegisters ? "VIA and NVRAM offsets" : meshRegisters && !follow53C94 ? "MESH successor" : "recursive dispatch")
             XCTAssertEqual(queries, ["compatible", "model", "clock-frequency", "AAPL,address", "reg"])
             XCTAssertEqual(serialOffset, esccNode ? 0x12000 : nil)
             XCTAssertEqual(meshSearch, esccNode ? ["name", "mesh"] : [])
@@ -696,8 +791,30 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 XCTAssertEqual(try machine.bus.read(0x25AAB8), addressWords[0])
             }
             XCTAssertEqual(floppySuccessors, floppyRegisters ? [["AAPL,connector", "ethernet"], ["device_type", "cuda"], ["device_type", "pmu"]] : [])
-            XCTAssertEqual(floppySuccessorResults, floppyRegisters ? [UInt32.max, UInt32.max, UInt32.max] : [])
+            XCTAssertEqual(floppySuccessorResults, floppyRegisters ? [UInt32.max, viaType == "cuda" ? 1 : UInt32.max, viaType == "pmu" ? 1 : UInt32.max] : [])
             print("DR2 floppy connector=\(floppyConnector) reg=\(String(describing: floppyRegisterResult)) offset=\(String(describing: floppyOffset)) base=\(String(describing: floppyBase)) next=\(floppySuccessors)")
+        }
+        if let viaType {
+            XCTAssertNotNil(viaPackage)
+            XCTAssertNotEqual(viaPackage, 0)
+            XCTAssertEqual(viaProperties, ["device_type", "name"] + (viaRegisters ? ["reg"] : []))
+            XCTAssertEqual(viaController, viaType == "cuda" ? 0 : 1)
+            XCTAssertEqual(try machine.bus.read(0x25AA50), viaType == "cuda" ? 0 : 1)
+            XCTAssertEqual(viaRegisterQuery, "reg")
+            XCTAssertEqual(viaRegisterResult, viaRegisters ? 1 : UInt32.max)
+            XCTAssertEqual(viaOffset, viaRegisters ? viaWords[0] : nil)
+            XCTAssertEqual(viaBase, viaRegisters ? addressWords[0] + viaWords[0] : nil)
+            XCTAssertEqual(viaDestination, viaRegisters ? 0x25AABC : nil)
+            XCTAssertEqual(nvramSearches, viaRegisters ? [["device_type", "nvram"], ["device_type", "nvram"]] : [])
+            XCTAssertEqual(nvramResults, viaRegisters ? [UInt32.max, UInt32.max] : [])
+            XCTAssertEqual(nvramOffsets, viaRegisters ? [0, 0] : [])
+            XCTAssertEqual(nvramBases, viaRegisters ? [addressWords[0], addressWords[0]] : [])
+            if viaRegisters {
+                XCTAssertEqual(try machine.bus.read(0x25AABC), addressWords[0] + viaWords[0])
+                XCTAssertEqual(try machine.bus.read(0x25AAC0), addressWords[0])
+                XCTAssertEqual(try machine.bus.read(0x25AAC4), addressWords[0])
+            }
+            print("DR2 VIA type=\(viaType) controller=\(String(describing: viaController)) reg=\(String(describing: viaRegisterResult)) offset=\(String(describing: viaOffset)) base=\(String(describing: viaBase)) nvram=\(nvramResults)")
         }
         print("DR2 Gossamer property=\(propertyName) supplied=\(supplied) comparisons=\(comparisons) retired=\(cpu.retired) stop=\(stop) fault=\(String(describing: fault)) messages=\(messages)")
         print("DR2 Gossamer tail:\n" + tail.joined(separator: "\n"))

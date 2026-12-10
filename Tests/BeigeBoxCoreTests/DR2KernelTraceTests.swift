@@ -4,6 +4,43 @@ import XCTest
 
 /// Read-only comparison of DR2's empty-name and filesystem-name paths on local media.
 final class DR2KernelTraceTests: XCTestCase {
+    func testLocalKernelEntryTranslationTrace() throws {
+        guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
+            throw XCTSkip("Requires a local DR2 CD image")
+        }
+        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 256 << 20)
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: URL(fileURLWithPath: path), mode: .flat)
+        let cpu = machine.cpu
+        var fault: (UInt32, UInt32, UInt32)?
+        cpu.exceptionHook = { vector, pc, status in
+            if fault == nil {
+                fault = (vector, pc, status)
+                print("DR2 fault msr=\(String(cpu.msr, radix: 16)) sdr1=\(String(cpu.sdr1, radix: 16)) ibat=\(cpu.ibat) dbat=\(cpu.dbat) sr=\(cpu.segments)")
+            }
+        }
+        var handoff = false
+        client.log = { if $0.contains("Call kernel!") { handoff = true } }
+        // Stop batch execution before the previously measured handoff, then single-step.
+        try machine.run(42_000_000)
+        XCTAssertNil(fault)
+        var entryPCs: [UInt32] = []
+        for _ in 0..<2_000_000 {
+            if fault != nil || client.exited { break }
+            if (0x123730..<0x123780).contains(cpu.pc) {
+                entryPCs.append(cpu.pc)
+                let instruction = try machine.bus.read(cpu.pc)
+                print("DR2 entry pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) msr=\(String(cpu.msr, radix: 16)) r0=\(String(cpu.gpr[0], radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16)) r5=\(String(cpu.gpr[5], radix: 16)) ibat=\(cpu.ibat)")
+            }
+            try machine.run(1)
+        }
+        XCTAssertTrue(handoff)
+        XCTAssertEqual(entryPCs, [0x123730, 0x123734, 0x123738, 0x12373C])
+        XCTAssertEqual(fault?.0, 0x400)
+        XCTAssertEqual(fault?.1, 0x12373C)
+        XCTAssertEqual(fault?.2, 0x4000_0000)
+        print("DR2 first fault retired=\(cpu.retired)")
+    }
+
     func testLocalDeviceTreeSerializationReachesHandoff() throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")

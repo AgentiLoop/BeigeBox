@@ -535,3 +535,58 @@ Evidence: `/tmp/dr2-instances-{forth-build,client-build,regression,full-suite,re
 No parity destination was supplied or identified; assuming none configured, no
 mirror was performed. Cross-tab messaging was unavailable. No I860 source or
 media changes were made.
+
+## Cycle 11: bounded Forth method dispatch (2026-12-10)
+
+Implementation `1be3b94` adds `$call-method`, a package-method resolver callback,
+and `my-self` instance context. Tests are committed as `8a600ec`.
+
+- The dispatcher validates the instance, resolves a method to a dictionary token,
+  validates that token, saves the current instance, executes the method with the
+  remaining data stack, and restores the previous instance on success or failure.
+- Nested calls retain existing call-depth, instruction-budget and stack limits.
+  Missing providers, missing methods and invalid handles fail explicitly.
+- Behavior reference: IEEE 1275-1994, printed page 125, `$call-method` glossary
+  entry: instance context is saved and restored around method execution, and a
+  missing method throws. The implementation was written independently, not copied
+  from another emulator.
+- The resolver is exercised by unit fixtures only. This cycle does not install a
+  production method provider, memory/MMU methods, chosen handles, keyboard or disk
+  services, or the client-interface `call-method` service. OpenFirmwareClient.swift
+  was not changed. Full package/instance semantics remain incomplete.
+
+Validation:
+
+- Debug and release builds passed.
+- Eight new method tests passed: arguments/results, nested contexts, error and
+  stack restoration, invalid providers/tokens, name bounds, recursion/budget,
+  compiled/client calls, and stack overflow.
+- Full suite: **322 tests, 10 skipped, zero failures**.
+- Existing Homebrew dylib deployment-target warnings remain.
+
+Real-media runs used the same ROM/CD, 256 MiB RAM, flat direct boot, JIT/Ethernet
+ off, `-v`, and 200,000-step budget as cycle 10, with
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** request `0x0050A04C` now fails on undefined `do`, not `$call-method`.
+- Banner request `0x0050A6EC` and requests `0x0050A7AC`, `0x0050A85C`, and
+  `0x0050A884` now return catch zero. These results do not demonstrate working
+  memory/MMU methods: request `0x00509F48` fails with invalid instance handle (-9).
+- Request `0x0050AD4C` now fails on undefined `3drop`. Other visible language gaps
+  include `boot-command`, `setenv`, and `get-msecs`.
+- `/openprom` and all four tree-property requests still succeed; the memory-node
+  property result is `0x0FF20040` in this run. Both client opens still return zero.
+- Totals remain **34,176 retired instructions**, 92 interpret calls, four child,
+  four peer, two open, one exit, one empty-service call; **zero MESH CDBs** and
+  103 tolerated writes at `0xFF80801C`.
+- **Strict:** first interpret succeeds, then unmapped write32 at `0xFF80801C`
+  stops execution, unchanged.
+
+Kernel boot, installation and a runnable system remain **unverified**. Next work
+includes counted loops, real memory/MMU instances and methods, boot devices, and
+understanding the strict-mode write blocker rather than bypassing it.
+
+Evidence: `/tmp/dr2-method-{build,regression,full-suite,release,survey,strict}.log`.
+No parity destination was supplied or identified; assuming none configured, no
+mirror was performed. Cross-tab messaging was unavailable. No I860 source or
+media changes were made.

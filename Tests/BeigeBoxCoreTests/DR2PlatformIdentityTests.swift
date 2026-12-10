@@ -119,8 +119,12 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceATA(type: "ide", registers: true, mappedIO: true, ioBase: 0xF3000000)
     }
 
-    private func traceATA(type: String? = nil, registers: Bool = false, mappedIO: Bool = false, ioBase: UInt32 = 0x80800000) throws {
-        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true, viaType: "cuda", viaRegisters: true, followATA: true, ataType: type, ataRegisters: registers, mappedIO: mappedIO, ioBase: ioBase)
+    func testLocalGossamerSerialInitializationTrace() throws {
+        try traceATA(type: "ide", registers: true, mappedIO: true, ioBase: 0xF3000000, followSerial: true)
+    }
+
+    private func traceATA(type: String? = nil, registers: Bool = false, mappedIO: Bool = false, ioBase: UInt32 = 0x80800000, followSerial: Bool = false) throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true, viaType: "cuda", viaRegisters: true, followATA: true, ataType: type, ataRegisters: registers, mappedIO: mappedIO, ioBase: ioBase, followSerial: followSerial)
     }
 
     private func traceIdentity(propertyName: String, dbdmaNode: Bool = false, addressProperty: String? = nil,
@@ -132,7 +136,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
                                floppyRegisters: Bool = false, viaType: String? = nil,
                                viaRegisters: Bool = false, followATA: Bool = false,
                                ataType: String? = nil, ataRegisters: Bool = false, mappedIO: Bool = false,
-                               ioBase: UInt32 = 0x80800000) throws {
+                               ioBase: UInt32 = 0x80800000, followSerial: Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -405,6 +409,8 @@ final class DR2PlatformIdentityTests: XCTestCase {
         cpu.exceptionHook = { vector, pc, status in fault = (vector, pc, status) }
         try machine.run(42_000_000)
         var ioWrites: [(UInt32, Int, UInt32)] = []
+        var serialDelayIterations = 0
+        var serialDelayFinal: UInt32?
         if mappedIO {
             machine.bus.accessHook = { [unowned machine] address, width, write, value in
                 if write && machine.heathrow.decodes(address) { ioWrites.append((address, width, value)) }
@@ -500,7 +506,16 @@ final class DR2PlatformIdentityTests: XCTestCase {
             if entered {
                 let instruction = try cpu.fetchInstruction()
                 if mappedIO && cpu.pc == 0x11E014 {
-                    stop = "serial MMIO write"
+                    if followSerial {
+                        for _ in 0..<25_000_000 {
+                            if fault != nil || client.exited || cpu.pc == 0x11DD54 { break }
+                            if cpu.pc == 0x91B5C { messages.append(string(cpu.gpr[3])) }
+                            if cpu.pc == 0x11DC64 { serialDelayIterations += 1 }
+                            if cpu.pc == 0x11DC80 { serialDelayFinal = try machine.bus.read(cpu.gpr[1] + 0x38) }
+                            try machine.run(1)
+                        }
+                    }
+                    stop = followSerial ? "serial initialization" : "serial MMIO write"
                     break
                 }
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
@@ -815,11 +830,28 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 XCTAssertTrue(ioWrites.isEmpty)
             } else {
                 XCTAssertNil(fault)
-                XCTAssertEqual(cpu.pc, 0x11E014)
-                XCTAssertEqual(ioWrites.count, 1)
+                XCTAssertEqual(cpu.pc, followSerial ? 0x11DD54 : 0x11E014)
+                XCTAssertEqual(ioWrites.count, followSerial ? 70 : 1)
                 XCTAssertEqual(ioWrites.first?.0, ioBase + 0x12000)
                 XCTAssertEqual(ioWrites.first?.1, 1)
                 XCTAssertEqual(ioWrites.first?.2, 9)
+                if followSerial {
+                    // The guest executes the delay itself; no counter, PC or instruction patch.
+                    XCTAssertEqual(serialDelayIterations, 1_000_000)
+                    XCTAssertEqual(serialDelayFinal, 1_000_000)
+                    let delayWords: [UInt32] = [0x80010038, 0x30000001, 0x90010038, 0x80010038, 0x80010038, 0x7C804800, 0x40A5FFE8]
+                    for (index, word) in delayWords.enumerated() {
+                        XCTAssertEqual(try machine.bus.read(0x11DC64 + UInt32(index * 4)), word)
+                    }
+                    XCTAssertEqual(try machine.bus.read(0x1CF1E0), 1)
+                    let channelB: [UInt32] = [9, 64, 4, 68, 3, 192, 5, 226, 2, 0, 10, 0, 11, 80, 12, 1, 13, 0, 3, 193, 5, 234, 14, 1, 15, 0, 0, 16, 0, 16, 1, 18, 9, 10]
+                    var channelA = channelB
+                    channelA[1] = 128
+                    XCTAssertEqual(ioWrites.map { $0.0 }, Array(repeating: ioBase + 0x12000, count: 36) + Array(repeating: ioBase + 0x12002, count: 34))
+                    XCTAssertEqual(ioWrites.map { $0.1 }, Array(repeating: 1, count: 70))
+                    XCTAssertEqual(ioWrites.map { $0.2 }, [9, 192] + channelB + channelA)
+                    XCTAssertFalse(client.exited)
+                }
             }
         } else {
             XCTAssertNil(fault)
@@ -873,7 +905,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         if followESCC {
             XCTAssertEqual(esccResult, esccNode ? 1 : UInt32.max)
             XCTAssertEqual(esccProperties, esccNode ? ["device_type", "name"] : [])
-            XCTAssertEqual(stop, mappedIO ? (ioBase == 0x80800000 ? "CPU exception" : "serial MMIO write") : followATA ? "ATA offsets" : viaRegisters ? "VIA and NVRAM offsets" : meshRegisters && !follow53C94 ? "MESH successor" : "recursive dispatch")
+            XCTAssertEqual(stop, mappedIO ? (ioBase == 0x80800000 ? "CPU exception" : followSerial ? "serial initialization" : "serial MMIO write") : followATA ? "ATA offsets" : viaRegisters ? "VIA and NVRAM offsets" : meshRegisters && !follow53C94 ? "MESH successor" : "recursive dispatch")
             XCTAssertEqual(queries, ["compatible", "model", "clock-frequency", "AAPL,address", "reg"])
             XCTAssertEqual(serialOffset, esccNode ? 0x12000 : nil)
             XCTAssertEqual(meshSearch, esccNode ? ["name", "mesh"] : [])

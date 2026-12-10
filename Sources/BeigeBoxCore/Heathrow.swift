@@ -52,6 +52,41 @@ public final class Heathrow: MemoryMappedDevice {
         scratch = [:]
     }
 
+    /// Cold-boot Open Firmware settings, using Apple's OWVariablesHeader layout.
+    /// Numeric defaults and version match the supplied Beige G3 v3 ROM.
+    public func configureFirmwareBoot(device: String, file: String = "", command: String = "boot") throws {
+        let strings = [device, file, "fd:diags", "", "kbd", "screen", "", "", "", command]
+        guard !device.isEmpty, strings.allSatisfy({ !$0.utf8.contains(0) && $0.utf8.allSatisfy { $0 < 128 } }),
+              strings.reduce(0, { $0 + $1.utf8.count }) <= 0x800 - 92 else {
+            throw EmulationError.configuration("Firmware boot settings must be ASCII and fit in 1956 bytes")
+        }
+        var image = [UInt8](repeating: 0, count: 0x800)
+        func word(_ offset: Int, _ value: Int) {
+            image[offset] = UInt8(truncatingIfNeeded: value >> 8)
+            image[offset + 1] = UInt8(truncatingIfNeeded: value)
+        }
+        word(0, 0x1275); image[2] = 5; image[3] = 8
+        word(6, 0x185C)
+        image[12] = 0x20 // auto-boot?
+        let numbers: [UInt32] = [0xFFFFFFFF, 0x100000, 0xFFFFFFFF, 0x100000, 0x4000, 0xFFFFFFFF, 100, 40, 0]
+        for (index, value) in numbers.enumerated() {
+            word(16 + index * 4, Int(value >> 16))
+            word(18 + index * 4, Int(value & 0xFFFF))
+        }
+        var top = image.count
+        for (index, string) in strings.enumerated() {
+            let bytes = Array(string.utf8)
+            top -= bytes.count
+            image.replaceSubrange(top..<top + bytes.count, with: bytes)
+            word(52 + index * 4, 0x1800 + top)
+            word(54 + index * 4, bytes.count)
+        }
+        word(8, 0x1800 + top)
+        let sum = stride(from: 0, to: image.count, by: 2).reduce(0) { $0 + Int(image[$1]) * 256 + Int(image[$1 + 1]) }
+        word(4, 0xFFFF - sum % 0xFFFF)
+        nvram.replaceSubrange(0x1800..<0x2000, with: image)
+    }
+
     public init() {}
 
     public func read(offset: UInt32, width: Int) throws -> UInt32 {

@@ -185,6 +185,41 @@ final class DirectBootTests: XCTestCase {
         }
     }
 
+    func testFirmwareDelayAdvancesTimeAndTicksCudaOnce() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let perMillisecond = UInt64(max(1, machine.cuda.instructionsPerSecond / 1000))
+        let period = machine.cuda.instructionsPerSecond / 90
+        for duration: UInt32 in [0, 1, 101, 500] {
+            let before = machine.cpu.elapsedCycles
+            let retired = machine.cpu.retired
+            let poll = machine.cuda.pollTimer
+            let result = try interpret("get-msecs swap ms get-msecs swap -", arguments: [duration],
+                                       returns: 2, machine: machine, client: client)
+            let elapsed = UInt64(duration) * perMillisecond + 1
+            XCTAssertEqual(result, [0, duration])
+            XCTAssertEqual(machine.cpu.elapsedCycles - before, elapsed)
+            XCTAssertEqual(machine.cpu.retired - retired, 1)
+            XCTAssertEqual(machine.cuda.pollTimer, (poll + Int(elapsed)) % period)
+            XCTAssertEqual(try service("milliseconds", [], machine: machine, client: client),
+                           UInt32(truncatingIfNeeded: machine.cpu.elapsedCycles / perMillisecond))
+        }
+    }
+
+    func testFirmwareDelayCrossesClockWrap() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let perMillisecond = UInt64(max(1, machine.cuda.instructionsPerSecond / 1000))
+        machine.cpu.skipTime(Int((UInt64(UInt32.max) - 50) * perMillisecond))
+        XCTAssertEqual(try interpret("get-msecs 500 ms get-msecs swap -", returns: 2,
+                                     machine: machine, client: client), [0, 500])
+        XCTAssertEqual(try service("milliseconds", [], machine: machine, client: client), 449)
+    }
+
     func testInterpretPersistsDefinitionsAndOrdersResults() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }

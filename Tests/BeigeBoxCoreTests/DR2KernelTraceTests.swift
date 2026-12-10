@@ -69,13 +69,25 @@ final class DR2KernelTraceTests: XCTestCase {
         var passedOriginalFault = false
         var tail: [String] = []
         var entryWord: UInt32?
+        var recursiveEntries = 0
+        var writes = 0
+        var firstCallTrace: [String] = []
         for _ in 0..<2_000_000 {
             if fault != nil || client.exited { break }
             if cpu.pc == 0x123730 { entryWord = try machine.bus.read(0x123BC0) }
             if passedOriginalFault {
                 let instruction = try cpu.fetchInstruction()
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) lr=\(String(cpu.lr, radix: 16)) ctr=\(String(cpu.ctr, radix: 16)) r0=\(String(cpu.gpr[0], radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
-                if tail.count > 16 { tail.removeFirst() }
+                if tail.count > 32 { tail.removeFirst() }
+                if cpu.pc == 0x123B78 {
+                    recursiveEntries += 1
+                    if recursiveEntries <= 2 {
+                        print("DR2 recursive entry \(recursiveEntries) stack=\(String(cpu.gpr[1], radix: 16)) tail:\n" + tail.joined(separator: "\n"))
+                    }
+                }
+                if recursiveEntries == 1 && firstCallTrace.count < 64 {
+                    firstCallTrace.append(tail.last!)
+                }
             }
             if cpu.pc == 0x123740 { passedOriginalFault = true }
             let before = try machine.bus.read(0x123BC0)
@@ -84,9 +96,19 @@ final class DR2KernelTraceTests: XCTestCase {
             try machine.run(1)
             let after = try machine.bus.read(0x123BC0)
             if entryWord != nil && before != after {
+                writes += 1
+                XCTAssertEqual(writerPC, 0x123B80)
+                XCTAssertEqual(before, 0x7D29_5A14)
+                XCTAssertEqual(after, 0x123C00)
+                XCTAssertEqual(registers[1], 0x123C00)
+                XCTAssertEqual(cpu.gpr[1], 0x123BC0)
                 print("DR2 code write pc=\(String(writerPC, radix: 16)) before=\(String(before, radix: 16)) after=\(String(after, radix: 16)) regs=\(registers.map { String($0, radix: 16) })")
             }
         }
+        XCTAssertEqual(entryWord, 0x7D29_5A14)
+        XCTAssertEqual(writes, 1)
+        XCTAssertGreaterThan(recursiveEntries, 1)
+        print("DR2 recursive entries=\(recursiveEntries) first call:\n" + firstCallTrace.joined(separator: "\n"))
         print("DR2 successor entryWord=\(String(describing: entryWord)) tail:\n" + tail.joined(separator: "\n"))
         XCTAssertTrue(passedOriginalFault)
         XCTAssertEqual(fault?.0, 0x700)

@@ -854,3 +854,50 @@ Evidence: `/tmp/dr2-clock-unit.log`, `/tmp/dr2-clock-full-tests-fixed.log`,
 `/tmp/dr2-clock-release.log`, `/tmp/dr2-clock-survey.log`, and
 `/tmp/dr2-clock-strict.log`. Earlier conversational citation IDs were unsupported
 and are retracted; this report relies on local code, tests, and measured runs.
+
+## Cycle 18: signed comparison and spinner definition (2026-12-10)
+
+Original implementation `d60776b` adds `>=` using signed 32-bit comparison,
+returning an all-bits-set true cell or zero. It uses the existing binary-word
+stack handling; no other emulator implementation was used. The signed operand
+contract is specified in Oracle's *Writing FCode 3.x Programs*, FCode Dictionary,
+entry `>=` (document 806-1379-10).
+
+Five regression tests in `39e9b6d` cover 81 signed boundary pairs, equality,
+canonical flags, compiled and execution-token calls, preservation of surrounding
+stacks, underflow restoration, client argument ordering and isolation, and a
+spinner threshold fixture. The fixture uses the loader's `2ldr-spin` definition
+with replacement drawing words: it checks 110/111-millisecond thresholds,
+three-stage wrap and a short interval across clock rollover, not real graphics.
+
+Debug and release builds passed. Full suite: **363 tests, 10 skipped, zero
+failures**. Homebrew dylib deployment-target warnings remain.
+
+Before editing, a fresh survey reproduced undefined `>=` at request
+`0x0050A1B4`. After the change, the same real DR2 run returns success for that
+definition. Request `0x0050A2F8` now fails with **not an assignable Forth word:
+spin**, rather than undefined `2ldr-spin`. This establishes definition progress,
+not a working runtime spinner or OS boot.
+
+Runs used the same ROM/CD, 256 MiB RAM, flat direct boot, JIT/Ethernet off, `-v`,
+200,000 steps and `BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** unchanged **34,176 retired instructions**, 92 interpret calls,
+  four peer, four child, two open, one exit, one empty-service call, and **zero
+  MESH CDBs**. Both opens return zero; invalid instance failures remain.
+  Survey tolerates 103 writes at `0xFF80801C` and is not faithful execution.
+- **Strict:** stops at unmapped write32 `0xFF80801C`, with 47 retired
+  instructions and one interpret call; exit status 2.
+- Missing `boot-command`, `setenv`, `dev`, `device-end`, `boot-file`, `ms`, and
+  `decode-string` remain visible in the survey.
+
+Boot, installation, and a runnable OS remain **unverified**. Next work includes
+firmware deferred hooks, device and memory/MMU methods, boot services, and the
+strict-mode write blocker.
+
+Evidence: `/tmp/dr2-ge-{before,build,tests,release,survey,strict}.log`.
+Earlier conversational citation IDs in this cycle were unsupported and are
+retracted. No parity destination was supplied or identified; assuming none
+configured, no mirror was performed. The local `vm-bus-error` worktree was not
+designated a parity target and was left untouched. Cross-tab messaging was
+unavailable. No media or I860 source changes were made.

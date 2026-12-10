@@ -284,6 +284,7 @@ final class Forth {
         }
         /// IEEE 1275 Annex A: quote followed by '(' starts hexadecimal byte pairs.
         /// Only the word's single delimiter is skipped; string whitespace is data.
+        /// Input exhaustion also terminates the string, as with parse.
         mutating func string(hexSequences: Bool) throws -> [UInt8] {
             if index < bytes.count && bytes[index] <= 32 { index += 1 }
             var output: [UInt8] = []

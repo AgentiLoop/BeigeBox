@@ -4,6 +4,36 @@ import XCTest
 
 /// Read-only comparison of DR2's empty-name and filesystem-name paths on local media.
 final class DR2KernelTraceTests: XCTestCase {
+    func testLocalDeviceTreeSerializationReachesHandoff() throws {
+        guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
+            throw XCTSkip("Requires a local DR2 CD image")
+        }
+        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 256 << 20)
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: URL(fileURLWithPath: path), mode: .flat)
+        var firstException: (UInt32, UInt32, UInt32)?
+        machine.cpu.exceptionHook = { vector, pc, status in
+            if firstException == nil { firstException = (vector, pc, status) }
+        }
+        var handoff = false
+        client.log = { line in
+            if line.contains("Call kernel!") { handoff = true }
+        }
+        for _ in 0..<20_000 {
+            if firstException != nil || client.exited || handoff { break }
+            try machine.run(10_000)
+        }
+        let console = String(decoding: client.consoleOutput, as: UTF8.self)
+        XCTAssertTrue(handoff, "Loader handoff message not reached within 200 million steps")
+        XCTAssertTrue(console.contains("DeviceTree base=0x0029B1FC, length=624 bytes"))
+        XCTAssertFalse(console.contains("Device Tree too big!"))
+        XCTAssertFalse(console.contains("LoaderLongJmp"))
+        XCTAssertEqual(client.calls["nextprop"], 18)
+        XCTAssertEqual(client.calls["getprop"], 13)
+        XCTAssertNil(client.unimplemented["nextprop"])
+        // The message alone does not establish execution at the kernel entry.
+        print("DR2 tree retired=\(machine.cpu.retired) pc=\(String(machine.cpu.pc, radix: 16)) firstException=\(String(describing: firstException))")
+    }
+
     func testLocalKernelFilename() throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")

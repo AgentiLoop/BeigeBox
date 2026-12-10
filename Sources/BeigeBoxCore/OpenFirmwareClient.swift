@@ -63,9 +63,8 @@ public final class OpenFirmwareClient {
     private let pretendsInterpret = ProcessInfo.processInfo.environment["BEIGEBOX_OF_PRETEND_INTERPRET"] == "1"
     private let forth = Forth()
     private unowned let machine: Machine
-    /// The next address `claim` hands out when it is asked to choose one: downwards from the
-    /// stack, which is itself below the handler.
-    private var claimNext: UInt32
+    /// Real-mode RAM ownership shared by client claim/release calls.
+    private let memory: FirmwareMemory
     private let stringBase: UInt32
     private var stringNext: UInt32
     private var stringSlot = 0
@@ -85,7 +84,7 @@ public final class OpenFirmwareClient {
         self.arguments = arguments
         stringBase = UInt32(machine.bus.ramSize - 0x10_0000)
         stringNext = stringBase + 0x2_0000
-        claimNext = stringBase
+        memory = FirmwareMemory(limit: stringBase)
         func text(_ value: String) -> [UInt8] { Array(value.utf8) + [0] }
         func cell(_ value: UInt32) -> [UInt8] {
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: value >> $0) }
@@ -200,6 +199,7 @@ public final class OpenFirmwareClient {
                 throw EmulationError.configuration("Boot code does not fit in RAM at \(hex(partition.bootLoad))")
             }
             code.withUnsafeBytes { memcpy(ram + Int(partition.bootLoad), $0.baseAddress!, code.count) }
+            client.memory.reserve(address: partition.bootLoad, size: UInt32(code.count))
             segments.append("flat \(code.count) bytes at \(hex(partition.bootLoad))")
         case .machO:
             guard let image else {
@@ -210,6 +210,7 @@ public final class OpenFirmwareClient {
                     throw EmulationError.configuration("Segment \(segment.name) does not fit in RAM at \(hex(segment.address))")
                 }
                 memset(ram + Int(segment.address), 0, Int(segment.size))
+                client.memory.reserve(address: segment.address, size: segment.size)
                 let count = min(Int(segment.fileSize), max(0, code.count - Int(segment.offset)))
                 if count > 0 {
                     code.withUnsafeBytes { memcpy(ram + Int(segment.address), $0.baseAddress! + Int(segment.offset), count) }
@@ -348,22 +349,12 @@ public final class OpenFirmwareClient {
         case "milliseconds":
             results = [milliseconds]
         case "claim":
-            // virtual address, size, alignment. Alignment 0 means "exactly there".
-            let size = args.count > 1 ? args[1] : 0
-            if args.count > 2 && args[2] != 0 {
-                let alignment = max(args[2], 4)
-                if size > claimNext || alignment & (alignment - 1) != 0 {
-                    results = [.max]
-                } else {
-                    claimNext = (claimNext - size) & ~(alignment - 1)
-                    results = [claimNext]
-                }
-            } else {
-                let address = args.first ?? 0
-                results = UInt64(address) + UInt64(size) <= UInt64(stringBase) ? [address] : [.max]
-            }
-            log?("claim \(hex(args.first ?? 0)) size \(hex(size)) align \(hex(args.count > 2 ? args[2] : 0)) -> \(hex(results[0]))")
+            guard args.count == 3, returns == 1 else { cpu.gpr[3] = .max; return }
+            results = [memory.claim(address: args[0], size: args[1], alignment: args[2]) ?? .max]
+            log?("claim \(hex(args[0])) size \(hex(args[1])) align \(hex(args[2])) -> \(hex(results[0]))")
         case "release":
+            guard args.count == 2, returns == 0 else { cpu.gpr[3] = .max; return }
+            guard memory.release(address: args[0], size: args[1]) else { cpu.gpr[3] = .max; return }
             results = []
         case "quiesce":
             results = []

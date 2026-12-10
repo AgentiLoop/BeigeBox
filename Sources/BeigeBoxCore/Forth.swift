@@ -39,6 +39,7 @@ final class Forth {
     /// Store bytes in guest memory; true requests definition-lifetime storage.
     var storeString: (([UInt8], Bool) throws -> UInt32)?
     var output: (([UInt8]) throws -> Void)?
+    var milliseconds: (() throws -> UInt32)?
     var findPackage: ((String) throws -> UInt32?)?
     var packageProperty: ((UInt32, String) throws -> (UInt32, UInt32)?)?
     var openDevice: ((String) throws -> UInt32)?
@@ -48,6 +49,10 @@ final class Forth {
     var findMethod: ((UInt32, String) throws -> UInt32?)?
 
     init() {
+        primitive("get-msecs") { f in
+            guard let clock = f.milliseconds else { throw Fault(code: -21, description: "no clock provider") }
+            try f.push(clock())
+        }
         for (name, distance) in [("i", 1), ("j", 2)] {
             primitive(name) { f in
                 guard f.loops.count >= distance else { throw Fault(code: -26, description: "no Forth loop index") }

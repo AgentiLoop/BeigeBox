@@ -32,6 +32,15 @@ final class DR2KernelTraceTests: XCTestCase {
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16)) r5=\(String(cpu.gpr[5], radix: 16))")
                 if tail.count > 24 { tail.removeFirst() }
                 let op = instruction >> 26
+                if instruction & 1 != 0 && (op == 18 || instruction == 0x4E80_0021) && calls == 0 {
+                    let address = Int(cpu.gpr[3])
+                    if address < machine.bus.ramSize {
+                        let bytes = machine.bus.ram[address..<min(address + 160, machine.bus.ramSize)].prefix { $0 != 0 }
+                        if bytes.count > 3 && bytes.allSatisfy({ $0 == 10 || (32...126).contains($0) }) {
+                            print("DR2 early call pc=\(String(cpu.pc, radix: 16)) r3=\(String(address, radix: 16)) text=\(String(decoding: bytes, as: UTF8.self))")
+                        }
+                    }
+                }
                 if (32...47).contains(op) {
                     let ra = Int((instruction >> 16) & 31)
                     let displacement = UInt32(bitPattern: Int32(Int16(bitPattern: UInt16(truncatingIfNeeded: instruction))))

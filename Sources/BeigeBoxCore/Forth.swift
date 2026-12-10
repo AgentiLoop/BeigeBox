@@ -37,8 +37,23 @@ final class Forth {
     /// Store bytes in guest memory; true requests definition-lifetime storage.
     var storeString: (([UInt8], Bool) throws -> UInt32)?
     var output: (([UInt8]) throws -> Void)?
+    var findPackage: ((String) throws -> UInt32?)?
+    var packageProperty: ((UInt32, String) throws -> (UInt32, UInt32)?)?
 
     init() {
+        primitive("find-package") { f in
+            let name = try f.guestName()
+            guard let find = f.findPackage else { throw Fault(code: -21, description: "no package provider") }
+            if let handle = try find(name) { try f.push(handle); try f.push(.max) }
+            else { try f.push(0) }
+        }
+        primitive("get-package-property") { f in
+            let handle = try f.pop(), name = try f.guestName()
+            guard let property = f.packageProperty else { throw Fault(code: -21, description: "no property provider") }
+            if let (address, count) = try property(handle, name) {
+                try f.push(address); try f.push(count); try f.push(0)
+            } else { try f.push(.max) }
+        }
         primitive("(.)") { f in
             let value = Int32(bitPattern: try f.pop())
             try f.emit(Array((String(value, radix: f.base) + " ").utf8))
@@ -150,6 +165,23 @@ final class Forth {
 
     private func primitive(_ name: String, _ body: @escaping (Forth) throws -> Void) {
         define(name, .primitive(body))
+    }
+    private func guestName() throws -> String {
+        let count = try pop(), address = try pop()
+        guard count <= 65536, UInt64(address) + UInt64(count) <= 0x1_0000_0000 else {
+            throw Fault(code: -9, description: "invalid Forth package name range")
+        }
+        if count == 0 { return "" }
+        guard let read else { throw Fault(code: -9, description: "no guest memory reader") }
+        var bytes: [UInt8] = []
+        for offset in 0..<count {
+            try tick()
+            bytes.append(UInt8(truncatingIfNeeded: try read(address + offset, 1)))
+        }
+        guard !bytes.contains(0), let name = String(bytes: bytes, encoding: .utf8) else {
+            throw Fault(code: -9, description: "invalid Forth package name")
+        }
+        return name
     }
     private func unary(_ name: String, _ body: @escaping (UInt32) -> UInt32) {
         primitive(name) { f in try f.push(body(f.pop())) }

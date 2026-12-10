@@ -377,7 +377,7 @@ final class DirectBootTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
-        for source in ["\" memory\" 2 get-package-property", "\" mmu\" 2 get-package-property",
+        for source in ["\" mmu\" 2 get-package-property",
                        "\" reg\" 99 get-package-property", "\" Reg\" 3 get-package-property"] {
             XCTAssertEqual(try interpret(source, returns: 2, machine: machine, client: client), [0, .max])
         }
@@ -473,7 +473,7 @@ final class DirectBootTests: XCTestCase {
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
         var handles = Set<UInt32>()
-        for _ in 0..<256 {
+        for _ in 0..<255 {
             let handle = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)[1]
             XCTAssertNotEqual(handle, 0)
             XCTAssertTrue(handles.insert(handle).inserted)
@@ -484,6 +484,75 @@ final class DirectBootTests: XCTestCase {
         let replacement = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)[1]
         XCTAssertNotEqual(replacement, 0)
         XCTAssertFalse(handles.contains(replacement))
+    }
+
+    func testChosenMemoryPropertySharesLiveInstanceAcrossInterfaces() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let property = try interpret("\" memory\" 2 get-package-property", returns: 4, machine: machine, client: client)
+        XCTAssertEqual(Array(property.prefix(3)), [0, 0, 4])
+        let handle = try machine.bus.read(property[3])
+        XCTAssertGreaterThanOrEqual(handle, 0x10000)
+        XCTAssertEqual(try service("instance-to-package", [handle], machine: machine, client: client), 3)
+        for (offset, byte) in (Array("memory".utf8) + [0]).enumerated() {
+            try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        XCTAssertEqual(try service("getproplen", [2, 0x4000], machine: machine, client: client), 4)
+        XCTAssertEqual(try service("getprop", [2, 0x4000, 0x5000, 4], machine: machine, client: client), 4)
+        XCTAssertEqual(try machine.bus.read(0x5000), handle)
+        XCTAssertEqual(try interpret("\" memory\" 2 get-package-property", returns: 4, machine: machine, client: client), property)
+        XCTAssertEqual(try interpret("\(handle) to my-self \" reg\" get-my-property", returns: 4,
+                                     machine: machine, client: client).prefix(3), [0, 0, 8])
+    }
+
+    func testDR2ChosenMemoryDiscoveryDoesNotInventMMU() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let source = ": GPP$ get-package-property 0= ; : D2NIP decode-int nip nip ; "
+            + "\" /chosen\" find-package if dup \" memory\" rot GPP$ if D2NIP swap \" mmu\" rot GPP$ if D2NIP else 0 then else 0 0 then else 0 0 then "
+            + "value mmu# value mem# mem# ihandle>phandle mmu#"
+        XCTAssertEqual(try interpret(source, returns: 3, machine: machine, client: client), [0, 0, 3])
+        XCTAssertEqual(try interpret("\" claim\" mem# $call-method", machine: machine, client: client), [UInt32(bitPattern: -21)])
+    }
+
+    func testClosingChosenMemoryClearsBothPropertyViews() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        for viaClient in [false, true] {
+            let machine = try machine()
+            let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+            let property = try interpret("\" memory\" 2 get-package-property", returns: 4, machine: machine, client: client)
+            let handle = try machine.bus.read(property[3])
+            let other = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)[1]
+            if viaClient {
+                for (offset, byte) in (Array("close".utf8) + [0]).enumerated() {
+                    try machine.bus.write(0x1100 + UInt32(offset), width: 1, value: UInt32(byte))
+                }
+                for (offset, cell) in [UInt32(0x1100), 1, 0, handle].enumerated() {
+                    try machine.bus.write(0x1000 + UInt32(offset * 4), value: cell)
+                }
+                machine.cpu.gpr[3] = 0x1000
+                client.handle(machine.cpu)
+                XCTAssertEqual(machine.cpu.gpr[3], 0)
+            } else {
+                XCTAssertEqual(try interpret("\(handle) close-dev", machine: machine, client: client), [0])
+            }
+            XCTAssertEqual(try service("instance-to-package", [handle], machine: machine, client: client), .max)
+            XCTAssertEqual(try service("instance-to-package", [other], machine: machine, client: client), 3)
+            XCTAssertEqual(try interpret("\" memory\" 2 get-package-property", returns: 2, machine: machine, client: client), [0, .max])
+            for (offset, byte) in (Array("memory".utf8) + [0]).enumerated() {
+                try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+            }
+            XCTAssertEqual(try service("getproplen", [2, 0x4000], machine: machine, client: client), .max)
+            XCTAssertEqual(try service("getprop", [2, 0x4000, 0x5000, 4], machine: machine, client: client), .max)
+            let replacement = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)[1]
+            XCTAssertGreaterThan(replacement, other)
+            XCTAssertEqual(try interpret("\" memory\" 2 get-package-property", returns: 2, machine: machine, client: client), [0, .max])
+        }
     }
 
     func testMalformedDeviceServiceCallsPreserveResultsAndInstances() throws {

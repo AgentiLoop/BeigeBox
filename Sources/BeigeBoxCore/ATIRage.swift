@@ -531,6 +531,18 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     public var displayHeight: Int { Int((registers[2] >> 16) & 0x7FF) + 1 }
     public var bitsPerPixel: Int { [0, 4, 8, 16, 16, 24, 32, 0][Int((generalControl >> 8) & 7)] }
 
+    /// Set the CRTC to `width` x `height` at `depth` bits a pixel, frame buffer at the
+    /// start of the aperture: what the firmware leaves programmed for its client
+    /// (OpenFirmwareClient.boot). Only the registers displayState() reads are set; this
+    /// is a mode for a client that inherits the display, not a timing simulation.
+    public func setFirmwareMode(width: Int, height: Int, depth: Int) {
+        let code: UInt32 = depth == 8 ? 2 : depth == 16 ? 3 : depth == 32 ? 6 : 2
+        registers[0] = (registers[0] & 0x0000_FFFF) | UInt32((width / 8) - 1) << 16
+        registers[0x08 / 4] = (registers[0x08 / 4] & 0x0000_FFFF) | UInt32(height - 1) << 16
+        registers[0x14 / 4] = UInt32(width * depth / 8 / 8) << 22
+        registers[0x1C / 4] = 0x0200_0000 | (code << 8)
+    }
+
     /// What the CRTC is showing, for a renderer that reads video memory itself
     /// (ATIRage+Display.swift). Returns nil when the CRTC is off or not set up.
     public func displayState() -> DisplayState? {

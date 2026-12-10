@@ -79,17 +79,24 @@ public final class OpenFirmwareClient {
     private var stringSlot = 0
     private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4, "/boot-disk": 5,
                                                   "/mac-io": 6, "/mac-io/escc": 7, "/mac-io/mesh": 8, "/mac-io/davbus": 9,
-                                                  "/mac-io/floppy": 10, "/mac-io/via-cuda": 11, "/mac-io/ide": 12]
+                                                  "/mac-io/floppy": 10, "/mac-io/via-cuda": 11, "/mac-io/ide": 12,
+                                                  "/ATY,mach64": 13]
     /// Each package's parent. Rhapsody's autoconf matches its driver config table
     /// against the names of the root's children (observed: it compares each entry's
     /// "Matching" value with "memory", "dbdma", ... at 0x15C4B4), so the mac-io devices
     /// are published as children of the root rather than of /mac-io.
     private let parents: [UInt32: UInt32] = [2: 1, 3: 1, 4: 1, 5: 1, 6: 1,
-                                             7: 6, 8: 6, 9: 6, 10: 6, 11: 6, 12: 6]
+                                             7: 6, 8: 6, 9: 6, 10: 6, 11: 6, 12: 6, 13: 1]
     /// Where this firmware puts the mac-io controller. A firmware assignment, not a
     /// measured board reset: `boot` programs the same value into Heathrow's BAR, and
     /// the /mac-io node publishes it as AAPL,address.
     public static let platformIOBase: UInt32 = 0xF300_0000
+    /// Where this firmware puts the display's 16 MiB memory aperture, and the mode it
+    /// leaves set: Rhapsody's IOOFFramebuffer draws into the frame buffer the firmware
+    /// published and does not program the CRTC itself.
+    public static let displayBase: UInt32 = 0x8100_0000
+    public static let displayRegisterBase: UInt32 = 0x8080_0000
+    public static let displayWidth = 640, displayHeight = 480, displayDepth = 8
     private var properties: [UInt32: [String: [UInt8]]] = [:]
     private var propertyAddresses: [UInt32: [String: UInt32]] = [:]
     private var instances: [UInt32: UInt32] = [:]
@@ -163,6 +170,14 @@ public final class OpenFirmwareClient {
             11: ["name": text("via-cuda"), "device_type": text("cuda"),
                  "reg": cell(0x1_6000) + cell(0x2000) + cell(0), "interrupts": cell(18), "AAPL,interrupts": cell(18),
                  "AAPL,address": cell(Self.platformIOBase + 0x1_6000)],
+            // The loader looks for this node by name when it loads a native display
+            // driver ("Looking for device ATY,mach64"), and the kernel matches its own
+            // framebuffer driver on device_type display.
+            13: ["name": text("ATY,mach64"), "device_type": text("display"),
+                 "AAPL,address": cell(Self.displayBase), "address": cell(Self.displayBase),
+                 "width": cell(UInt32(Self.displayWidth)), "height": cell(UInt32(Self.displayHeight)),
+                 "depth": cell(UInt32(Self.displayDepth)),
+                 "linebytes": cell(UInt32(Self.displayWidth * Self.displayDepth / 8))],
             12: ["name": text("ide"), "device_type": text("ide"),
                  // Two (offset, size) pairs, one per channel: a third, zero-sized pair
                  // made the kernel's bus reject the node ("couldn't get physical range").
@@ -327,6 +342,13 @@ public final class OpenFirmwareClient {
         // policy, not a measured board reset. Config space is little-endian.
         try machine.heathrow.write(offset: 0x10, width: 4, value: platformIOBase.byteSwapped)
         try machine.heathrow.write(offset: 4, width: 2, value: 0x0200)
+        // The display the firmware leaves running: aperture and register BARs, memory
+        // decode, and a CRTC mode matching the /display node's own properties. A real
+        // Open Firmware hands its client a display already showing something.
+        try machine.video.write(offset: 0x10, width: 4, value: displayBase.byteSwapped)
+        try machine.video.write(offset: 0x18, width: 4, value: displayRegisterBase.byteSwapped)
+        try machine.video.write(offset: 4, width: 2, value: 0x0200)
+        machine.video.setFirmwareMode(width: displayWidth, height: displayHeight, depth: displayDepth)
         let cpu = machine.cpu
         // The mapping Open Firmware leaves behind for its client: BAT0 identity-maps the
         // first 256 MiB of RAM, BAT1 the guarded 0xF0000000 I/O window. The client is still

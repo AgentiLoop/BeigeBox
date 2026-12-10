@@ -1464,3 +1464,56 @@ specification audit was performed this cycle.
 Parity registry `.agent/tabs/registry.json` was `{}` and no destination was
 supplied; assumed none configured and performed no mirroring. No tracked media
 or I860 source changes were made.
+
+## Cycle 30: trace the disk-label read (2026-12-10)
+
+Added diagnostics through the existing optional client logger, without changing
+stream selection or media contents (`81918b1`,
+`Sources/BeigeBoxCore/OpenFirmwareClient.swift:312–365`). Open reports stream base
+and extent; seek reports relative and absolute positions; read reports guest
+address, requested/actual byte counts and at most 16 leading bytes. Rejected
+operations and EOF are distinguished. Prefix formatting occurs only with a logger.
+
+Two regressions verify raw and partition-relative offsets across client/Forth
+calls, bounded prefixes, actual guest bytes, short reads, EOF and rejected
+operations that preserve position (`ea7245b`,
+`Tests/BeigeBoxCoreTests/DirectBootTests.swift:686–737`). Logs do not enter the guest
+console. Debug/release builds passed; full suite: **438 tests, 10 skipped, zero
+failures**. Existing compiler and dylib deployment-target warnings remain.
+
+Strict and survey release runs used the G3 ROM/DR2 CD, 256 MiB RAM, flat direct
+boot, JIT/Ethernet off, `-v`, 200,000 steps, a 60-second host timeout, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`. Both exited 0. The new evidence:
+
+- `/boot-disk` opens handle 0x10001 with base 0 and size 678,135,808 bytes.
+- All 13 observed reads return 512 actual bytes. The map reads use absolute
+  sectors 1 twice, then 2 through 11, into guest address 0x0FFEF924.
+- The final read seeks to **absolute byte 7,680 (raw sector 15)** and transfers
+  512 bytes to guest address 0x00F01800. Its logged 16-byte prefix is all zero.
+- A separate read-only Python comparison checked every logged prefix and count
+  against the source image for both runs. All 26 records matched. Reading raw
+  sector 15 directly confirmed that all 512 bytes are zero.
+- APM entry 10 is `Apple_Rhapsody_UFS`, starting at sector 296,388 with 1,028,096
+  blocks. Its relative sector 0 (absolute byte 151,750,656) starts with
+  `646C5633000121710000000052686170`; relative sector 15 (absolute byte
+  151,758,336) starts with `646C5633000485D30000000052686170`.
+
+This establishes that the final observed read is of the raw medium's zero-filled
+sector, not either of those partition-relative locations. It does not establish
+why the loader selected that address, nor prove all bytes of every guest transfer.
+The next step is to trace its partition-selection/base calculation before changing
+boot defaults or adding an offset; no speculative sector remapping was added.
+
+Both runs remain at **91,328 instructions**, print **bad disk label magic** then
+**?no dev**, and report zero MESH CDBs. Survey tolerates zero unmapped accesses.
+Client calls remain interpret x45, peer/child x5, open x2, exit x1 and one empty
+service. **OS boot, installation and running remain unverified.** This cycle
+improves measured I/O evidence, not boot progress; MMU/instance and other Forth
+requirements remain unresolved.
+
+Evidence: `/tmp/dr2-label-{build,tests,full-tests,release,strict,survey}.log` and the
+read-only image comparison's tool output. No external implementation or QEMU code
+was copied; no external specification audit was performed.
+Parity registry `.agent/tabs/registry.json` was `{}` and no destination was
+supplied; assumed none configured and performed no mirroring. No tracked media
+or I860 source changes were made.

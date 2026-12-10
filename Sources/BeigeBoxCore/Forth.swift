@@ -107,6 +107,14 @@ final class Forth {
         stack.append(x)
     }
 
+    /// IEEE 1275 interpret leaves no net change to stack depth, even when the
+    /// caller supplied too few result cells. Dictionary changes still persist.
+    func clientInterpret(_ source: String, arguments: [UInt32], results: Int) throws -> [UInt32] {
+        let saved = stack, savedReturn = returnStack
+        defer { stack = saved; returnStack = savedReturn }
+        return try interpret(source, arguments: arguments, results: results)
+    }
+
     /// Inputs and outputs are in client-interface order (top of stack first).
     /// Failure restores both stacks; successful definitions persist between calls.
     func interpret(_ source: String, arguments: [UInt32] = [], results: Int = 0,

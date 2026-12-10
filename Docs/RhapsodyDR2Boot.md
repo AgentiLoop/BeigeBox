@@ -1343,3 +1343,65 @@ read locally and decoded with Homebrew LLVM; no QEMU or other implementation cod
 was copied. No external specification audit was performed. `.agent/tabs/registry.json`
 was `{}` and no parity destination was supplied; assumed none configured and did
 not mirror. No tracked media or I860 source changes were made.
+
+## Cycle 28: sector-read Forth primitives (2026-12-10)
+
+Implemented original `um*`, `bounds`, and `erase` in
+`Sources/BeigeBoxCore/Forth.swift:230–250` (`496ae99`). Multiplication produces
+low then high 32-bit cells; bounds produces the wrapping end address then start.
+Erase validates the entire 32-bit address range before writing, accepts an empty
+range without a writer, and charges execution budget before each byte write.
+Provider errors propagate; completed memory writes are not rolled back.
+
+Eight primitive regressions cover arithmetic/result order, wrapping, exact erase
+bytes, empty ranges, address overflow, missing providers, underflow, provider
+faults, budget exhaustion and stack recovery
+(`Tests/BeigeBoxCoreTests/ForthSectorTests.swift:4–99`, `51ac86a`). Initial test
+expectations incorrectly used stack order instead of top-first client result
+order; corrected tests pass without changing the implementation.
+
+One direct-client regression executes the measured DR2 sector-read sequence using
+a real temporary medium, checks all 512 bytes at sector 4, then checks erased zeros
+at EOF with adjacent sentinels intact
+(`Tests/BeigeBoxCoreTests/DirectBootTests.swift:366–386`, `53ed30f`). Its spinner is
+explicitly a no-op fixture and its method wrapper drops method status just as the
+observed loader wrapper does. This tests disk I/O, not display animation or OS boot.
+A malformed insertion was fixed before the successful test build.
+
+Debug build, targeted tests, full suite and release build passed: **431 tests,
+10 skipped, zero failures**. Release output retains Sendable-pointer diagnostics
+and Homebrew dylib deployment-target warnings.
+
+Strict and survey release measurements used the G3 ROM and DR2 CD named at the top
+of this document, 256 MiB RAM, flat direct boot, JIT/Ethernet off, `-v`, 200,000
+steps, a 60-second host limit, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`. Both commands exited 0:
+
+- Both report **91,328 instructions**, versus cycle 27's 90,368.
+- Thirteen sector-sequence calls at 0x00509FB4 return catch-result zero: sector 1
+  twice, sectors 2 through 11, then sector 15 (0xF). This is newly successful Forth
+  execution; the wrapper discards read/seek status, so the log alone is not a
+  byte-for-byte verification of every actual-media transfer.
+- Client calls: interpret x45, child x5, peer x5, open x2, exit x1, and one empty
+  service name reported unimplemented.
+- The previous `erase` and `bounds` undefined-word failures are absent. A later
+  diagnostic now reaches **compile-only Forth word: do**. The two invalid-instance
+  failures and the `dev`, `spin`, `device-end` failures remain.
+- Both still print **`?no dev`** and report **zero MESH CDBs**. Survey reports
+  **zero tolerated unmapped accesses**. Host-backed Forth disk access is not MESH
+  controller execution.
+
+**Boot, installation and running remain unverified.** Next investigate the
+loader's post-partition-scan failure and sector-15 addressing, alongside the
+remaining MMU/instance and Forth gaps; a zero catch result is not kernel boot.
+
+Evidence: `/tmp/dr2-sector-build.log`,
+`/tmp/dr2-sector-primitives-tests-fixed.log`, `/tmp/dr2-sector-integration-fixed.log`,
+`/tmp/dr2-sector-full-tests.log`, `/tmp/dr2-sector-release.log`, and
+`/tmp/dr2-sector-{strict,survey}.log`.
+No QEMU implementation code was used. Both conversational claims of web glossary
+retrieval and all accompanying citation IDs were unsupported and are retracted;
+no external specification audit was performed this cycle.
+`.agent/tabs/registry.json` was `{}`; no parity destination was supplied. Assumed
+none configured and performed no mirroring. No tracked media or I860 source
+changes were made.

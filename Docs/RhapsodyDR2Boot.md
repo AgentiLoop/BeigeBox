@@ -681,3 +681,40 @@ Evidence: `/tmp/dr2-vocabulary-{build,regression,full-suite,release,survey,stric
 No parity destination was supplied or identified; assuming none configured, no
 mirror was performed. Cross-tab messaging was unavailable. No I860 source or
 media changes were made.
+
+## Cycle 14: pair drop (2026-12-10)
+
+Original implementation `8e86530` adds `2drop`, checking for two data-stack cells
+before removing them. No emulator source was copied. Five regression tests in
+`3895451` cover exact consumption, lower-cell and return-stack preservation,
+empty/single-cell underflow, compiled and client calls, temporary conditionals,
+and execution-token dispatch.
+
+Validation:
+
+- Debug and release builds passed.
+- Full suite: **342 tests, 10 skipped, zero failures**.
+- Homebrew dylib deployment-target warnings remain in build output.
+
+Real DR2 runs used the same ROM/CD as cycle 13, 256 MiB RAM, flat direct boot,
+JIT/Ethernet off, `-v`, 200,000 steps, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** request `0x0050AD4C` now reaches undefined `get-my-property` instead
+  of undefined `2drop`. This is further Forth processing, not successful boot.
+- Requests `0x0050A04C` and `0x00509F48` still fail with invalid instance handle;
+  both client opens return zero. Undefined `boot-command` and `setenv` remain.
+- Totals remain **34,176 retired instructions**, 92 interpret calls, four child,
+  four peer, two open, one exit, one empty-service call, and **zero MESH CDBs**.
+  Survey tolerates 103 writes at `0xFF80801C`; it is not faithful execution.
+- **Strict:** first interpret succeeds, then unmapped write32 at `0xFF80801C`
+  stops execution, unchanged.
+
+Kernel boot, installation, and a runnable system remain **unverified**. Remaining
+work includes instance-relative property access, valid device instances and
+production methods, boot services, and the strict-mode write blocker.
+
+Evidence: `/tmp/dr2-pair-drop-{build,full-suite,release,survey,strict}.log`.
+No parity destination was supplied or identified; assuming none configured, no
+mirror was performed. Cross-tab messaging was unavailable. No I860 source or
+media changes were made.

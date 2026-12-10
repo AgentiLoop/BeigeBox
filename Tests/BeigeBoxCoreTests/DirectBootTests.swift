@@ -143,6 +143,88 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(cpu.gpr[3], UInt32(bitPattern: -1))
         XCTAssertEqual(client.unimplemented["getprop"], 1)
     }
+    private func interpret(_ source: String, arguments: [UInt32] = [], returns: Int = 1,
+                           machine: Machine, client: OpenFirmwareClient) throws -> [UInt32] {
+        let array: UInt32 = 0x1000, name: UInt32 = 0x1100, text: UInt32 = 0x2000
+        for (address, string) in [(name, "interpret"), (text, source)] {
+            for (k, byte) in (Array(string.utf8) + [0]).enumerated() {
+                try machine.bus.write(address + UInt32(k), width: 1, value: UInt32(byte))
+            }
+        }
+        let inputs = [text] + arguments
+        let cells = [name, UInt32(inputs.count), UInt32(returns)] + inputs
+            + [UInt32](repeating: 0xDEAD_BEEF, count: returns)
+        for (k, value) in cells.enumerated() {
+            try machine.bus.write(array + UInt32(k * 4), value: value)
+        }
+        machine.cpu.gpr[3] = array
+        machine.cpu.lr = 0x3000
+        machine.cpu.pc = client.handlerAddress
+        try machine.run(1)
+        XCTAssertEqual(machine.cpu.pc, 0x3000)
+        XCTAssertEqual(machine.cpu.gpr[3], 0)
+        return try (0..<returns).map {
+            try machine.bus.read(array + UInt32((3 + inputs.count + $0) * 4))
+        }
+    }
+
+    func testInterpretPersistsDefinitionsAndOrdersResults() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        XCTAssertEqual(try interpret("value gKeyMap", arguments: [0x5374C4], machine: machine, client: client), [0])
+        XCTAssertEqual(try interpret("gKeyMap", returns: 2, machine: machine, client: client), [0, 0x5374C4])
+        XCTAssertEqual(try interpret("- 99", arguments: [3, 10], returns: 3, machine: machine, client: client), [0, 99, 7])
+        let source = "5 \\ ignored" + String(repeating: " padding", count: 50) + "\n7 +"
+        XCTAssertEqual(try interpret(source, returns: 2, machine: machine, client: client), [0, 12])
+        XCTAssertEqual(client.interpreted.last, source)
+        XCTAssertNil(client.unimplemented["interpret"])
+    }
+
+    func testInterpretCatchAndStackIsolation() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        XCTAssertEqual(try interpret("42 99 >r", machine: machine, client: client), [0])
+        XCTAssertEqual(try interpret("drop", machine: machine, client: client), [UInt32(bitPattern: -4)])
+        XCTAssertEqual(try interpret("r>", machine: machine, client: client), [UInt32(bitPattern: -4)])
+        XCTAssertEqual(try interpret("-77 throw", machine: machine, client: client), [UInt32(bitPattern: -77)])
+        XCTAssertEqual(try interpret("not-a-word", machine: machine, client: client), [UInt32(bitPattern: -13)])
+        XCTAssertEqual(try interpret("h# ffffffff @", machine: machine, client: client), [UInt32(bitPattern: -9)])
+        XCTAssertEqual(try interpret("8", returns: 2, machine: machine, client: client), [0, 8])
+    }
+
+    func testClientRejectsMalformedArraysAndUnterminatedSource() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        _ = try interpret("", machine: machine, client: client)
+        let array: UInt32 = 0x1000
+        for (arguments, returns) in [(UInt32.max, UInt32(1)), (1, UInt32.max), (0, 1), (1, 0)] {
+            try machine.bus.write(array + 4, value: arguments)
+            try machine.bus.write(array + 8, value: returns)
+            machine.cpu.gpr[3] = array
+            client.handle(machine.cpu)
+            XCTAssertEqual(machine.cpu.gpr[3], .max)
+        }
+        let last = UInt32(machine.bus.ramSize - 4)
+        try machine.bus.write(last, value: 0x1100)
+        machine.cpu.gpr[3] = last
+        client.handle(machine.cpu)
+        XCTAssertEqual(machine.cpu.gpr[3], .max)
+        try machine.bus.write(array + 4, value: 1)
+        try machine.bus.write(array + 8, value: 1)
+        try machine.bus.write(array + 12, value: last)
+        try machine.bus.write(last, value: 0x41414141)
+        machine.cpu.gpr[3] = array
+        client.handle(machine.cpu)
+        XCTAssertEqual(machine.cpu.gpr[3], .max)
+    }
+
+
 
     /// The real Rhapsody DR2 CD, when it is in the working copy: the figures
     /// docs/RhapsodyDR2Boot.md was written from.

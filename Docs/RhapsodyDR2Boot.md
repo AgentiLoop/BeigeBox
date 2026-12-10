@@ -1834,3 +1834,50 @@ specification verification was performed and no tracked media was changed.
 The parity registry was `{}`; assumed no destinations configured and performed
 no mirroring.
 
+## Cycle 36: isolate unsupported-machine panic before recursion (2026-12-10)
+
+The bounded dispatch-initialization regression now stops after the second
+entry into 0x123B78, before recursive stack corruption. Commits: `1ffb9c5`,
+`5e306d8`, `c442f66`, `048c9e1`;
+`Tests/BeigeBoxCoreTests/DR2KernelTraceTests.swift:7–106`.
+It uses the same zero-ROM, 256 MiB fixture and test-only identity BATs;
+production mappings and guest media are unchanged.
+
+At kernel entry, selector 0x23EC28 is already zero and dispatch word
+0x1E02EC already contains 0x123B78. Per-step reads observe no changes to
+either word from entry through the first recursive call. Exactly two watched
+D-form accesses occur in that interval. This does not establish the intended
+dispatch initialization contract.
+
+Before recursion, observed property queries are `compatible`, then `model`.
+The comparison routine at 0x6974 receives a zero input pointer for each of
+these names, in order: `AAPL,6100`, `AAPL,7100`, `AAPL,8100`, `AAPL,7300`,
+`AAPL,7500`, `AAPL,8500`, `AAPL,9500`, `AAPL,9700`, `AAPL,Gossamer`,
+`AAPL,PowerBook1998`, `AAPL,e407`, `AAPL,3400-2400`, `AAPL,3500`.
+Observed return PCs span 0x1A92F0–0x1A9470. The regression asserts the
+complete name sequence and zero comparison inputs.
+
+At 0x1A9488, r3 points to `Unsupported machine\n`. The later call at
+0x91B5C supplies `panic: Unsupported machine\n`. Both strings, including
+their trailing newline, are asserted. Thus the recursive output path follows
+an unsupported-machine panic in this diagnostic execution; it is not evidence
+of a missing original CPU opcode. The bounded trace stops at **42773645
+retired instructions**, with no CPU exception.
+
+Debug and release builds pass. Full suite with BEIGEBOX_DR2_TRACE_IMAGE:
+**448 tests, 10 skipped, zero failures**. During development, the panic
+expectation initially omitted its newline, and throwing reads inside a
+short-circuit expression failed compilation. Both were corrected before the
+successful full run and final regression commit.
+
+Evidence: `/tmp/dr2-dispatch-{models,state,state-fixed,build,release,
+full-tests}.log`. No external specification verification or implementation
+copying was performed. No production mapping change or media patch was made.
+No parity destinations were supplied; no mirroring was performed.
+
+Next investigate a justified platform identity, including the observed
+`AAPL,Gossamer` comparison, without assuming that a matching name establishes
+hardware compatibility. Separately establish the firmware mapping contract
+for the original production ISI at 0x12373C. Kernel initialization, OS boot,
+installation and running remain unverified.
+

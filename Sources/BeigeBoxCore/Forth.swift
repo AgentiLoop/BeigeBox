@@ -304,10 +304,25 @@ final class Forth {
                 if byte != 34 { try append(byte); continue }
                 if !hexSequences || index == bytes.count { return output }
                 if bytes[index] <= 32 { index += 1; return output }
-                guard bytes[index] == 40 else {
-                    throw Fault(code: -16, description: "invalid Forth string delimiter")
+                let escape = bytes[index]; index += 1
+                if escape != 40 {
+                    switch escape {
+                    case 110: try append(13); try append(10)
+                    case 114: try append(13)
+                    case 116: try append(9)
+                    case 102: try append(12)
+                    case 108: try append(10)
+                    case 98: try append(8)
+                    case 33: try append(7)
+                    case 94:
+                        guard index < bytes.count else {
+                            throw Fault(code: -16, description: "missing Forth control character")
+                        }
+                        try append(bytes[index] & 31); index += 1
+                    default: try append(escape)
+                    }
+                    continue
                 }
-                index += 1
                 while index < bytes.count && bytes[index] != 41 {
                     guard let high = hex(bytes[index]) else { index += 1; continue }
                     index += 1

@@ -406,6 +406,72 @@ final class DirectBootTests: XCTestCase {
         return try machine.bus.read(0x1000 + UInt32((3 + args.count) * 4))
     }
 
+    private func release(_ address: UInt32, _ size: UInt32, machine: Machine,
+                         client: OpenFirmwareClient, status: UInt32 = 0) throws {
+        for (offset, byte) in (Array("release".utf8) + [0]).enumerated() {
+            try machine.bus.write(0x1100 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        for (offset, cell) in [UInt32(0x1100), 2, 0, address, size, 0xDEAD_BEEF].enumerated() {
+            try machine.bus.write(0x1000 + UInt32(offset * 4), value: cell)
+        }
+        machine.cpu.gpr[3] = 0x1000
+        client.handle(machine.cpu)
+        XCTAssertEqual(machine.cpu.gpr[3], status)
+        XCTAssertEqual(try machine.bus.read(0x1014), 0xDEAD_BEEF)
+    }
+
+    func testClientClaimsProtectLoadedImagesAndFirmware() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        for mode: OpenFirmwareClient.Mode in [.flat, .machO] {
+            let machine = try machine()
+            let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: mode)
+            let reservedSize: UInt32 = mode == .flat ? UInt32(Self.bootSize) : 0x1000
+            let firmware = UInt32(machine.bus.ramSize - 0x10_0000)
+            for address in [Self.load, Self.load + reservedSize - 1, firmware, client.stackPointer, client.handlerAddress] {
+                XCTAssertEqual(try service("claim", [address, 1, 0], machine: machine, client: client), .max)
+                try release(address, 1, machine: machine, client: client, status: .max)
+            }
+            XCTAssertEqual(try service("claim", [Self.load + reservedSize, 1, 0], machine: machine, client: client), Self.load + reservedSize)
+            let aligned = try service("claim", [.max, 17, 3], machine: machine, client: client)
+            XCTAssertEqual(aligned, (firmware - 17) & ~3)
+            XCTAssertEqual(try machine.bus.read(Self.load), 0xFEED_FACE)
+        }
+    }
+
+    func testClientReleaseMakesOnlyOwnedMemoryReusable() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        XCTAssertEqual(try service("claim", [0x8000, 0x1000, 0], machine: machine, client: client), 0x8000)
+        try release(0x8400, 0x400, machine: machine, client: client)
+        XCTAssertEqual(try service("claim", [0x8400, 0x400, 0], machine: machine, client: client), 0x8400)
+        XCTAssertEqual(try service("claim", [0x8000, 1, 0], machine: machine, client: client), .max)
+        try release(0x8000, 0x1000, machine: machine, client: client, status: .max)
+        for address: UInt32 in [0x8000, 0x8400] {
+            try release(address, 0x400, machine: machine, client: client)
+        }
+        try release(0x8800, 0x800, machine: machine, client: client)
+        XCTAssertEqual(try service("claim", [0x8000, 0x1000, 0], machine: machine, client: client), 0x8000)
+    }
+
+    func testMalformedClientMemoryCallsDoNotAllocateOrRelease() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        for args: [UInt32] in [[], [0x8000], [0x8000, 16], [0x8000, 16, 0, 0]] {
+            XCTAssertEqual(try service("claim", args, machine: machine, client: client, status: .max), 0xDEAD_BEEF)
+        }
+        XCTAssertEqual(try service("claim", [0x8000, 16, 0], machine: machine, client: client), 0x8000)
+        XCTAssertEqual(try service("release", [0x8000, 16], machine: machine, client: client, status: .max), 0xDEAD_BEEF)
+        XCTAssertEqual(try service("claim", [0x8000, 16, 0], machine: machine, client: client), .max)
+        for args: [UInt32] in [[.max, 2, 0], [0, 0, 0], [0, .max, 1]] {
+            XCTAssertEqual(try service("claim", args, machine: machine, client: client), .max)
+        }
+    }
+
     func testPackageTreeTraversalAndSharedForthHandles() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }

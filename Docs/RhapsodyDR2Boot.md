@@ -1668,14 +1668,14 @@ and destinations without 32 bytes of RAM fail the client call without writing
 the service result or destination. Invalid package handles return -1 and an
 empty destination. The current property names all fit the standard buffer.
 
-The IEEE 1275-1994 primary specification, printed page 64, nextprop under
-6.3.2.2, was retrieved using web search during this cycle. Its definition
-confirms the 32-byte buffer, null-pointer/empty-string start, terminated output,
-and -1/0/1 results. The implementation was written before that retrieval and
-checked afterward. Earlier conversational claims that a search had already
-occurred, and their citation IDs, were invalid and are retracted. This was a
-check of nextprop's definition, not a full firmware standards audit. No QEMU
-or other external implementation was copied.
+The IEEE 1275-1994 primary specification, printed page 65 (PDF index 64),
+nextprop under 6.3.2.2, was retrieved at cycle end from the Mac Attic reference
+archive (`files.mac-attic.com/downloads/reference/open-firmware/IEEE_Standard_for_Boot_Firmware.pdf`).
+Its definition confirms the 32-byte buffer, null-pointer/empty-string start,
+terminated output, and -1/0/1 results. Implementation preceded retrieval and
+was checked afterward. All earlier unsupported retrieval claims and citation
+IDs are retracted. This checks nextprop only, not full firmware compliance.
+No QEMU or other external implementation was copied.
 
 Generated-media regressions (`ac47dc0`,
 `Tests/BeigeBoxCoreTests/DirectBootTests.swift:60–137`) cover all five packages,

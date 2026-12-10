@@ -68,6 +68,9 @@ public final class OpenFirmwareClient {
     /// The next address `claim` hands out when it is asked to choose one: downwards from the
     /// stack, which is itself below the handler.
     private var claimNext: UInt32
+    private let stringBase: UInt32
+    private var stringNext: UInt32
+    private var stringSlot = 0
 
     private init(machine: Machine, handlerAddress: UInt32, stackPointer: UInt32,
                  argumentsAddress: UInt32, arguments: String) {
@@ -76,7 +79,9 @@ public final class OpenFirmwareClient {
         self.stackPointer = stackPointer
         self.argumentsAddress = argumentsAddress
         self.arguments = arguments
-        claimNext = stackPointer & ~0xFFF
+        stringBase = UInt32(machine.bus.ramSize - 0x10_0000)
+        stringNext = stringBase + 0x2_0000
+        claimNext = stringBase
         forth.read = { [unowned machine] address, width in
             guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize) else {
                 throw Forth.Fault(code: -9, description: "Forth read outside RAM")
@@ -88,6 +93,27 @@ public final class OpenFirmwareClient {
                 throw Forth.Fault(code: -9, description: "Forth write outside RAM")
             }
             try machine.bus.write(address, width: width, value: value)
+        }
+        forth.storeString = { [unowned self] bytes, persistent in
+            guard bytes.count <= 65536 else {
+                throw Forth.Fault(code: -18, description: "Forth string too long")
+            }
+            let address: UInt32
+            if persistent {
+                let size = UInt32(max(1, bytes.count))
+                guard UInt64(self.stringNext) + UInt64(size) <= UInt64(self.stackPointer - 0x1_0000) else {
+                    throw Forth.Fault(code: -8, description: "Forth string dictionary full")
+                }
+                address = self.stringNext
+                self.stringNext += size
+            } else {
+                address = self.stringBase + UInt32(self.stringSlot * 65536)
+                self.stringSlot ^= 1
+            }
+            for (offset, byte) in bytes.enumerated() {
+                self.machine.bus.ramPointer[Int(address) + offset] = byte
+            }
+            return address
         }
     }
 
@@ -124,7 +150,7 @@ public final class OpenFirmwareClient {
         let image = MachOImage(code)
         switch mode {
         case .flat:
-            guard Int(partition.bootLoad) + code.count <= ramSize else {
+            guard UInt64(partition.bootLoad) + UInt64(code.count) <= UInt64(client.stringBase) else {
                 throw EmulationError.configuration("Boot code does not fit in RAM at \(hex(partition.bootLoad))")
             }
             code.withUnsafeBytes { memcpy(ram + Int(partition.bootLoad), $0.baseAddress!, code.count) }
@@ -134,7 +160,7 @@ public final class OpenFirmwareClient {
                 throw EmulationError.configuration("p\(partition.index)'s boot code is not a PowerPC Mach-O executable")
             }
             for segment in image.segments where segment.size > 0 {
-                guard Int(segment.address) + Int(segment.size) <= ramSize else {
+                guard UInt64(segment.address) + UInt64(segment.size) <= UInt64(client.stringBase) else {
                     throw EmulationError.configuration("Segment \(segment.name) does not fit in RAM at \(hex(segment.address))")
                 }
                 memset(ram + Int(segment.address), 0, Int(segment.size))
@@ -216,10 +242,15 @@ public final class OpenFirmwareClient {
             let size = args.count > 1 ? args[1] : 0
             if args.count > 2 && args[2] != 0 {
                 let alignment = max(args[2], 4)
-                claimNext = (claimNext &- size) & ~(alignment &- 1)
-                results = [claimNext]
+                if size > claimNext || alignment & (alignment - 1) != 0 {
+                    results = [.max]
+                } else {
+                    claimNext = (claimNext - size) & ~(alignment - 1)
+                    results = [claimNext]
+                }
             } else {
-                results = [args.first ?? 0]
+                let address = args.first ?? 0
+                results = UInt64(address) + UInt64(size) <= UInt64(stringBase) ? [address] : [.max]
             }
             log?("claim \(hex(args.first ?? 0)) size \(hex(size)) align \(hex(args.count > 2 ? args[2] : 0)) -> \(hex(results[0]))")
         case "release":

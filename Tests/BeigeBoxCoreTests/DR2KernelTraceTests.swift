@@ -4,6 +4,54 @@ import XCTest
 
 /// Read-only comparison of DR2's empty-name and filesystem-name paths on local media.
 final class DR2KernelTraceTests: XCTestCase {
+    /// The whole boot on the production path: the firmware's tree and mapping, the
+    /// kernel's own drivers, the ATAPI CD on IDE channel 0, the UFS root mounted from
+    /// it and user processes running. Not a finished installation: the console is
+    /// still blank (see Docs/RhapsodyDR2Boot.md).
+    func testLocalKernelMountsCDRootAndRunsUserland() throws {
+        guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
+            throw XCTSkip("Requires a local DR2 CD image")
+        }
+        let url = URL(fileURLWithPath: path)
+        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 256 << 20)
+        try machine.attach(.cdrom, image: url, channel: 0)
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat,
+                                                      arguments: "rd=cdrom")
+        let cpu = machine.cpu
+        var vectors: [UInt32: Int] = [:]
+        cpu.exceptionHook = { vector, _, _ in vectors[vector, default: 0] += 1 }
+        let banner = Array("MACH microkernel is booting on a Power Macintosh Gossamer class machine".utf8)
+        func kernelLog() -> String? {
+            guard let start = machine.bus.ram.firstRange(of: banner)?.lowerBound else { return nil }
+            let text = machine.bus.ram[start..<min(start + 8192, machine.bus.ramSize)].prefix { $0 != 0 }
+            return String(decoding: text, as: UTF8.self)
+        }
+        var log: String?
+        for _ in 0..<300 {
+            if client.exited { break }
+            try machine.run(10_000_000)
+            if let text = kernelLog(), text.contains("root on sd0") { log = text; break }
+        }
+        let text = try XCTUnwrap(log, "The kernel did not reach its root device")
+        XCTAssertFalse(client.exited)
+        XCTAssertTrue(text.contains("hc0: ATAPI device 0 detected.\n"))
+        XCTAssertTrue(text.contains("sd0: Device Block Size: 2048 bytes\n"))
+        XCTAssertTrue(text.contains("sd0: Device Capacity:   646 MB\n"))
+        XCTAssertTrue(text.contains("sd0: Disk Label:        RhapsodyDR2\n"))
+        XCTAssertTrue(text.contains("root on sd0\n"))
+        XCTAssertFalse(text.contains("cannot mount root"))
+        XCTAssertFalse(text.contains("No CD-ROM drive found"))
+        // Keep running: the mounted root has to carry user processes, which show up as
+        // system calls and as page faults from their own address spaces.
+        for _ in 0..<200 where vectors[0xC00, default: 0] < 10_000 { try machine.run(10_000_000) }
+        XCTAssertGreaterThan(vectors[0xC00, default: 0], 10_000)
+        XCTAssertGreaterThan(vectors[0x300, default: 0], 1_000)
+        XCTAssertGreaterThan(machine.heathrow.ide[0].commandCounts[0xA0, default: 0], 100)
+        XCTAssertTrue(machine.heathrow.unmodeledAccesses.keys.sorted().allSatisfy { $0 == 0x13000 })
+        print("DR2 boot: syscalls \(vectors[0xC00, default: 0]) dsi \(vectors[0x300, default: 0]) " +
+              "packets \(machine.heathrow.ide[0].commandCounts[0xA0, default: 0]) retired \(cpu.retired)\n\(text)")
+    }
+
     /// The production path, with no test counterfactual: the firmware's own device tree,
     /// BAT mapping and cache state carry DR2's kernel from the loader's handoff into its
     /// own initialization. Reaching the kernel log is not a booted OS: it has no root
@@ -73,11 +121,11 @@ final class DR2KernelTraceTests: XCTestCase {
         }
         let console = String(decoding: client.consoleOutput, as: UTF8.self)
         XCTAssertTrue(handoff, "Loader handoff message not reached within 200 million steps")
-        XCTAssertTrue(console.contains("DeviceTree base=0x0029B1FC, length=2696 bytes"))
+        XCTAssertTrue(console.contains("DeviceTree base=0x0029B1FC, length=2732 bytes"))
         XCTAssertFalse(console.contains("Device Tree too big!"))
         XCTAssertFalse(console.contains("LoaderLongJmp"))
-        XCTAssertEqual(client.calls["nextprop"], 72)
-        XCTAssertEqual(client.calls["getprop"], 59)
+        XCTAssertEqual(client.calls["nextprop"], 73)
+        XCTAssertEqual(client.calls["getprop"], 60)
         XCTAssertNil(client.unimplemented["nextprop"])
         // The message alone does not establish execution at the kernel entry.
         print("DR2 tree retired=\(machine.cpu.retired) pc=\(String(machine.cpu.pc, radix: 16)) firstException=\(String(describing: firstException))")

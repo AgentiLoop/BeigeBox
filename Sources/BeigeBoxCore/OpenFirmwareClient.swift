@@ -78,15 +78,15 @@ public final class OpenFirmwareClient {
     private var stringNext: UInt32
     private var stringSlot = 0
     private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4, "/boot-disk": 5,
-                                                  "/mac-io": 6, "/mac-io/escc": 7, "/mac-io/mesh": 8, "/mac-io/davbus": 9,
+                                                  "/display": 6, "/mac-io/escc": 7, "/mac-io/mesh": 8, "/mac-io/davbus": 9,
                                                   "/mac-io/floppy": 10, "/mac-io/via-cuda": 11, "/mac-io/ide": 12,
-                                                  "/ATY,mach64": 13]
+                                                  "/mac-io": 13]
     /// Each package's parent. Rhapsody's autoconf matches its driver config table
     /// against the names of the root's children (observed: it compares each entry's
     /// "Matching" value with "memory", "dbdma", ... at 0x15C4B4), so the mac-io devices
     /// are published as children of the root rather than of /mac-io.
     private let parents: [UInt32: UInt32] = [2: 1, 3: 1, 4: 1, 5: 1, 6: 1,
-                                             7: 6, 8: 6, 9: 6, 10: 6, 11: 6, 12: 6, 13: 1]
+                                             7: 13, 8: 13, 9: 13, 10: 13, 11: 13, 12: 13, 13: 1]
     /// Where this firmware puts the mac-io controller. A firmware assignment, not a
     /// measured board reset: `boot` programs the same value into Heathrow's BAR, and
     /// the /mac-io node publishes it as AAPL,address.
@@ -146,7 +146,7 @@ public final class OpenFirmwareClient {
             // dbdma node's AAPL,address, then each controller's own offset from its reg,
             // and adds the two. The offsets are this machine's modeled Heathrow decodes;
             // the base is the firmware assignment `boot` writes to Heathrow's BAR.
-            6: ["name": text("pci106b,7"), "device_type": text("dbdma"),
+            13: ["name": text("pci106b,7"), "device_type": text("dbdma"),
                 "ranges": cell(0) + cell(Self.platformIOBase) + cell(0x8_0000),
                 "#address-cells": cell(1), "#size-cells": cell(1),
                 "AAPL,address": cell(Self.platformIOBase),
@@ -173,7 +173,7 @@ public final class OpenFirmwareClient {
             // The loader looks for this node by name when it loads a native display
             // driver ("Looking for device ATY,mach64"), and the kernel matches its own
             // framebuffer driver on device_type display.
-            13: ["name": text("ATY,mach64"), "device_type": text("display"),
+            6: ["name": text("display"), "device_type": text("display"),
                  "AAPL,address": cell(Self.displayBase), "address": cell(Self.displayBase),
                  "width": cell(UInt32(Self.displayWidth)), "height": cell(UInt32(Self.displayHeight)),
                  "depth": cell(UInt32(Self.displayDepth)),
@@ -188,6 +188,9 @@ public final class OpenFirmwareClient {
         ]
         chosenMemory = openDevice("/memory")
         properties[2]?["memory"] = cell(chosenMemory)
+        // IEEE 1275-1994 3.5: /chosen's stdout is the console's open instance. It is how
+        // an OS finds the display the firmware was using, so it points at /display.
+        properties[2]?["stdout"] = cell(openDevice("/display"))
         forth.milliseconds = { [unowned self] in self.milliseconds }
         forth.delayMilliseconds = { [unowned machine] duration in
             let perMillisecond = UInt64(max(1, machine.cuda.instructionsPerSecond / 1000))

@@ -63,19 +63,19 @@ final class DirectBootTests: XCTestCase {
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
         let expected = [1: ["#address-cells", "#size-cells", "compatible", "model", "name"],
-                        2: ["bootargs", "machargs", "memory", "name"],
+                        2: ["bootargs", "machargs", "memory", "name", "stdout"],
                         3: ["device_type", "name", "reg"],
                         4: ["model", "name"], 5: ["device_type", "name"],
-                        6: ["#address-cells", "#size-cells", "AAPL,address", "device_type", "name",
-                            "ranges", "reg"],
+                        6: ["AAPL,address", "address", "depth", "device_type", "height", "linebytes",
+                            "name", "width"],
                         7: ["AAPL,address", "device_type", "name"],
                         8: ["AAPL,address", "AAPL,interrupts", "interrupts", "name", "reg"],
                         9: ["AAPL,address", "device_type", "name", "reg"],
                         10: ["AAPL,address", "AAPL,connector", "name", "reg"],
                         11: ["AAPL,address", "AAPL,interrupts", "device_type", "interrupts", "name", "reg"],
                         12: ["AAPL,address", "AAPL,interrupts", "device_type", "interrupts", "name", "reg"],
-                        13: ["AAPL,address", "address", "depth", "device_type", "height", "linebytes",
-                             "name", "width"]]
+                        13: ["#address-cells", "#size-cells", "AAPL,address", "device_type", "name",
+                             "ranges", "reg"]]
         for handle in 1...13 {
             try machine.bus.write(0x4000, value: 0)
             for name in expected[handle]! {
@@ -752,17 +752,18 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try service("child", [1], machine: machine, client: client), 2)
         // /mac-io (6) is the root's last child and the parent of the mac-io devices (7...12).
         for handle: UInt32 in 2...13 {
-            let parent: UInt32 = handle <= 6 || handle == 13 ? 1 : 6
+            let parent: UInt32 = handle <= 6 || handle == 13 ? 1 : 13
             let last: UInt32 = handle <= 6 ? 13 : 12
             XCTAssertEqual(try service("parent", [handle], machine: machine, client: client), parent)
-            XCTAssertEqual(try service("child", [handle], machine: machine, client: client), handle == 6 ? 7 : 0)
+            XCTAssertEqual(try service("child", [handle], machine: machine, client: client), handle == 13 ? 7 : 0)
             let peer: UInt32 = handle == 6 ? 13 : handle == 13 ? 0 : handle == last ? 0 : handle + 1
+            _ = last
             XCTAssertEqual(try service("peer", [handle], machine: machine, client: client), peer)
         }
         for (path, handle) in [("/", UInt32(1)), ("/chosen", 2), ("/memory", 3), ("/openprom", 4), ("/boot-disk", 5),
-                               ("/mac-io", 6), ("/mac-io/escc", 7), ("/mac-io/mesh", 8), ("/mac-io/davbus", 9),
+                               ("/mac-io/escc", 7), ("/mac-io/mesh", 8), ("/mac-io/davbus", 9),
                                ("/mac-io/floppy", 10), ("/mac-io/via-cuda", 11), ("/mac-io/ide", 12),
-                               ("/ATY,mach64", 13)] {
+                               ("/display", 6), ("/mac-io", 13)] {
             for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
                 try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
             }

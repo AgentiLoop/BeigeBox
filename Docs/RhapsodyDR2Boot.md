@@ -2080,3 +2080,44 @@ The original kernel-entry mapping fault remains unresolved; OS boot,
 installation and running remain unverified. No external implementation was
 copied or external specification verification performed. Registry `{}` supplies
 no parity destinations; assumed none configured and performed no mirroring.
+
+## Cycle 41: DBDMA register offset and base addition (2026-12-10)
+
+Commit `29d2f08` adds two local-media regressions supplying a test-only DBDMA
+`reg` payload with distinct big-endian cells **0x12000, 0x23000, 0x34000**.
+One uses `AAPL,address`; the other uses the `assigned-addresses` fallback.
+These remain diagnostic sentinel values, not proposed hardware configuration.
+
+The successful `reg` lookup at **0x1A86D8** supplies a pointer and 12-byte
+length; the test verifies every returned byte
+(`Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift:178–191`). The trace
+loads the first cell at **0x1A86E4** (instruction **0x80690000**) and returns
+**0x12000** in r3 at **0x1A8088**. The caller adds the selected I/O base at
+**0x1A808C** and stores the sum at **0x25AA8C**. Assertions cover the returned
+offset, combined register value, and stored word (lines 158–165,273–284):
+
+- `AAPL,address`: **0x12340000 + 0x12000 = 0x12352000**.
+- `assigned-addresses`: **0x34560000 + 0x12000 = 0x34572000**.
+
+Both cases bypass the missing-DMA-offset panic and reach
+**device_type=escc** at **0x1A875C**, where they stop before executing the
+search. No CPU exception, captured panic or recursive console-dispatch entry
+occurs (lines 256–260,283,295–296). This establishes cell consumption and
+base-relative arithmetic for this payload, not a complete `reg` schema,
+valid MMIO mapping, or functional DMA. The previous missing-reg panic remains
+covered by its control case.
+
+Debug/release builds pass. All eight platform-identity tests pass; full
+local-media suite: **456 tests, 10 skipped, zero failures**. Logs:
+`/tmp/dr2-cycle41-trace.log`, `/tmp/dr2-cycle41-regressions.log`,
+`/tmp/dr2-cycle41-final-build.log`, `/tmp/dr2-cycle41-release.log`, and
+`/tmp/dr2-cycle41-full-tests.log`. The release build's host gettext
+ deployment-target warning remains nonfatal.
+
+Next follow the ESCC lookup and establish real hardware addresses before
+choosing production device-tree properties. Production firmware, mappings and
+guest media were not changed. The original kernel-entry mapping fault remains
+unresolved; OS boot, installation and running remain unverified. No external
+implementation was copied or external specification verification performed.
+Registry `{}` supplied no parity destinations; assumed none configured, so
+no mirroring was performed.

@@ -225,6 +225,8 @@ final class Forth {
             while let token = try parser.next() {
                 try tick()
                 switch token.lowercased() {
+                case "if": try executeBody(compile(parser, temporary: true))
+                case "else", "then": throw Fault(code: -22, description: "unbalanced Forth control structure")
                 case ":":
                     let name = try parser.required()
                     let body = try compile(parser)
@@ -334,23 +336,7 @@ final class Forth {
                 if let target { try execute(.call(target)) }
                 else { try emit(Array("Uninitialized defer word\r\n".utf8)) }
             case .body(let body):
-                var pc = 0
-                var locals: [UInt32] = []
-                while pc < body.count {
-                    try tick()
-                    let op = body[pc]; pc += 1
-                    switch op {
-                    case .branch(let target): pc = target
-                    case .branchZero(let target): if try pop() == 0 { pc = target }
-                    case .locals(let inputs, let total):
-                        guard stack.count >= inputs else { throw underflow() }
-                        locals = Array(repeating: 0, count: total)
-                        for index in (0..<inputs).reversed() { locals[index] = try pop() }
-                    case .local(let index): try push(locals[index])
-                    case .assignLocal(let index): locals[index] = try pop()
-                    default: try execute(op)
-                    }
-                }
+                try executeBody(body)
             }
         case .branch, .branchZero: throw Fault(code: -22, description: "branch outside definition")
         case .locals, .local, .assignLocal:
@@ -358,9 +344,29 @@ final class Forth {
         }
     }
 
-    private func compile(_ parser: Parser) throws -> [Instruction] {
-        var code: [Instruction] = []
-        var controls: [(String, Int)] = []
+    private func executeBody(_ body: [Instruction]) throws {
+        var pc = 0
+        var locals: [UInt32] = []
+        while pc < body.count {
+            try tick()
+            let op = body[pc]; pc += 1
+            switch op {
+            case .branch(let target): pc = target
+            case .branchZero(let target): if try pop() == 0 { pc = target }
+            case .locals(let inputs, let total):
+                guard stack.count >= inputs else { throw underflow() }
+                locals = Array(repeating: 0, count: total)
+                for index in (0..<inputs).reversed() { locals[index] = try pop() }
+            case .local(let index): try push(locals[index])
+            case .assignLocal(let index): locals[index] = try pop()
+            default: try execute(op)
+            }
+        }
+    }
+
+    private func compile(_ parser: Parser, temporary: Bool = false) throws -> [Instruction] {
+        var code: [Instruction] = temporary ? [.branchZero(0)] : []
+        var controls: [(String, Int)] = temporary ? [("if", 0)] : []
         var locals: [String: Int] = [:]
         func mismatch() -> Fault { Fault(code: -22, description: "unbalanced Forth control structure") }
         while let token = try parser.next() {
@@ -389,7 +395,7 @@ final class Forth {
                 }
                 code.append(.locals(inputs, locals.count))
             case ";":
-                guard controls.isEmpty else { throw mismatch() }; return code
+                guard !temporary, controls.isEmpty else { throw mismatch() }; return code
             case "if": controls.append(("if", code.count)); code.append(.branchZero(0))
             case "else":
                 guard let (kind, at) = controls.popLast(), kind == "if" else { throw mismatch() }
@@ -398,6 +404,7 @@ final class Forth {
             case "then":
                 guard let (kind, at) = controls.popLast(), kind == "if" || kind == "else" else { throw mismatch() }
                 code[at] = kind == "if" ? .branchZero(code.count) : .branch(code.count)
+                if temporary && controls.isEmpty { return code }
             case "begin": controls.append(("begin", code.count))
             case "until", "again":
                 guard let (kind, at) = controls.popLast(), kind == "begin" else { throw mismatch() }

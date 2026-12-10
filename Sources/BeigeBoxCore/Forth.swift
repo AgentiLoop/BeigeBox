@@ -134,6 +134,22 @@ final class Forth {
             let code = Int32(bitPattern: try f.pop())
             if code != 0 { throw Fault(code: code, description: "Forth throw \(code)") }
         }
+        primitive("comp") { f in
+            let count = try f.pop(), second = try f.pop(), first = try f.pop()
+            guard UInt64(first) + UInt64(count) <= 0x1_0000_0000,
+                  UInt64(second) + UInt64(count) <= 0x1_0000_0000 else {
+                throw Fault(code: -9, description: "invalid Forth comparison range")
+            }
+            if count == 0 { try f.push(0); return }
+            guard let read = f.read else { throw Fault(code: -9, description: "no guest memory reader") }
+            for offset in 0..<count {
+                try f.tick()
+                let a = try read(first + offset, 1) & 0xFF
+                let b = try read(second + offset, 1) & 0xFF
+                if a != b { try f.push(a < b ? .max : 1); return }
+            }
+            try f.push(0)
+        }
         primitive("decode-int") { f in
             let count = try f.pop(), address = try f.pop()
             guard count >= 4, UInt64(address) + UInt64(count) <= UInt64(UInt32.max),

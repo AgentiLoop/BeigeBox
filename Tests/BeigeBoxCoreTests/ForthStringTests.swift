@@ -33,6 +33,29 @@ final class ForthStringTests: XCTestCase {
         XCTAssertEqual(try forth.interpret("S\" abc\"17", results: 3), [17, 3, 4096])
     }
 
+    func testQuoteEscapesInInterpretedAndCompiledStrings() throws {
+        let forth = Forth()
+        var stored: [([UInt8], Bool)] = []
+        forth.storeString = { bytes, persistent in
+            stored.append((bytes, persistent))
+            return UInt32(stored.count * 4096)
+        }
+        let source = "\" A\"n\"r\"t\"f\"l\"b\"!\"^C\"\"Z\""
+        let expected: [UInt8] = [65, 10, 13, 9, 12, 10, 8, 7, 3, 34, 90]
+        XCTAssertEqual(try forth.clientInterpret(source, arguments: [], results: 2), [11, 4096])
+        XCTAssertEqual(stored[0].0, expected)
+        XCTAssertFalse(stored[0].1)
+        _ = try forth.clientInterpret(": escaped " + source + " ;", arguments: [], results: 0)
+        XCTAssertEqual(try forth.clientInterpret("escaped", arguments: [], results: 2), [11, 8192])
+        XCTAssertEqual(stored[1].0, expected)
+        XCTAssertTrue(stored[1].1)
+        XCTAssertThrowsError(try forth.clientInterpret("\" bad\"^", arguments: [], results: 0)) { error in
+            XCTAssertEqual((error as? Forth.Fault)?.code, -16)
+        }
+        XCTAssertEqual(stored.count, 2)
+        XCTAssertTrue(forth.stack.isEmpty)
+    }
+
     func testCompiledStringsAreStoredOnceAndSurviveOtherCalls() throws {
         let forth = Forth()
         var stored: [([UInt8], Bool)] = []

@@ -1517,3 +1517,71 @@ was copied; no external specification audit was performed.
 Parity registry `.agent/tabs/registry.json` was `{}` and no destination was
 supplied; assumed none configured and performed no mirroring. No tracked media
 or I860 source changes were made.
+
+## Cycle 31: let DR2 select its UFS partition (2026-12-10)
+
+The bounded, opt-in loader trace (`8d9f1bc`,
+`Tests/BeigeBoxCoreTests/DR2PartitionTraceTests.swift:7–65`) establishes why the
+previous default read raw sector 15. It runs the local CD without modifying it,
+steps the processor to the disk-label check, and compares three boot-file values:
+
+| boot-file | parsed partition | final absolute label sector | magic |
+| --- | ---: | ---: | --- |
+| `/boot-disk,` | 0 | 15 | 0 |
+| `/boot-disk:10,` | 16 | 31 | 0 |
+| `/boot-disk:a,` | 10 | 296403 | 646C5633 |
+
+DR2 parses the suffix in hexadecimal, stores it at guest 0x544870, and removes
+it before `open-dev`: all three paths open `/boot-disk` with stream start 0.
+The read routine at 0x500A6C uses a nonzero partition number to read the APM
+entry, cache its start at 0x537130 (0x537134 is the cached partition index,
+not the base), then add that start to the requested sector at 0x500B18.
+For entry 10 this adds 296388 to 15. The test verifies the actual guest label
+word at 0x508188 and the sector argument immediately after the addition.
+The separate comparison against `Apple_Rhapsody_FFS` at 0x500F10 is not reached
+on any of these three paths; its mismatch with the image's UFS type is not the
+cause of the observed failure. These conclusions come from local instruction
+inspection and execution, not an external source/specification audit.
+
+The correction (`d095485`, `Sources/BeigeBoxCore/OpenFirmwareClient.swift:94–99`)
+selects the first `Apple_Rhapsody_UFS` entry and formats its index in hexadecimal
+in the Forth boot-file default. Media without that entry retain `/boot-disk,`.
+This makes the DR2 default `/boot-disk:a,`; it does not rebase raw disk streams
+or change their existing decimal direct-open syntax. A generated ten-entry APM
+fixture verifies the default and raw-medium access (`4e8d366`,
+`Tests/BeigeBoxCoreTests/DirectBootTests.swift:338–366`). Existing no-UFS fallback
+and configuration-update tests also pass. Multiple-UFS selection and other
+loader revisions have not been validated.
+
+Debug and release builds passed. Full suite with the opt-in trace enabled:
+**440 tests, 10 skipped, zero failures**. Without the local-media environment
+variable the new trace test skips. Existing dylib deployment-target warnings
+remain. Two temporary fixture compile errors (an insertion-tool-mangled
+function declaration and an incorrect helper call) were corrected before commit.
+
+Strict and survey release runs used the v3 G3 ROM, DR2 CD, 256 MiB RAM, flat
+boot, JIT/Ethernet off, `-v`, 200000 attempted steps, a 60-second host timeout,
+and `BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`. Both exit 0 at the budget:
+
+- The disk-label read now seeks to byte **151758336** (sector 296403), returns
+  512 bytes, and begins `646C5633000485D30000000052686170`.
+- The loader passes the label check and prints **Loading kernel and preparing
+  it...**, followed by **Unrecognized binary format: 00000000**.
+- The next read is byte **152078336** (sector 297028), also 512 bytes. A direct
+  source-image read confirms that entire sector is zero. All 30 logged counts
+  and prefixes across both runs match the source image.
+- Both retire **65137** instructions and end at PC **0x00000700**, with
+  **134863 program exceptions**. This is an exception loop, not a successful
+  client exit or a kernel boot. The earlier 91328 retired-instruction count
+  must not be treated as a comparable measure of progress.
+- Both report zero MESH CDBs; survey tolerates zero unmapped accesses.
+
+This is verified progress past disk-label validation, **not OS boot, install,
+or run success**. Next trace the filename/filesystem path and the sector-297028
+read that supplies the zero binary header; do not invent a replacement offset.
+MMU/instance and other Forth gaps remain outside this cycle's correction.
+Evidence: `/tmp/dr2-selection-{regression2,full-tests,release,strict,survey}.log`,
+the bounded test, and the read-only source-image comparison output.
+No QEMU or other emulator implementation was copied; no tracked media changed.
+Parity registry `.agent/tabs/registry.json` was `{}`; no parity destination was
+supplied, so none was assumed configured and no mirroring was performed.

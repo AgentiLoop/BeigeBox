@@ -806,3 +806,51 @@ Earlier conversational citation IDs in this cycle were unsupported; they are not
 validation evidence. No parity destination was supplied or found; assumed none
 configured, with no mirroring. Cross-tab messaging was unavailable. No media or
 I860 source changes were made.
+
+## Cycle 17: shared emulated millisecond clock (2026-12-10)
+
+Original implementation `3e4f1bc` adds `get-msecs` with an explicit clock
+callback; an absent provider faults rather than inventing a clock value.
+Integration `8199ecb` connects it to the same emulated-time calculation as the
+client `milliseconds` service: elapsed CPU cycles divided by
+`max(1, instructionsPerSecond / 1000)`, truncated to a 32-bit cell.
+This is emulated time, not a host wall-clock reading. Reading it does not itself
+advance guest time; host-side Forth polling remains bounded by execution budget.
+
+Five unit tests in `54811e5` cover returned values, stack preservation, fresh
+compiled/token reads, wraparound subtraction, provider faults, client isolation,
+and bounded polling. Integration test `263b974` advances CPU time with `skipTime`
+and verifies agreement between both interfaces before and after 32-bit wrap.
+These are clock fixtures, not proof that the loader's spinner works.
+
+Validation:
+
+- Debug test build and release build passed.
+- Full suite: **358 tests, 10 skipped, zero failures**.
+- The initial integration-test edit was malformed; its declaration was repaired
+  before the successful full-suite run and commit.
+- Homebrew dylib deployment-target warnings remain.
+
+Fresh real-media runs used the same ROM/CD, 256 MiB RAM, flat direct boot,
+JIT/Ethernet off, `-v`, 200,000 steps, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** request `0x0050A1B4` now fails on undefined `>=`, rather than
+  `get-msecs`; `2ldr-spin` remains undefined. This is progress through definition
+  parsing, not verified runtime spinner execution.
+- Totals remain **34,176 retired instructions**, 92 interpret calls, four child,
+  four peer, two open, one exit, one empty-service call, and **zero MESH CDBs**.
+  Both opens return zero; invalid instance failures remain at `0x0050A04C` and
+  `0x00509F48`. Survey tolerates 103 writes at `0xFF80801C` and is not faithful
+  execution.
+- **Strict:** the first interpret succeeds, then unmapped write32 at
+  `0xFF80801C` stops execution (exit status 2).
+
+Boot, installation, and a runnable OS remain **unverified**. Remaining work
+includes missing vocabulary, usable device instances and methods, boot services,
+and the strict-mode write blocker. No media or I860 source changes were made.
+
+Evidence: `/tmp/dr2-clock-unit.log`, `/tmp/dr2-clock-full-tests-fixed.log`,
+`/tmp/dr2-clock-release.log`, `/tmp/dr2-clock-survey.log`, and
+`/tmp/dr2-clock-strict.log`. Earlier conversational citation IDs were unsupported
+and are retracted; this report relies on local code, tests, and measured runs.

@@ -1244,3 +1244,51 @@ in this session. Validation rests on local source, tests and execution logs;
 this is not a specification-conformance audit. No external source code was copied.
 The parity registry was empty and no parity destination was designated; none
 was mirrored. No media or I860 source changes were made.
+
+## Cycle 26: bounded read-only partition streams (2026-12-10)
+
+Original implementation `56de190` adds `/boot-disk:N` opens, where N is a decimal
+1-based Apple partition-map entry. `/boot-disk` and `/boot-disk:0` select the raw
+medium. This is the direct client's explicitly limited path grammar, not a claim
+of complete Open Firmware disk-label compatibility. Aliases, filenames and
+filesystem loading remain unsupported; boot defaults have not changed.
+
+`Sources/BeigeBoxCore/OpenFirmwareClient.swift:284–347` validates the selected
+partition's nonzero extent against the initial host-file size before allocating
+an instance. Each instance retains its own start, length and relative position.
+Client and Forth reads/seeks share that state. Reads cannot cross the partition's
+end, seek permits EOF but not beyond it, and actual short host reads advance by
+only the bytes received. Closing discards the stream; writes remain unsupported.
+The existing 1 MiB request limit and guest RAM-buffer validation remain in force.
+
+Four regression tests in `Tests/BeigeBoxCoreTests/DirectBootTests.swift:587–687`
+(commit `d93747a`) check relative data access across both interfaces, a sentinel
+beyond the partition boundary, EOF/failed seeks, independent partition/raw
+positions, close/reopen, read-only behavior, malformed/missing selectors, invalid
+partition extents, and host truncation after opening. The old short fixture's
+partition remains rejected because its declared extent exceeds its file size.
+
+Debug and release builds passed. Full suite: **420 tests, 10 skipped, zero
+failures**. Build output still includes Sendable-related diagnostics and Homebrew
+dylib deployment-target warnings.
+
+Fresh strict and survey release runs used the same G3 ROM/DR2 CD, 256 MiB RAM,
+flat direct boot, JIT/Ethernet off, `-v`, 200,000 steps, a 60-second host limit,
+and `BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`. Both commands exited 0:
+
+- Both retire **34,624 instructions**, still print **`?no dev`**, and report
+  **zero MESH CDBs**. Survey reports **zero tolerated unmapped accesses**.
+- Both report interpret x93, peer x5, child x5, open x2, exit x1 and one empty
+  service. No client read/seek calls were reported.
+- Two invalid-instance faults and the `dev`, `spin`, and `device-end` failures
+  remain. There is no measured loader progress from the new partition streams.
+
+**Boot, installation and running remain unverified.** The next work still needs
+to connect the loader's boot-device selection to an implemented stream, provide
+filesystem loading, and address the missing MMU/Forth hooks. This cycle supplies
+bounded partition I/O infrastructure, not those missing pieces.
+
+Evidence: `/tmp/dr2-partition-{build,tests,release,strict,survey}.log`. No external
+code was copied or web conformance audit performed. `.agent/tabs/registry.json`
+contained `{}`; no parity destination was supplied in the task. Assumed none
+configured and performed no mirroring. No media or I860 source changes were made.

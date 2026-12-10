@@ -25,10 +25,13 @@ final class DR2KernelTraceTests: XCTestCase {
         var formattedPanic: String?
         var propertyQueries: [String] = []
         var machineNames: [String] = []
+        var dispatchChanges = 0
         for _ in 0..<1_000_000 {
             if fault || client.exited || calls == 2 { break }
             if cpu.pc == 0x123730 {
                 entered = true
+                XCTAssertEqual(try machine.bus.read(0x23EC28), 0)
+                XCTAssertEqual(try machine.bus.read(0x1E02EC), 0x123B78)
                 print("DR2 dispatch at entry selector=\(try machine.bus.read(0x23EC28)) target=\(String(try machine.bus.read(0x1E02EC), radix: 16))")
             }
             if entered {
@@ -36,7 +39,8 @@ final class DR2KernelTraceTests: XCTestCase {
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16)) r5=\(String(cpu.gpr[5], radix: 16))")
                 if tail.count > 24 { tail.removeFirst() }
                 let op = instruction >> 26
-                if cpu.pc == 0x6974 && (0x1A9400..<0x1A9480).contains(cpu.lr) {
+                if cpu.pc == 0x6974 && (0x1A9200..<0x1A9480).contains(cpu.lr) {
+                    XCTAssertEqual(cpu.gpr[3], 0)
                     let address = Int(cpu.gpr[4])
                     if address < machine.bus.ramSize {
                         let bytes = machine.bus.ram[address..<min(address + 128, machine.bus.ramSize)].prefix { $0 != 0 }
@@ -76,15 +80,27 @@ final class DR2KernelTraceTests: XCTestCase {
                 }
                 if cpu.pc == 0x123B78 { calls += 1 }
             }
+            let selector = try machine.bus.read(0x23EC28)
+            let target = try machine.bus.read(0x1E02EC)
             try machine.run(1)
+            let nextSelector = try machine.bus.read(0x23EC28)
+            let nextTarget = try machine.bus.read(0x1E02EC)
+            if entered && (selector != nextSelector || target != nextTarget) {
+                dispatchChanges += 1
+            }
         }
         XCTAssertTrue(entered)
         XCTAssertFalse(fault)
         XCTAssertEqual(calls, 2)
-        XCTAssertGreaterThan(accesses, 0)
+        XCTAssertEqual(accesses, 2)
         XCTAssertEqual(panicText, "Unsupported machine\n")
         XCTAssertEqual(formattedPanic, "panic: Unsupported machine\n")
         XCTAssertEqual(propertyQueries, ["compatible", "model"])
+        XCTAssertEqual(dispatchChanges, 0)
+        XCTAssertEqual(machineNames, ["AAPL,6100", "AAPL,7100", "AAPL,8100", "AAPL,7300",
+                                     "AAPL,7500", "AAPL,8500", "AAPL,9500", "AAPL,9700",
+                                     "AAPL,Gossamer", "AAPL,PowerBook1998", "AAPL,e407",
+                                     "AAPL,3400-2400", "AAPL,3500"])
         print("DR2 property queries=\(propertyQueries)")
         print("DR2 dispatch stopped retired=\(cpu.retired)")
     }

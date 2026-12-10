@@ -660,7 +660,55 @@ final class DirectBootTests: XCTestCase {
             + "\" /chosen\" find-package if dup \" memory\" rot GPP$ if D2NIP swap \" mmu\" rot GPP$ if D2NIP else 0 then else 0 0 then else 0 0 then "
             + "value mmu# value mem# mem# ihandle>phandle mmu#"
         XCTAssertEqual(try interpret(source, returns: 3, machine: machine, client: client), [0, 0, 3])
-        XCTAssertEqual(try interpret("\" claim\" mem# $call-method", machine: machine, client: client), [UInt32(bitPattern: -21)])
+        XCTAssertEqual(try interpret("\" claim\" mem# $call-method", machine: machine, client: client), [UInt32(bitPattern: -4)])
+    }
+
+    func testForthAndClientShareMemoryOwnership() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        XCTAssertEqual(try interpret("\" /memory\" open-dev value mem#", machine: machine, client: client), [0])
+        XCTAssertEqual(try interpret("32768 4096 0 \" claim\" mem# $call-method", returns: 2,
+                                     machine: machine, client: client), [0, 0x8000])
+        XCTAssertEqual(try service("claim", [0x8000, 0x1000, 0], machine: machine, client: client), .max)
+        try release(0x8000, 0x1000, machine: machine, client: client)
+        XCTAssertEqual(try service("claim", [0x8000, 0x1000, 0], machine: machine, client: client), 0x8000)
+        XCTAssertEqual(try interpret("32768 4096 \" release\" mem# $call-method", machine: machine, client: client), [0])
+        XCTAssertEqual(try service("claim", [0x8000, 0x1000, 0], machine: machine, client: client), 0x8000)
+        let aligned = try interpret("17 4096 \" claim\" mem# $call-method", returns: 2, machine: machine, client: client)
+        XCTAssertEqual(aligned[0], 0)
+        XCTAssertEqual(aligned[1] & 4095, 0)
+        XCTAssertEqual(try service("claim", [aligned[1], 17, 0], machine: machine, client: client), .max)
+        try release(aligned[1], 17, machine: machine, client: client)
+    }
+
+    func testForthMemoryMethodsProtectReservations() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        for mode: OpenFirmwareClient.Mode in [.flat, .machO] {
+            let machine = try machine()
+            let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: mode)
+            XCTAssertEqual(try interpret("\" /memory\" open-dev value mem#", machine: machine, client: client), [0])
+            for address in [Self.load, UInt32(machine.bus.ramSize - 0x10_0000)] {
+                XCTAssertEqual(try interpret("\(address) 1 0 \" claim\" mem# $call-method", machine: machine, client: client),
+                               [UInt32(bitPattern: -1)])
+                XCTAssertEqual(try interpret("\(address) 1 \" release\" mem# $call-method", machine: machine, client: client),
+                               [UInt32(bitPattern: -9)])
+            }
+            XCTAssertEqual(try machine.bus.read(Self.load), 0xFEED_FACE)
+        }
+    }
+
+    func testClosedMemoryMethodHandleCannotAllocate() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        XCTAssertEqual(try interpret("\" /memory\" open-dev value mem# mem# close-dev", machine: machine, client: client), [0])
+        XCTAssertNotEqual(try interpret("32768 4096 0 \" claim\" mem# $call-method", machine: machine, client: client), [0])
+        XCTAssertEqual(try service("claim", [0x8000, 0x1000, 0], machine: machine, client: client), 0x8000)
+        XCTAssertEqual(try interpret("depth", returns: 2, machine: machine, client: client), [0, 0])
     }
 
     func testClosingChosenMemoryClearsBothPropertyViews() throws {

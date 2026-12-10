@@ -392,3 +392,46 @@ No parity folders were supplied; prior project records identify none and the tab
 registry is empty. Assuming none configured, no mirror copy was performed.
 Cross-tab messaging was unavailable; only the listed implementation/test/report
 files were changed.
+
+## Cycle 8: top-level Forth conditionals (2026-12-10)
+
+Implementation commit `b4f3602` adds temporary compilation for interpreted
+`if/else/then`. Regression commit `9f7c3ac` adds eight tests in
+`Tests/BeigeBoxCoreTests/ForthControlTests.swift` covering nested branches,
+continuation after `then`, assignments, locals, strings/comments, validation
+before side effects, malformed input, dictionary-token stability, runtime tick,
+and compilation/execution budgets. Temporary code is not installed as a word.
+These tests establish implementation behavior, not complete firmware compatibility.
+
+Validation:
+
+- Debug and release builds passed.
+- Eight focused tests passed.
+- Full suite: **300 tests, 10 skipped, zero failures**.
+- Existing Homebrew dylib deployment-target warnings remain.
+
+Real-media measurements used the Power Mac G3 v3 ROM and
+`cds/rhapsody_dr2_ppc-desktop-fixed.iso`, 256 MiB RAM, JIT and Ethernet off,
+flat direct boot, `-v`, and a 200,000-step budget, with
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`.
+
+- **Survey:** `/openprom` request `0x00509ED4` now fails on undefined `comp`
+  rather than `if`.
+- Tree-property request `0x0050A378` succeeds for all four nodes: the memory
+  node returns `0x0FF20000`; the other three return zero.
+- First undefined word remains `open-dev`; banner request `0x0050A6EC` still
+  fails on `$call-method` after printing the loader banner.
+- Totals: **33,984 retired instructions**, 92 interpret calls, four peer,
+  four child, two open, one exit, and one empty-service call; **zero MESH CDBs**.
+  Survey tolerates 103 writes at `0xFF80801C`.
+- **Strict:** the first interpret request succeeds, then unmapped write32 at
+  `0xFF80801C` stops execution.
+
+The changed survey path is diagnostic progress, not verified faithful OS boot.
+Kernel boot, installation, and a runnable system remain **unverified**. Remaining
+work includes device opening/methods, `comp`, and the strict unmapped-write blocker.
+
+Evidence: `/tmp/dr2-if-{build,regression,full-suite,release,survey,strict}.log`.
+No parity destinations were supplied or identified in the carried-forward project
+records. Assuming none configured, no mirror copy was performed. No I860 source
+files or media were changed in this cycle.

@@ -138,6 +138,10 @@ final class Forth {
         }
         primitive("dup") { f in let x = try f.pop(); try f.push(x); try f.push(x) }
         primitive("drop") { _ = try $0.pop() }
+        primitive("2drop") { f in
+            guard f.stack.count >= 2 else { throw f.underflow() }
+            f.stack.removeLast(2)
+        }
         primitive("3drop") { f in
             guard f.stack.count >= 3 else { throw f.underflow() }
             f.stack.removeLast(3)

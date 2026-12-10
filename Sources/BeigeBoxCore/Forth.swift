@@ -92,6 +92,18 @@ final class Forth {
             if let handle = try find(name) { try f.push(handle); try f.push(.max) }
             else { try f.push(0) }
         }
+        primitive("get-my-property") { f in
+            let name = try f.guestName()
+            guard case .value(let handle) = f.words[instanceID] else {
+                throw Fault(code: -9, description: "invalid current instance")
+            }
+            guard let package = f.instancePackage else { throw Fault(code: -21, description: "no instance provider") }
+            guard let phandle = try package(handle) else { throw Fault(code: -9, description: "invalid instance handle") }
+            guard let property = f.packageProperty else { throw Fault(code: -21, description: "no property provider") }
+            if let (address, count) = try property(phandle, name) {
+                try f.push(address); try f.push(count); try f.push(0)
+            } else { try f.push(.max) }
+        }
         primitive("get-package-property") { f in
             let handle = try f.pop(), name = try f.guestName()
             guard let property = f.packageProperty else { throw Fault(code: -21, description: "no property provider") }

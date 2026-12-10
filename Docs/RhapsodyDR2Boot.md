@@ -342,3 +342,53 @@ package/device services and the strict write blocker. Evidence is in
 No parity destination was supplied; prior project records identify none, so this
 cycle assumes none configured and performs no mirroring. Cross-tab messaging was
 unavailable; no OpenFirmwareClient changes were made.
+
+## Minimal package/property tree (2026-12-10)
+
+Original Forth `find-package` and `get-package-property` callbacks were added
+in commit `07e3570`, with bounded, budgeted guest-name reads and explicit missing
+provider faults. Firmware integration `af5622f` supplies a deliberately small
+read-only tree: `/`, `/chosen`, `/memory`, and `/openprom`. Handles are shared by
+Forth and the client interface. This is a subset, not a complete IEEE 1275 tree.
+
+The tree reports configured RAM size in the big-endian memory `reg` property,
+boot arguments under `/chosen`, and an honest `BeigeBox original firmware` model.
+It does not impersonate Apple firmware. No memory/MMU instance handles are
+advertised in `/chosen` because their methods are not implemented. Lookup currently
+accepts only the four exact absolute paths, without aliases or path normalization.
+Forth property bytes use cached definition-lifetime guest storage. Client
+`finddevice`, `peer`, `child`, `parent`, `getproplen`, and `getprop` access the same
+host property table; `getprop` copies at most the requested byte count and reports
+the complete property length. Guest mutation of a cached Forth property buffer is
+not synchronized back to the host table; property mutation is outside this subset.
+The property stack contract was checked against the Sun/Oracle Writing FCode 3.x
+Programs dictionary. Client truncation and full-length reporting are covered by tests.
+
+Four integration tests and five engine tests were added (`145f0f9`, `f2d46f1`).
+They cover traversal, shared handles, persistent bytes, RAM encoding, absent
+instance properties, bounded copies, result flags, invalid names, provider/read
+faults, and execution budgets. The prior unknown-service test now uses an actually
+unknown service instead of `getprop`. Debug/release builds succeeded; full suite:
+**292 tests, 10 skipped, zero failures**. Existing linker warnings remain.
+
+Real DR2 was rerun with the same ROM/CD, 256 MiB RAM, real interpretation,
+JIT/Ethernet off, flat direct boot, `-v`, and a 200,000-step budget:
+
+- **Survey:** banner request `0x0050A6EC` now fails on `$call-method`, not
+  `get-package-property`. First failure is still `open-dev`.
+- `/openprom` lookup gets past `find-package`, then request `0x00509ED4` fails on
+  interpreted `if`. Top-level control structures are a newly exposed language gap.
+- Client `peer(0)` returns root handle 1 and traversal reaches the small tree.
+  Totals: **33,920 retired**, 92 interpret calls, four peer, four child, two open,
+  one exit; zero MESH CDBs; 103 tolerated writes at `0xFF80801C`.
+- **Strict:** first interpret succeeds, then the same write32 `0xFF80801C` stops
+  execution. The changed survey path does not establish faithful OS boot progress.
+
+Kernel boot, installation, and a runnable system remain **unverified**. Next work:
+interpreted control structures, real device opening/methods, and the strict write
+blocker. No emulator implementation code was used for these changes.
+Evidence: `/tmp/dr2-package-{engine-build,client-build,integration,regression,full-suite,release,survey,strict}.log`.
+No parity folders were supplied; prior project records identify none and the tab
+registry is empty. Assuming none configured, no mirror copy was performed.
+Cross-tab messaging was unavailable; only the listed implementation/test/report
+files were changed.

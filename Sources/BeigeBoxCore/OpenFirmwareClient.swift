@@ -61,7 +61,7 @@ public final class OpenFirmwareClient {
 
     /// BEIGEBOX_OF_PRETEND_INTERPRET=1: see the `interpret` case in `handle`.
     private let pretendsInterpret = ProcessInfo.processInfo.environment["BEIGEBOX_OF_PRETEND_INTERPRET"] == "1"
-    private let forth = Forth(bootFile: "/boot-disk")
+    private let forth = Forth(bootFile: "/boot-disk,")
     private unowned let machine: Machine
     /// Real-mode RAM ownership shared by client claim/release calls.
     private let memory: FirmwareMemory

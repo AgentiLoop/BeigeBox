@@ -72,6 +72,8 @@ final class DR2KernelTraceTests: XCTestCase {
         var recursiveEntries = 0
         var writes = 0
         var firstCallTrace: [String] = []
+        var recursiveCalls = 0
+        var previousEntryStack: UInt32?
         for _ in 0..<2_000_000 {
             if fault != nil || client.exited { break }
             if cpu.pc == 0x123730 { entryWord = try machine.bus.read(0x123BC0) }
@@ -81,9 +83,22 @@ final class DR2KernelTraceTests: XCTestCase {
                 if tail.count > 32 { tail.removeFirst() }
                 if cpu.pc == 0x123B78 {
                     recursiveEntries += 1
+                    if let previousEntryStack {
+                        XCTAssertEqual(cpu.gpr[1], previousEntryStack - 64)
+                        XCTAssertEqual(cpu.lr, 0x123BD4)
+                    }
+                    previousEntryStack = cpu.gpr[1]
                     if recursiveEntries <= 2 {
                         print("DR2 recursive entry \(recursiveEntries) stack=\(String(cpu.gpr[1], radix: 16)) tail:\n" + tail.joined(separator: "\n"))
                     }
+                }
+                if cpu.pc == 0x123BD0 {
+                    recursiveCalls += 1
+                    XCTAssertEqual(instruction, 0x4E80_0021)
+                    XCTAssertEqual(cpu.lr, 0x123B78)
+                    XCTAssertEqual(cpu.gpr[3], 0)
+                    XCTAssertEqual(try machine.bus.read(0x23EC28), 0)
+                    XCTAssertEqual(try machine.bus.read(0x1E02EC), 0x123B78)
                 }
                 if recursiveEntries == 1 && firstCallTrace.count < 64 {
                     firstCallTrace.append(tail.last!)
@@ -107,7 +122,8 @@ final class DR2KernelTraceTests: XCTestCase {
         }
         XCTAssertEqual(entryWord, 0x7D29_5A14)
         XCTAssertEqual(writes, 1)
-        XCTAssertGreaterThan(recursiveEntries, 1)
+        XCTAssertEqual(recursiveEntries, 11778)
+        XCTAssertEqual(recursiveCalls, recursiveEntries - 1)
         print("DR2 recursive entries=\(recursiveEntries) first call:\n" + firstCallTrace.joined(separator: "\n"))
         print("DR2 successor entryWord=\(String(describing: entryWord)) tail:\n" + tail.joined(separator: "\n"))
         XCTAssertTrue(passedOriginalFault)

@@ -32,6 +32,9 @@ struct BeigeBoxCommand {
                            use a path from --list-optical; cannot combine with --scsi-cdrom
               --list-optical list inserted data CD/DVD media (standalone; no ROM needed)
               --disk PATH  hard-disk image on IDE channel 0 master (writable)
+              --boot-device PATH  explicit Open Firmware device/partition/file; no disk changes
+              --boot-file TEXT    Open Firmware boot-file (requires --boot-device)
+              --boot-command TEXT Open Firmware boot-command, default boot (requires --boot-device)
               --graphics direct|standard|mach  drawing mode, default mach.
                            direct: guest software QuickDraw drawing.
                            standard: host-accelerated QuickDraw spans; software fallback.
@@ -102,7 +105,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines"].contains(key),
+            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command"].contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -149,6 +152,13 @@ struct BeigeBoxCommand {
             throw EmulationError.configuration("--cpu-speed requires 1|1.5|2")
         }
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024, instructionsPerTimeBaseTick: perTick)
+        if let bootDevice = options["--boot-device"] {
+            try machine.heathrow.configureFirmwareBoot(device: bootDevice, file: options["--boot-file"] ?? "",
+                                                       command: options["--boot-command"] ?? "boot")
+            print("Firmware boot-device: \(bootDevice)")
+        } else if options["--boot-file"] != nil || options["--boot-command"] != nil {
+            throw EmulationError.configuration("--boot-file and --boot-command require --boot-device")
+        }
         if let speed = options["--cpu-speed"] {
             print("Guest CPU speed: \(speed)x, \(machine.cuda.instructionsPerSecond) instructions per guest second")
         }

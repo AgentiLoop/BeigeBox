@@ -39,8 +39,27 @@ final class Forth {
     var output: (([UInt8]) throws -> Void)?
     var findPackage: ((String) throws -> UInt32?)?
     var packageProperty: ((UInt32, String) throws -> (UInt32, UInt32)?)?
+    var openDevice: ((String) throws -> UInt32)?
+    var closeDevice: ((UInt32) throws -> Void)?
+    var instancePackage: ((UInt32) throws -> UInt32?)?
 
     init() {
+        primitive("open-dev") { f in
+            let path = try f.guestName()
+            guard let open = f.openDevice else { throw Fault(code: -21, description: "no device provider") }
+            try f.push(open(path))
+        }
+        primitive("close-dev") { f in
+            let handle = try f.pop()
+            guard let close = f.closeDevice else { throw Fault(code: -21, description: "no device provider") }
+            try close(handle)
+        }
+        primitive("ihandle>phandle") { f in
+            let handle = try f.pop()
+            guard let package = f.instancePackage else { throw Fault(code: -21, description: "no instance provider") }
+            guard let result = try package(handle) else { throw Fault(code: -9, description: "invalid instance handle") }
+            try f.push(result)
+        }
         primitive("find-package") { f in
             let name = try f.guestName()
             guard let find = f.findPackage else { throw Fault(code: -21, description: "no package provider") }

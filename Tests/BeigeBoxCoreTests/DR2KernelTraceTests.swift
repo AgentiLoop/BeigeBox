@@ -15,6 +15,11 @@ final class DR2KernelTraceTests: XCTestCase {
         cpu.exceptionHook = { vector, pc, status in
             if fault == nil {
                 fault = (vector, pc, status)
+                XCTAssertEqual(cpu.msr, 0x1030)
+                XCTAssertEqual(cpu.sdr1, 0)
+                XCTAssertEqual(cpu.ibat, Array(repeating: 0, count: 8))
+                XCTAssertEqual(cpu.dbat, Array(repeating: 0, count: 8))
+                XCTAssertEqual(cpu.segments, Array(repeating: 0, count: 16))
                 print("DR2 fault msr=\(String(cpu.msr, radix: 16)) sdr1=\(String(cpu.sdr1, radix: 16)) ibat=\(cpu.ibat) dbat=\(cpu.dbat) sr=\(cpu.segments)")
             }
         }
@@ -68,7 +73,10 @@ final class DR2KernelTraceTests: XCTestCase {
             try machine.run(1)
         }
         XCTAssertTrue(passedOriginalFault)
-        XCTAssertNotEqual(fault?.1, 0x12373C)
+        XCTAssertEqual(fault?.0, 0x700)
+        XCTAssertEqual(fault?.1, 0x123BC0)
+        XCTAssertEqual(fault?.2, 0x80000)
+        print("DR2 identity fault instruction=\(String(try machine.bus.read(0x123BC0), radix: 16))")
         print("DR2 identity retired=\(cpu.retired) pc=\(String(cpu.pc, radix: 16)) firstException=\(String(describing: fault)) console=\(String(decoding: client.consoleOutput.suffix(1024), as: UTF8.self))")
     }
 

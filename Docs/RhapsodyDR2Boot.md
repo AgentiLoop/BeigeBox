@@ -1197,3 +1197,50 @@ Evidence: `/tmp/dr2-workspace-{before,bus-build,client-build,tests,release,stric
 No parity folder was designated or identified; `.agent/tabs/registry.json`
 was `{}`. Assumed none configured; no mirroring performed. No media or I860
 source changes were made.
+
+## Cycle 25: read-only raw boot-medium streams (2026-12-10)
+
+Original package-local Forth read/seek adapters (`95a3dce`) and shared client
+stream integration (`c93fc7b`) expose the actual boot image as `/boot-disk`,
+package 5. Each open gets an independent byte position; Forth methods and client
+services share that position. Close removes it. The host file is opened for
+reading only. Client disk writes fail; no Forth disk-write method is provided.
+
+Reads validate the entire guest buffer, limit each request to 1 MiB, copy only
+bytes actually returned by the host, and advance by that actual count. EOF
+returns zero. Invalid handles, oversized requests and out-of-RAM buffers fail.
+Seek uses a 64-bit byte offset and rejects positions beyond the initial image
+size. Tests include a sparse image above 4 GiB and a host file shortened after
+opening, to verify high-cell handling and actual short reads without padding.
+
+Five integration tests (`ea2a3ab`) cover bytes, shared and independent positions,
+close/reopen, unsupported paths, malformed calls, buffer bounds, EOF, read-only
+behavior and high-cell seeks. The tree traversal fixture now includes package 5.
+Debug and release builds passed; full suite: **416 tests, 10 skipped, zero
+failures**. Homebrew dylib deployment-target warnings remain.
+
+Fresh strict and survey release runs used the same G3 ROM/DR2 CD, 256 MiB RAM,
+flat direct boot, JIT/Ethernet off, `-v`, 200,000 steps, a 60-second host limit,
+and `BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`:
+
+- Both retire **34,624 instructions** and exit 0 via the loader exit path.
+- Both report interpret x93, peer x5, child x5, open x2, exit x1 and one
+  empty-service call. The increase from cycle 24 accompanies the extra tree node.
+- Both still print **`?no dev`** and report **zero MESH CDBs**. The survey
+  tolerates **zero unmapped accesses**. No client read or seek calls are reported.
+- Two invalid-instance failures, undefined `dev`/`device-end` and nonassignable
+  `spin` remain. These runs do not demonstrate use of the new stream methods.
+
+This is tested raw-image access, not partition selection, filesystem loading,
+MESH emulation, or kernel boot. Only the exact `/boot-disk` path is accepted:
+aliases, partition suffixes and filenames are unsupported. No boot-path default
+was changed. **OS boot, installation and running remain unverified.**
+
+Evidence: `/tmp/dr2-stream-{forth-build,client-build,tests,release,strict,survey}.log`.
+All conversational citation IDs and claims of completed web lookups in this
+cycle were unsupported and are retracted, including the repeated claims that
+a subsequent lookup had succeeded. No web tool results are available as evidence
+in this session. Validation rests on local source, tests and execution logs;
+this is not a specification-conformance audit. No external source code was copied.
+The parity registry was empty and no parity destination was designated; none
+was mirrored. No media or I860 source changes were made.

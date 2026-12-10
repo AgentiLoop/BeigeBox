@@ -298,3 +298,47 @@ Evidence: `/tmp/dr2-decode-build.log`, `/tmp/dr2-decode-regression.log`,
 No parity destination was supplied or identified in project metadata; assuming none
 is configured, no mirroring was performed. Cross-tab messaging was unavailable
 (the named tab was not a running sub-agent); the working tree was clean before work.
+
+## DR2 brace locals (2026-12-10)
+
+Implemented original local frames in `Forth.swift` (commit `1a05b0e`), without
+QEMU or other emulator implementation code. This cycle deliberately stayed within
+the language engine instead of inventing device-tree properties or handles.
+The DR2 loader contains both `{ image dy width height }` and
+`{ _v _s _a ; _av _p }` declarations, plus `->` assignment.
+
+The supported subset allows one declaration at the start of a colon definition,
+up to 64 case-insensitive names. Input names bind in stack order (the last input
+gets the top cell); names after `;` are temporary locals. Temporaries start at zero
+as an explicit implementation policy, not verified Apple firmware behavior.
+Local reads, `->`, and `to` compile to frame-indexed operations. Nested and indirect
+recursive calls have separate frames, discarded on return or failure, and retain
+the execution-budget/call-depth limits. This is not full Apple locals compatibility:
+mid-definition declarations and `--` annotations are rejected.
+
+Nine regression tests in `ForthLocalsTests.swift` cover ordering, temporary reset,
+assignment, shadowing, nested/recursive frames, return-stack independence, caught
+faults, malformed declarations, local-count/budget bounds, and the loader's
+`drawImage` definition with an isolated drawing fixture. That fixture verifies
+argument computation only; it is not guest graphics support.
+Debug and release builds passed. Full suite: **283 tests, 10 skipped, zero failures**.
+Existing Sendable and dylib deployment-target warnings remain.
+
+Real-media runs used the prior ROM/CD, 256 MiB, real interpretation, JIT/Ethernet off,
+flat direct boot, `-v`, and 200,000 steps:
+
+- **Survey:** request `0x0050A884` now fails at undefined `^mmu`, rather than `{`.
+  This is compilation progress, not evidence that the guest executed local frames.
+  The first overall blocker is still `open-dev`; the banner request still fails on
+  `get-package-property`, and `find-package` remains undefined.
+- **Totals unchanged:** 32,896 retired instructions, 88 interpret calls, two open,
+  one peer, one exit, one empty service; zero MESH CDBs; 92 tolerated writes to
+  `0xFF80801C`.
+- **Strict:** first interpret succeeds, then write32 `0xFF80801C` stops execution.
+
+Boot, install, and a running DR2 system remain **unverified**. Next work is real
+package/device services and the strict write blocker. Evidence is in
+`/tmp/dr2-locals-{build,regression,full-suite,release,survey,strict}.log`.
+No parity destination was supplied; prior project records identify none, so this
+cycle assumes none configured and performs no mirroring. Cross-tab messaging was
+unavailable; no OpenFirmwareClient changes were made.

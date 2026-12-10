@@ -1002,3 +1002,54 @@ are retracted; this report relies on local implementation, tests, and run logs,
 not a claimed external lookup. No parity destination was supplied or identified;
 the inspected tab registry was empty, so no mirroring was performed. Cross-tab
 messaging was unavailable. No media or I860 source changes were made.
+
+## Cycle 21: session-local boot configuration (2026-12-10)
+
+Original implementation `5f68ff0` adds `boot-command`, `boot-file`, and `setenv`.
+Defaults are `boot` and an empty file string. Reads return address/length pairs
+in temporary guest string storage. Updates consume the remaining input buffer
+as opaque text, trim surrounding bytes <= 32 from the value, echo the value,
+and retain it for this Forth session. An empty value emits a diagnostic and
+leaves the previous setting unchanged. Only these two names are supported.
+
+Input is limited to 65,536 bytes and charged against execution budget before
+mutation. Output failure prevents the update. These are tested subset policies;
+this implementation does not provide persistent NVRAM, an `/options` package,
+`set-default`, arbitrary configuration variables, or execution of `boot-command`.
+No QEMU implementation was used.
+
+Seven unit tests (`40d3e61`) cover defaults, session isolation, opaque text,
+whitespace, compiled/token calls, empty values, invalid names, budget and length
+limits, stack preservation, provider failures, and repeated temporary reads.
+Client integration coverage (`4b4fb07`) checks guest-memory string contents,
+result ordering, successful updates across calls, and captured console output.
+Debug/release builds passed; full suite: **388 tests, 10 skipped, zero failures**.
+Homebrew dylib deployment-target warnings remain.
+
+Release measurements used the same ROM/CD, 256 MiB RAM, flat direct boot,
+JIT/Ethernet off, `-v`, 200,000 steps, and
+`BEIGEBOX_FAST=1 BEIGEBOX_OF_PRETEND_INTERPRET=0`, with a 60-second host limit.
+
+- **Survey:** `boot-command` at `0x0050A90C` now returns catch 0, length 4,
+  address `0x0FF00000`; `setenv boot-command 0 bootr` at `0x0FFEFEE4` succeeds
+  and echoes its value. `boot-file` at `0x0050A954` returns catch 0, length 0,
+  address `0x0FF10000`. The previous undefined-word failures are gone.
+- Survey retires **34,304 instructions**, up from 34,176, but still prints
+  **`?no dev`** and issues **zero MESH CDBs**. Counts are 92 interpret calls,
+  four child, four peer, two open, one exit, and one empty-service call.
+  It tolerates 103 writes at `0xFF80801C` and exits 0; this is not faithful boot.
+- **Strict:** still exits 2 at unmapped write32 `0xFF80801C`, after **47 retired
+  instructions**, one interpret call, and zero MESH CDBs.
+- Remaining observed survey faults: invalid instance handles, undefined `dev`,
+  nonassignable `spin`, and undefined `device-end`.
+
+Boot, installation, and a runnable OS remain **unverified**. Device access,
+memory/MMU methods, firmware hooks, and the strict write blocker remain.
+
+Evidence: `/tmp/dr2-config-{build,unit,tests,release,survey,strict}.log`; previous
+comparison: `/tmp/dr2-ms-survey.log`. All external citation IDs and claims of
+completed specification lookups emitted during this cycle were unsupported and
+are retracted. The validation evidence here is local code, tests, and run logs,
+not external specification verification. No parity destination was supplied or
+identified; the tab registry was empty, so none was mirrored. Cross-tab messaging
+was unavailable. No media or I860 source changes were made.

@@ -118,6 +118,19 @@ final class Forth {
             let code = Int32(bitPattern: try f.pop())
             if code != 0 { throw Fault(code: code, description: "Forth throw \(code)") }
         }
+        primitive("decode-int") { f in
+            let count = try f.pop(), address = try f.pop()
+            guard count >= 4, UInt64(address) + UInt64(count) <= UInt64(UInt32.max),
+                  let read = f.read else {
+                throw Fault(code: -9, description: "invalid Forth encoded integer")
+            }
+            var value: UInt32 = 0
+            for offset: UInt32 in 0..<4 {
+                try f.tick()
+                value = (value << 8) | (try read(address + offset, 1) & 0xFF)
+            }
+            try f.push(address + 4); try f.push(count - 4); try f.push(value)
+        }
         for (name, width) in [("@", 4), ("l@", 4), ("w@", 2), ("c@", 1)] {
             primitive(name) { f in
                 let address = try f.pop()

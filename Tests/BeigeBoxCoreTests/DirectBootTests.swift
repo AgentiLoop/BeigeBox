@@ -168,6 +168,23 @@ final class DirectBootTests: XCTestCase {
         }
     }
 
+    func testForthAndClientClocksAdvanceAndWrapTogether() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let perMillisecond = UInt64(max(1, machine.cuda.instructionsPerSecond / 1000))
+        XCTAssertGreaterThan(perMillisecond, 1)
+        for milliseconds: UInt64 in [0, 37, UInt64(UInt32.max), UInt64(UInt32.max) + 4] {
+            let target = milliseconds * perMillisecond
+            machine.cpu.skipTime(Int(target - machine.cpu.elapsedCycles))
+            let expected = UInt32(truncatingIfNeeded: milliseconds)
+            let result = try interpret("get-msecs", returns: 2, machine: machine, client: client)
+            XCTAssertEqual(result, [0, expected])
+            XCTAssertEqual(try service("milliseconds", [], machine: machine, client: client), expected)
+        }
+    }
+
     func testInterpretPersistsDefinitionsAndOrdersResults() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }

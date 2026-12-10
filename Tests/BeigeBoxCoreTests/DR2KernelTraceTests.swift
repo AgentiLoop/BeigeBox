@@ -78,7 +78,14 @@ final class DR2KernelTraceTests: XCTestCase {
                 if tail.count > 16 { tail.removeFirst() }
             }
             if cpu.pc == 0x123740 { passedOriginalFault = true }
+            let before = try machine.bus.read(0x123BC0)
+            let writerPC = cpu.pc
+            let registers = (0..<32).map { cpu.gpr[$0] }
             try machine.run(1)
+            let after = try machine.bus.read(0x123BC0)
+            if entryWord != nil && before != after {
+                print("DR2 code write pc=\(String(writerPC, radix: 16)) before=\(String(before, radix: 16)) after=\(String(after, radix: 16)) regs=\(registers.map { String($0, radix: 16) })")
+            }
         }
         print("DR2 successor entryWord=\(String(describing: entryWord)) tail:\n" + tail.joined(separator: "\n"))
         XCTAssertTrue(passedOriginalFault)

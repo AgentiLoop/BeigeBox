@@ -91,6 +91,30 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true, viaType: "pmu", viaRegisters: true)
     }
 
+    func testLocalGossamerMissingATATrace() throws {
+        try traceATA()
+    }
+
+    func testLocalGossamerIDEWithoutRegistersTrace() throws {
+        try traceATA(type: "ide")
+    }
+
+    func testLocalGossamerIDERegisterTrace() throws {
+        try traceATA(type: "ide", registers: true)
+    }
+
+    func testLocalGossamerATARegisterTrace() throws {
+        try traceATA(type: "ata", registers: true)
+    }
+
+    func testLocalGossamerUppercaseATARegisterTrace() throws {
+        try traceATA(type: "ATA", registers: true)
+    }
+
+    private func traceATA(type: String? = nil, registers: Bool = false) throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true, audioType: "davbus", audioRegisters: true, floppyConnector: "floppy", floppyRegisters: true, viaType: "cuda", viaRegisters: true, followATA: true, ataType: type, ataRegisters: registers)
+    }
+
     private func traceIdentity(propertyName: String, dbdmaNode: Bool = false, addressProperty: String? = nil,
                                followHammerhead: Bool = false, dmaRegisters: Bool = false,
                                followESCC: Bool = false, esccNode: Bool = false,
@@ -98,7 +122,8 @@ final class DR2PlatformIdentityTests: XCTestCase {
                                follow53C94: Bool = false, audioType: String? = nil,
                                audioRegisters: Bool = false, floppyConnector: String? = nil,
                                floppyRegisters: Bool = false, viaType: String? = nil,
-                               viaRegisters: Bool = false) throws {
+                               viaRegisters: Bool = false, followATA: Bool = false,
+                               ataType: String? = nil, ataRegisters: Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -119,6 +144,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var audioProperties: [String] = []
         var floppyProperties: [String] = []
         var viaProperties: [String] = []
+        var ataProperties: [String] = []
         // Distinct sentinel cells test consumption, not a proposed hardware base.
         let addressWords: [UInt32] = [0x12340000, 0x23450000, 0x34560000, 0x45670000, 0x56780000]
         let addressBytes = addressWords.prefix(addressProperty == "AAPL,address" ? 1 : 5).flatMap { word in
@@ -144,6 +170,10 @@ final class DR2PlatformIdentityTests: XCTestCase {
         let viaBytes = viaWords.flatMap { word in
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
         }
+        let ataWords: [UInt32] = [0x00123000, 0x00145000, 0x00167000, 0x00189000, 0x001AB000, 0x001CD000]
+        let ataBytes = ataWords.flatMap { word in
+            [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
+        }
         var interfaceError: Error?
         cpu.hostCall = { processor in
             do {
@@ -152,6 +182,31 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let package = try machine.bus.read(array + 12)
                 let property = string(try machine.bus.read(array + 16))
                 client.handle(processor)
+                if let ataType {
+                    if service == "peer" && package == 11 {
+                        try machine.bus.write(array + 16, value: 12)
+                    } else if service == "parent" && package == 12 {
+                        try machine.bus.write(array + 16, value: 1)
+                    } else if package == 12 && service == "nextprop" {
+                        let next = property.isEmpty ? "device_type" : (property == "device_type" ? "name" : (property == "name" && ataRegisters ? "reg" : ""))
+                        let buffer = try machine.bus.read(array + 20)
+                        for (offset, byte) in (Array(next.utf8) + [0]).enumerated() {
+                            try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                        }
+                        try machine.bus.write(array + 24, value: next.isEmpty ? 0 : 1)
+                    } else if package == 12 && (service == "getprop" || service == "getproplen") && (property == "name" || property == "device_type" || (property == "reg" && ataRegisters)) {
+                        let bytes = property == "reg" ? ataBytes : Array(ataType.utf8) + [UInt8(0)]
+                        if service == "getprop" {
+                            ataProperties.append(property)
+                            let buffer = try machine.bus.read(array + 20)
+                            let count = try machine.bus.read(array + 24)
+                            for (offset, byte) in bytes.prefix(Int(count)).enumerated() {
+                                try machine.bus.write(buffer + UInt32(offset), width: 1, value: UInt32(byte))
+                            }
+                        }
+                        try machine.bus.write(array + (service == "getprop" ? 28 : 20), value: UInt32(bytes.count))
+                    }
+                }
                 if let viaType {
                     if service == "peer" && package == 10 {
                         try machine.bus.write(array + 16, value: 11)
@@ -404,6 +459,16 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var nvramResults: [UInt32] = []
         var nvramOffsets: [UInt32] = []
         var nvramBases: [UInt32] = []
+        var ataArguments: [UInt32] = []
+        var ataSearches: [[String]] = []
+        var ataResults: [UInt32] = []
+        var ataPackages: [UInt32] = []
+        var ataRegisterQueries: [String] = []
+        var ataRegisterResults: [UInt32] = []
+        var ataLoads: [UInt32] = []
+        var ataOffsets: [UInt32] = []
+        var ataBases: [UInt32] = []
+        var ataDestinations: [UInt32] = []
         for _ in 0..<2_000_000 {
             if fault != nil { stop = "CPU exception"; break }
             if client.exited { stop = "client exit"; break }
@@ -412,6 +477,43 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let instruction = try cpu.fetchInstruction()
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
                 if tail.count > 32 { tail.removeFirst() }
+                if followATA {
+                    if cpu.pc == 0x1A8DC8 { ataArguments.append(cpu.gpr[3]) }
+                    if [0x1A8DF0, 0x1A8E98, 0x1A8F04].contains(cpu.pc) {
+                        ataSearches.append([string(cpu.gpr[3]), string(cpu.gpr[4])])
+                    }
+                    if [0x1A8DF4, 0x1A8E9C, 0x1A8F08].contains(cpu.pc) { ataResults.append(cpu.gpr[3]) }
+                    if [0x1A8E10, 0x1A8EB8, 0x1A8F24].contains(cpu.pc) {
+                        let package = try machine.bus.read(cpu.gpr[1] + 0x38)
+                        XCTAssertEqual(cpu.gpr[3], package)
+                        ataPackages.append(package)
+                        ataRegisterQueries.append(string(cpu.gpr[4]))
+                    }
+                    if [0x1A8E14, 0x1A8EBC, 0x1A8F28].contains(cpu.pc) {
+                        ataRegisterResults.append(cpu.gpr[3])
+                        if ataRegisters {
+                            let pointer = try machine.bus.read(cpu.gpr[1] + 0x3C)
+                            XCTAssertEqual(try machine.bus.read(cpu.gpr[1] + 0x40), UInt32(ataBytes.count))
+                            for (offset, byte) in ataBytes.enumerated() {
+                                XCTAssertEqual(try machine.bus.read(pointer + UInt32(offset), width: 1), UInt32(byte))
+                            }
+                        }
+                    }
+                    if [0x1A8E20, 0x1A8EC8, 0x1A8F34].contains(cpu.pc) {
+                        XCTAssertEqual(instruction, 0x81690000)
+                        ataLoads.append(try machine.bus.read(cpu.gpr[9]))
+                    }
+                    if cpu.pc == 0x1A8E2C { XCTAssertEqual(cpu.gpr[9], 0x1FE) }
+                    if cpu.pc == 0x1A813C || cpu.pc == 0x1A8150 { ataOffsets.append(cpu.gpr[3]) }
+                    if cpu.pc == 0x1A8144 || cpu.pc == 0x1A8158 {
+                        let displacement: UInt32 = cpu.pc == 0x1A8144 ? 0x54 : 0x58
+                        XCTAssertEqual(instruction, 0x907D0000 | displacement)
+                        ataBases.append(cpu.gpr[3])
+                        ataDestinations.append(cpu.gpr[29] + displacement)
+                    }
+                    // Both offset stores are complete; sentinel addresses must not be used as hardware.
+                    if cpu.pc == 0x1A815C { stop = "ATA offsets"; break }
+                }
                 if let viaType {
                     if cpu.pc == 0x1A8BF0 || cpu.pc == 0x1A8C20 {
                         XCTAssertEqual(instruction, viaType == "cuda" ? 0x93E90018 : 0x90690018)
@@ -450,7 +552,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
                         nvramBases.append(cpu.gpr[3])
                     }
                     // Stop before any access to the deliberately unmapped sentinel bases.
-                    if cpu.pc == 0x1A8134 { stop = "VIA and NVRAM offsets"; break }
+                    if cpu.pc == 0x1A8134 && !followATA { stop = "VIA and NVRAM offsets"; break }
                 }
                 if floppyConnector != nil {
                     if cpu.pc == 0x1A8AA8 { floppyPackage = try machine.bus.read(cpu.gpr[1] + 0x38) }
@@ -719,7 +821,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         if followESCC {
             XCTAssertEqual(esccResult, esccNode ? 1 : UInt32.max)
             XCTAssertEqual(esccProperties, esccNode ? ["device_type", "name"] : [])
-            XCTAssertEqual(stop, viaRegisters ? "VIA and NVRAM offsets" : meshRegisters && !follow53C94 ? "MESH successor" : "recursive dispatch")
+            XCTAssertEqual(stop, followATA ? "ATA offsets" : viaRegisters ? "VIA and NVRAM offsets" : meshRegisters && !follow53C94 ? "MESH successor" : "recursive dispatch")
             XCTAssertEqual(queries, ["compatible", "model", "clock-frequency", "AAPL,address", "reg"])
             XCTAssertEqual(serialOffset, esccNode ? 0x12000 : nil)
             XCTAssertEqual(meshSearch, esccNode ? ["name", "mesh"] : [])
@@ -815,6 +917,32 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 XCTAssertEqual(try machine.bus.read(0x25AAC4), addressWords[0])
             }
             print("DR2 VIA type=\(viaType) controller=\(String(describing: viaController)) reg=\(String(describing: viaRegisterResult)) offset=\(String(describing: viaOffset)) base=\(String(describing: viaBase)) nvram=\(nvramResults)")
+        }
+        if followATA {
+            let names = ataType == "ide" ? ["ide"] : ataType == "ata" ? ["ide", "ata"] : ["ide", "ata", "ATA"]
+            let searches = names.map { ["device_type", $0] }
+            let results: [UInt32] = names.map { $0 == ataType ? 1 : UInt32.max }
+            let offsets: [UInt32] = !ataRegisters ? [0, 0] : ataType == "ide"
+                ? [ataWords[0], ataWords[0] + 0x1000] : ataType == "ata"
+                ? [ataWords[0] - 0x1000, ataWords[0]] : [ataWords[0], 0]
+            XCTAssertEqual(ataArguments, [0, 1])
+            XCTAssertEqual(ataSearches, searches + searches)
+            XCTAssertEqual(ataResults, results + results)
+            XCTAssertEqual(ataProperties, ataType == nil ? [] : ["device_type", "name"] + (ataRegisters ? ["reg"] : []))
+            XCTAssertEqual(ataPackages.count, ataType == nil ? 0 : 2)
+            if ataType != nil {
+                XCTAssertNotEqual(ataPackages.first, 0)
+                XCTAssertEqual(ataPackages.first, ataPackages.last)
+            }
+            XCTAssertEqual(ataRegisterQueries, ataType == nil ? [] : ["reg", "reg"])
+            XCTAssertEqual(ataRegisterResults, ataType == nil ? [] : ataRegisters ? [1, 1] : [UInt32.max, UInt32.max])
+            XCTAssertEqual(ataLoads, ataRegisters ? [ataWords[0], ataWords[0]] : [])
+            XCTAssertEqual(ataOffsets, offsets)
+            XCTAssertEqual(ataBases, offsets.map { addressWords[0] + $0 })
+            XCTAssertEqual(ataDestinations, [0x25AAC8, 0x25AACC])
+            XCTAssertEqual(try machine.bus.read(0x25AAC8), addressWords[0] + offsets[0])
+            XCTAssertEqual(try machine.bus.read(0x25AACC), addressWords[0] + offsets[1])
+            print("DR2 ATA type=\(ataType ?? "absent") reg=\(ataRegisterResults) searches=\(ataSearches) offsets=\(ataOffsets) bases=\(ataBases)")
         }
         print("DR2 Gossamer property=\(propertyName) supplied=\(supplied) comparisons=\(comparisons) retired=\(cpu.retired) stop=\(stop) fault=\(String(describing: fault)) messages=\(messages)")
         print("DR2 Gossamer tail:\n" + tail.joined(separator: "\n"))

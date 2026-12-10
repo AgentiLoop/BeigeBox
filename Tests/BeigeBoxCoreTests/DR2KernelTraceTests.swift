@@ -41,6 +41,37 @@ final class DR2KernelTraceTests: XCTestCase {
         print("DR2 first fault retired=\(cpu.retired)")
     }
 
+    func testLocalKernelEntryWithDiagnosticIdentityBATs() throws {
+        guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
+            throw XCTSkip("Requires a local DR2 CD image")
+        }
+        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 256 << 20)
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: URL(fileURLWithPath: path), mode: .flat)
+        let cpu = machine.cpu
+        // Diagnostic counterfactual only: one supervisor read/write identity BAT
+        // for the fixture's 256 MiB RAM. This is not the firmware boot policy.
+        cpu.ibat = [0x1FFE, 2, 0, 0, 0, 0, 0, 0]
+        cpu.dbat = cpu.ibat
+        var fault: (UInt32, UInt32, UInt32)?
+        cpu.exceptionHook = { vector, pc, status in
+            if fault == nil {
+                fault = (vector, pc, status)
+                print("DR2 identity fault pc=\(String(pc, radix: 16)) vector=\(String(vector, radix: 16)) status=\(String(status, radix: 16)) msr=\(String(cpu.msr, radix: 16)) dar=\(String(cpu.dar, radix: 16)) ibat=\(cpu.ibat) dbat=\(cpu.dbat)")
+            }
+        }
+        try machine.run(42_000_000)
+        XCTAssertNil(fault)
+        var passedOriginalFault = false
+        for _ in 0..<2_000_000 {
+            if fault != nil || client.exited { break }
+            if cpu.pc == 0x123740 { passedOriginalFault = true }
+            try machine.run(1)
+        }
+        XCTAssertTrue(passedOriginalFault)
+        XCTAssertNotEqual(fault?.1, 0x12373C)
+        print("DR2 identity retired=\(cpu.retired) pc=\(String(cpu.pc, radix: 16)) firstException=\(String(describing: fault)) console=\(String(decoding: client.consoleOutput.suffix(1024), as: UTF8.self))")
+    }
+
     func testLocalDeviceTreeSerializationReachesHandoff() throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")

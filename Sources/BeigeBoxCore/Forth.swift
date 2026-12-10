@@ -308,7 +308,7 @@ final class Forth {
                 let escape = bytes[index]; index += 1
                 if escape != 40 {
                     switch escape {
-                    case 110: try append(13); try append(10)
+                    case 110: try append(10)
                     case 114: try append(13)
                     case 116: try append(9)
                     case 102: try append(12)

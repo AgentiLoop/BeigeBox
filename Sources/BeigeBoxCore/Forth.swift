@@ -40,6 +40,7 @@ final class Forth {
     var storeString: (([UInt8], Bool) throws -> UInt32)?
     var output: (([UInt8]) throws -> Void)?
     var milliseconds: (() throws -> UInt32)?
+    var delayMilliseconds: ((UInt32) throws -> Void)?
     var findPackage: ((String) throws -> UInt32?)?
     var packageProperty: ((UInt32, String) throws -> (UInt32, UInt32)?)?
     var openDevice: ((String) throws -> UInt32)?
@@ -49,6 +50,17 @@ final class Forth {
     var findMethod: ((UInt32, String) throws -> UInt32?)?
 
     init() {
+        primitive("ms") { f in
+            var remaining = try f.pop()
+            if remaining == 0 { return }
+            guard let delay = f.delayMilliseconds else { throw Fault(code: -21, description: "no delay provider") }
+            while remaining > 0 {
+                try f.tick()
+                let chunk = min(remaining, 100)
+                try delay(chunk)
+                remaining -= chunk
+            }
+        }
         primitive("get-msecs") { f in
             guard let clock = f.milliseconds else { throw Fault(code: -21, description: "no clock provider") }
             try f.push(clock())

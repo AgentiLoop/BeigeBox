@@ -9,8 +9,14 @@ final class Forth {
         let description: String
     }
 
+    private final class StringLiteral {
+        let bytes: [UInt8]
+        var address: UInt32?
+        init(_ bytes: [UInt8]) { self.bytes = bytes }
+    }
     private enum Instruction {
         case literal(UInt32), call(Int), branch(Int), branchZero(Int), assign(Int)
+        case string(StringLiteral)
     }
     private enum Word {
         case primitive((Forth) throws -> Void), body([Instruction]), value(UInt32)
@@ -24,6 +30,8 @@ final class Forth {
     private var depth = 0
     var read: ((UInt32, Int) throws -> UInt32)?
     var write: ((UInt32, Int, UInt32) throws -> Void)?
+    /// Store bytes in guest memory; true requests definition-lifetime storage.
+    var storeString: (([UInt8], Bool) throws -> UInt32)?
 
     init() {
         primitive("dup") { f in let x = try f.pop(); try f.push(x); try f.push(x) }
@@ -138,6 +146,8 @@ final class Forth {
                     else { define(name, .body([.literal(x)])) }
                 case "to": try assign(try valueID(parser.required()))
                 case "h#", "d#": try push(number(try parser.required(), radix: token.lowercased() == "h#" ? 16 : 10))
+                case "\"", "s\"":
+                    try pushString(parser.string(hexSequences: token == "\""), persistent: false)
                 default: try execute(resolve(token))
                 }
             }
@@ -169,6 +179,13 @@ final class Forth {
         return id
     }
     private func assign(_ id: Int) throws { words[id] = .value(try pop()) }
+    @discardableResult
+    private func pushString(_ bytes: [UInt8], persistent: Bool) throws -> UInt32 {
+        guard let storeString else { throw Fault(code: -9, description: "no guest string storage") }
+        let address = try storeString(bytes, persistent)
+        try push(address); try push(UInt32(bytes.count))
+        return address
+    }
     private func tick() throws {
         guard remaining > 0 else { throw Fault(code: -256, description: "Forth execution budget exhausted") }
         remaining -= 1
@@ -178,6 +195,12 @@ final class Forth {
         switch instruction {
         case .literal(let x): try push(x)
         case .assign(let id): try assign(id)
+        case .string(let literal):
+            if let address = literal.address {
+                try push(address); try push(UInt32(literal.bytes.count))
+            } else {
+                literal.address = try pushString(literal.bytes, persistent: true)
+            }
         case .call(let id):
             guard depth < 128 else { throw Fault(code: -5, description: "Forth call depth exceeded") }
             depth += 1
@@ -223,6 +246,8 @@ final class Forth {
                 guard let (kind, at) = controls.popLast(), kind == "begin" else { throw mismatch() }
                 code.append(token.lowercased() == "until" ? .branchZero(at) : .branch(at))
             case "to": code.append(.assign(try valueID(parser.required())))
+            case "\"", "s\"":
+                code.append(.string(StringLiteral(try parser.string(hexSequences: token == "\""))))
             case "h#", "d#":
                 code.append(.literal(try number(parser.required(), radix: token.lowercased() == "h#" ? 16 : 10)))
             default: code.append(try resolve(token))
@@ -256,6 +281,48 @@ final class Forth {
         mutating func required() throws -> String {
             guard let token = try next() else { throw Fault(code: -16, description: "missing Forth name") }
             return token
+        }
+        /// IEEE 1275 Annex A: quote followed by '(' starts hexadecimal byte pairs.
+        /// Only the word's single delimiter is skipped; string whitespace is data.
+        mutating func string(hexSequences: Bool) throws -> [UInt8] {
+            if index < bytes.count && bytes[index] <= 32 { index += 1 }
+            var output: [UInt8] = []
+            func hex(_ byte: UInt8) -> UInt8? {
+                switch byte {
+                case 48...57: return byte - 48
+                case 65...70: return byte - 55
+                case 97...102: return byte - 87
+                default: return nil
+                }
+            }
+            func append(_ byte: UInt8) throws {
+                guard output.count < 65536 else { throw Fault(code: -18, description: "Forth string too long") }
+                output.append(byte)
+            }
+            while index < bytes.count {
+                let byte = bytes[index]; index += 1
+                if byte != 34 { try append(byte); continue }
+                if !hexSequences || index == bytes.count { return output }
+                if bytes[index] <= 32 { index += 1; return output }
+                guard bytes[index] == 40 else {
+                    throw Fault(code: -16, description: "invalid Forth string delimiter")
+                }
+                index += 1
+                while index < bytes.count && bytes[index] != 41 {
+                    guard let high = hex(bytes[index]) else { index += 1; continue }
+                    index += 1
+                    guard index < bytes.count, let low = hex(bytes[index]) else {
+                        throw Fault(code: -16, description: "incomplete Forth hex byte")
+                    }
+                    index += 1
+                    try append(high * 16 + low)
+                }
+                guard index < bytes.count else {
+                    throw Fault(code: -16, description: "unterminated Forth hex sequence")
+                }
+                index += 1
+            }
+            return output
         }
     }
 }

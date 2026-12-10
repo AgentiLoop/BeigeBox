@@ -51,10 +51,15 @@ final class DR2PlatformIdentityTests: XCTestCase {
         try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true)
     }
 
+    func testLocalGossamerMissing53C94Trace() throws {
+        try traceIdentity(propertyName: "compatible", dbdmaNode: true, addressProperty: "AAPL,address", followHammerhead: true, dmaRegisters: true, followESCC: true, esccNode: true, meshNode: true, meshRegisters: true, follow53C94: true)
+    }
+
     private func traceIdentity(propertyName: String, dbdmaNode: Bool = false, addressProperty: String? = nil,
                                followHammerhead: Bool = false, dmaRegisters: Bool = false,
                                followESCC: Bool = false, esccNode: Bool = false,
-                               meshNode: Bool = false, meshRegisters: Bool = false) throws {
+                               meshNode: Bool = false, meshRegisters: Bool = false,
+                               follow53C94: Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_DR2_TRACE_IMAGE"] else {
             throw XCTSkip("Requires a local DR2 CD image")
         }
@@ -234,6 +239,12 @@ final class DR2PlatformIdentityTests: XCTestCase {
         var meshBases: [UInt32] = []
         var meshSecondSearch: [String] = []
         var meshNextSearch: [String] = []
+        var scsiExternalResult: UInt32?
+        var scsiExternalOffset: UInt32?
+        var scsiExternalBase: UInt32?
+        var scsiExternalDestination: UInt32?
+        var audioSearches: [[String]] = []
+        var audioResults: [UInt32] = []
         for _ in 0..<2_000_000 {
             if fault != nil || client.exited { break }
             if cpu.pc == 0x123730 { entered = true }
@@ -241,6 +252,21 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 let instruction = try cpu.fetchInstruction()
                 tail.append("pc=\(String(cpu.pc, radix: 16)) op=\(String(instruction, radix: 16)) r3=\(String(cpu.gpr[3], radix: 16)) r4=\(String(cpu.gpr[4], radix: 16))")
                 if tail.count > 32 { tail.removeFirst() }
+                if follow53C94 {
+                    if cpu.pc == 0x1A8928 { scsiExternalResult = cpu.gpr[3] }
+                    if cpu.pc == 0x1A80C8 { scsiExternalOffset = cpu.gpr[3] }
+                    if cpu.pc == 0x1A80D0 {
+                        XCTAssertEqual(instruction, 0x907D0038)
+                        scsiExternalBase = cpu.gpr[3]
+                        scsiExternalDestination = cpu.gpr[29] + 0x38
+                    }
+                    if cpu.pc == 0x1A89B4 || cpu.pc == 0x1A89D0 {
+                        audioSearches.append([string(cpu.gpr[3]), string(cpu.gpr[4])])
+                    }
+                    if cpu.pc == 0x1A89B8 || cpu.pc == 0x1A89D4 {
+                        audioResults.append(cpu.gpr[3])
+                    }
+                }
                 if meshNode {
                     if cpu.pc == 0x1A87D8 { meshPackage = try machine.bus.read(cpu.gpr[1] + 0x38) }
                     if cpu.pc == 0x1A887C { meshSecondSearch = [string(cpu.gpr[3]), string(cpu.gpr[4])] }
@@ -262,8 +288,10 @@ final class DR2PlatformIdentityTests: XCTestCase {
                     if cpu.pc == 0x1A80B0 || cpu.pc == 0x1A80C0 { meshBases.append(cpu.gpr[3]) }
                     if cpu.pc == 0x1A8924 {
                         meshNextSearch = [string(cpu.gpr[3]), string(cpu.gpr[4])]
-                        stop = "MESH successor"
-                        break
+                        if !follow53C94 {
+                            stop = "MESH successor"
+                            break
+                        }
                     }
                 }
                 if followESCC && cpu.pc == 0x1A8760 { esccResult = cpu.gpr[3] }
@@ -376,8 +404,8 @@ final class DR2PlatformIdentityTests: XCTestCase {
         XCTAssertEqual(unsupported, propertyName == "model")
         XCTAssertEqual(comparisons.last, propertyName == "compatible" ? "AAPL,Gossamer" : "AAPL,3500")
         XCTAssertNil(fault)
-        XCTAssertEqual(dispatchCalls, addressProperty == nil || (followHammerhead && !dmaRegisters) || (followESCC && !meshRegisters) ? 2 : 0)
-        XCTAssertEqual(messages, meshRegisters ? [] : followESCC ? [esccNode
+        XCTAssertEqual(dispatchCalls, follow53C94 || addressProperty == nil || (followHammerhead && !dmaRegisters) || (followESCC && !meshRegisters) ? 2 : 0)
+        XCTAssertEqual(messages, follow53C94 ? ["panic: Uhmmm.. I can't get this machine's audio offset\n"] : meshRegisters ? [] : followESCC ? [esccNode
             ? "panic: Uhmmm.. I can't get this machine's scsi internal offset\n"
             : "panic: Uhmmm.. I can't get this machine's serial offset\n"] : followHammerhead && !dmaRegisters ? ["panic: Uhmmm.. I can't get this machine's dma offset\n"] : addressProperty != nil ? [] : [propertyName == "compatible"
             ? "panic: Uhmmm.. I can't get this machine's io base address\n"
@@ -425,7 +453,7 @@ final class DR2PlatformIdentityTests: XCTestCase {
         if followESCC {
             XCTAssertEqual(esccResult, esccNode ? 1 : UInt32.max)
             XCTAssertEqual(esccProperties, esccNode ? ["device_type", "name"] : [])
-            XCTAssertEqual(stop, meshRegisters ? "MESH successor" : "recursive dispatch")
+            XCTAssertEqual(stop, meshRegisters && !follow53C94 ? "MESH successor" : "recursive dispatch")
             XCTAssertEqual(queries, ["compatible", "model", "clock-frequency", "AAPL,address", "reg"])
             XCTAssertEqual(serialOffset, esccNode ? 0x12000 : nil)
             XCTAssertEqual(meshSearch, esccNode ? ["name", "mesh"] : [])
@@ -453,6 +481,16 @@ final class DR2PlatformIdentityTests: XCTestCase {
                 XCTAssertEqual(try machine.bus.read(0x25AAA8), addressWords[0] + meshWords[2])
             }
             print("DR2 MESH reg=\(meshRegisterResults) offsets=\(meshOffsets) bases=\(meshBases) next=\(meshNextSearch)")
+        }
+        if follow53C94 {
+            XCTAssertEqual(scsiExternalResult, UInt32.max)
+            XCTAssertEqual(scsiExternalOffset, 0)
+            XCTAssertEqual(scsiExternalBase, addressWords[0])
+            XCTAssertEqual(scsiExternalDestination, 0x25AAAC)
+            XCTAssertEqual(try machine.bus.read(0x25AAAC), addressWords[0])
+            XCTAssertEqual(audioSearches, [["device_type", "davbus"], ["device_type", "sound"]])
+            XCTAssertEqual(audioResults, [UInt32.max, UInt32.max])
+            print("DR2 absent 53c94 result=\(String(describing: scsiExternalResult)) offset=\(String(describing: scsiExternalOffset)) base=\(String(describing: scsiExternalBase)) audio=\(audioSearches) results=\(audioResults)")
         }
         print("DR2 Gossamer property=\(propertyName) supplied=\(supplied) comparisons=\(comparisons) retired=\(cpu.retired) stop=\(stop) fault=\(String(describing: fault)) messages=\(messages)")
         print("DR2 Gossamer tail:\n" + tail.joined(separator: "\n"))

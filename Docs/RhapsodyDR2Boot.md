@@ -1986,3 +1986,55 @@ release,full-tests}.log`. No external implementation was copied and no external
 specification verification was performed. Registry `{}` supplied no parity
 destinations; assumed none configured and performed no mirroring.
 
+## Cycle 39: verify address-cell consumption and propagation (2026-12-10)
+
+Commit `768e736` adds two local-media address-property cases to
+`Tests/BeigeBoxCoreTests/DR2PlatformIdentityTests.swift`. The existing synthetic
+DBDMA node supplies either `AAPL,address` or `assigned-addresses`, through the
+CI interceptor and actual loader serialization. These are deliberately
+distinct sentinel values, **not proposed physical hardware addresses**.
+Production firmware, mappings and guest media remain unchanged.
+
+The successful lookup's output pointer and byte length are checked, and every
+returned byte is compared with the injected big-endian payload
+(`DR2PlatformIdentityTests.swift:157–165`). The measured consumption is:
+
+- A four-byte `AAPL,address` containing **0x12340000** returns success (1).
+  The fallback `assigned-addresses` lookup is not reached. At the return to
+  caller PC **0x1A805C**, r3 contains **0x12340000**.
+- With `AAPL,address` absent, a 20-byte `assigned-addresses` payload contains
+  five distinct words: **0x12340000, 0x23450000, 0x34560000, 0x45670000,
+  0x56780000**. The first lookup returns 0xFFFFFFFF and the fallback returns
+  1. The trace executes word **0x80690008** at **0x1A8500** and returns
+  **0x34560000**, the third cell, in r3 at **0x1A805C**.
+- For both cases the selected value is copied unchanged into **0x25AA78**
+  and **0x25AA7C**. No address adjustment is observed between the selected
+  property cell and these stored values. The assertions cover the lookup
+  sequence, return codes, returned value and both stored words
+  (`DR2PlatformIdentityTests.swift:208–215`).
+
+Both runs then reach call PC **0x1A857C** with search arguments **`name`**
+and **`hammerhead`**, which the regression asserts before stopping
+(`DR2PlatformIdentityTests.swift:132–139,210–215`). They stop after
+**42778015** retired instructions for `AAPL,address` and **42778270** for
+`assigned-addresses`, with no CPU exception, captured panic or recursive
+console-dispatch entry. The test does not continue into hardware access using
+the sentinel addresses. It therefore demonstrates consumption and propagation,
+not a usable MMIO mapping or a complete platform-property encoding.
+
+All five platform-identity cases pass, including the three previous controls.
+Debug/release builds pass; full local-media suite: **453 tests, 10 skipped,
+zero failures**. The existing host gettext deployment-target linker warning
+remains nonfatal. Evidence: `/tmp/dr2-address-{build,trace,regression-build,
+regressions,final-build,release,full-tests}.log`. Temporary per-instruction
+address prints were removed; the retained tail remains bounded to 32 entries.
+
+Next establish the actual emulated I/O base and follow the `hammerhead`
+lookup before choosing production firmware properties. The sentinel experiment
+does not establish the physical base, PCI configuration, or firmware mapping
+contract. The original production kernel-entry translation fault remains;
+successful kernel initialization, OS boot, installation and running are still
+unverified. No external implementation was copied, no external specification
+verification was performed and no media was changed. Registry `{}` supplies
+no parity destinations; assumed none configured and performed no mirroring.
+

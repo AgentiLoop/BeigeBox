@@ -58,6 +58,68 @@ final class DirectBootTests: XCTestCase {
         try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 64 << 20)
     }
 
+    func testClientPropertiesAndStreamsUseMappedBuffersAcrossPages() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let map = "hex 200000 8000 1000 0 \" map\" \" /mmu\" open-dev $call-method "
+            + "300000 9000 1000 0 \" map\" \" /mmu\" open-dev $call-method"
+        XCTAssertEqual(try interpret(map, machine: machine, client: client), [0])
+        XCTAssertEqual(try machine.cpu.translate(0x8FFE, kind: .write), 0x200FFE)
+        XCTAssertEqual(try machine.cpu.translate(0x9000, kind: .write), 0x300000)
+        let bytes = Array("mapped-property".utf8) + [0]
+        for (offset, byte) in bytes.enumerated() {
+            try machine.cpu.store(0x8FFE + UInt32(offset), 1, UInt32(byte))
+        }
+        for (offset, byte) in (Array("test-property".utf8) + [0]).enumerated() {
+            try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        XCTAssertEqual(try service("setprop", [1, 0x4000, 0x8FFE, UInt32(bytes.count)], machine: machine, client: client), UInt32(bytes.count))
+        XCTAssertEqual(try service("getprop", [1, 0x4000, 0x8FFF, UInt32(bytes.count)], machine: machine, client: client), UInt32(bytes.count))
+        XCTAssertEqual(try (0..<bytes.count).map { UInt8(try machine.cpu.load(0x8FFF + UInt32($0), 1)) }, bytes)
+        XCTAssertEqual(try machine.bus.read(0x8FFF, width: 1), 0)
+        XCTAssertEqual(try interpret("hex aabbccdd 8ffe ! 8ffe @", returns: 2, machine: machine, client: client), [0, 0xAABBCCDD])
+        let handle = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertEqual(try service("read", [handle, 0x8FFE, 4], machine: machine, client: client), 4)
+        XCTAssertEqual(try machine.bus.read(0x200FFE, width: 2), 0x4552)
+        XCTAssertEqual(try machine.bus.read(0x300000, width: 2), 0x0200)
+        // Move the argument array and service name off their identity-mapped pages too.
+        let pageTable = FirmwarePageTable(machine: machine, limit: UInt32(machine.bus.ramSize - 0x10_0000))
+        try pageTable.map(physical: 0x400000, virtual: 0x1000, size: 0x1000, mode: 0)
+        for (offset, byte) in (Array("milliseconds".utf8) + [0]).enumerated() {
+            try machine.cpu.store(0x1100 + UInt32(offset), 1, UInt32(byte))
+        }
+        for (offset, value): (Int, UInt32) in [0x1100, 0, 1, 0xDEADBEEF].enumerated() {
+            try machine.cpu.store(0x1000 + UInt32(offset * 4), 4, value)
+        }
+        machine.cpu.gpr[3] = 0x1000
+        client.handle(machine.cpu)
+        XCTAssertEqual(machine.cpu.gpr[3], 0)
+        XCTAssertNotEqual(try machine.bus.read(0x40000C), 0xDEADBEEF)
+    }
+
+    func testPersistentPropertyCanExceedTemporaryStringLimit() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let count = 70000
+        let bytes = (0..<count).map { UInt8(truncatingIfNeeded: $0) }
+        machine.bus.writeDMA(0x100000, bytes: bytes[...])
+        for (offset, byte) in (Array("large-property".utf8) + [0]).enumerated() {
+            try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+        }
+        XCTAssertEqual(try service("setprop", [1, 0x4000, 0x100000, UInt32(count)], machine: machine, client: client), UInt32(count))
+        let result = try interpret("\" large-property\" 1 get-package-property", returns: 4, machine: machine, client: client)
+        XCTAssertEqual(Array(result.prefix(3)), [0, 0, UInt32(count)])
+        XCTAssertEqual(Array(machine.bus.ram[Int(result[3])..<(Int(result[3]) + count)]), bytes)
+        try machine.bus.write(0x100000, width: 1, value: 0xA5)
+        XCTAssertEqual(try service("setprop", [1, 0x4000, 0x100000, 1], machine: machine, client: client), 1)
+        let updated = try interpret("\" large-property\" 1 get-package-property drop drop c@", returns: 2, machine: machine, client: client)
+        XCTAssertEqual(updated, [0, 0xA5])
+    }
+
     func testDR2DisplayOpensAndExecutesGuestFramebufferMethods() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }

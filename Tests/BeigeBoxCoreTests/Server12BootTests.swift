@@ -1,0 +1,92 @@
+import Foundation
+import XCTest
+@testable import BeigeBoxCore
+
+final class Server12BootTests: XCTestCase {
+    func testLocalKernelHandoff() throws {
+        guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_SERVER12_IMAGE"] else {
+            throw XCTSkip("Requires a local Mac OS X Server 1.2 CD image")
+        }
+        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 256 << 20)
+        let url = URL(fileURLWithPath: path)
+        try machine.attach(.cdrom, image: url, channel: 0)
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat,
+                                                      arguments: "/boot-disk:11,\\mach_kernel")
+        let cpu = machine.cpu
+        defer {
+            print(String(format: "STOP pc=%08X lr=%08X retired=%llu", cpu.pc, cpu.lr, cpu.retired))
+            print("GPR", (0..<32).map { String(format: "r%d=%08X", $0, cpu.gpr[$0]) }.joined(separator: " "))
+        }
+        var programException: UInt32?
+        cpu.exceptionHook = { vector, pc, status in
+            if vector == 0x700 && programException == nil {
+                programException = pc
+                print(String(format: "PROGRAM pc=%08X status=%08X retired=%llu", pc, status, cpu.retired))
+                print("TRAP GPR", (0..<32).map { String(format: "r%d=%08X", $0, cpu.gpr[$0]) }.joined(separator: " "))
+                print(String(format: "TRAP lr=%08X", cpu.lr))
+                var frame = cpu.gpr[1]
+                for _ in 0..<12 {
+                    guard let next = try? cpu.load(frame, 4), next > frame,
+                          let link = try? cpu.load(next + 8, 4) else { break }
+                    print(String(format: "FRAME %08X lr=%08X", next, link))
+                    frame = next
+                }
+                for register in [3, 4] {
+                    let address = cpu.gpr[register]
+                    let bytes = (0..<80).compactMap { try? cpu.load(address &+ UInt32($0), 1) }.map { UInt8($0) }
+                    print("TRAP TEXT r\(register)", String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self))
+                }
+            }
+        }
+        var firmwareFailures: [String] = []
+        client.log = { line in
+            if line.contains("failed") || line.contains("not implemented") {
+                firmwareFailures.append(line)
+                print("OF", line)
+            }
+        }
+        var rootModel: String?
+        var console: [UInt8] = []
+        var line: [UInt8] = []
+        let budget = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SERVER12_STEPS"] ?? "1500000000") ?? 1_500_000_000
+        while cpu.retired < budget && programException == nil && !client.exited {
+            try machine.run(100_000) { cpu in
+                // These symbols belong to the kernel shipped on the local Server 1.2 CD.
+                if cpu.pc == 0x224BB4 && rootModel == nil {
+                    guard let pointer = try? cpu.load(cpu.gpr[1] + 60, 4) else { return }
+                    var bytes: [UInt8] = []
+                    for offset: UInt32 in 0..<64 {
+                        guard let value = try? cpu.load(pointer + offset, 1) else { break }
+                        let byte = UInt8(value)
+                        if byte == 0 { break }
+                        bytes.append(byte)
+                    }
+                    rootModel = String(decoding: bytes, as: UTF8.self)
+                    print("MODEL", rootModel ?? "<missing>")
+                }
+                if cpu.pc == 0x14CA08 {
+                    let byte = UInt8(truncatingIfNeeded: cpu.gpr[3])
+                    console.append(byte)
+                    line.append(byte)
+                    if byte == 10 || line.count == 256 {
+                        print("KERNEL", String(decoding: line, as: UTF8.self))
+                        line.removeAll(keepingCapacity: true)
+                    }
+                }
+            }
+        }
+        let output = String(decoding: console, as: UTF8.self)
+        print("SERVER12 retired=\(cpu.retired) pc=\(String(cpu.pc, radix: 16))")
+        if !line.isEmpty { print("KERNEL", String(decoding: line, as: UTF8.self)) }
+        XCTAssertEqual(rootModel, "AAPL,Gossamer", "The serialized device tree must retain the firmware model")
+        XCTAssertTrue(output.contains("Kernel Release 5.6:"), "The kernel must advance beyond platform detection")
+        XCTAssertTrue(output.contains("Registering: AppleOHare"), "The PCI mac-io driver must initialize")
+        XCTAssertTrue(output.contains("Registering: event0"), "Startup must pass PCI device initialization")
+        XCTAssertTrue(output.contains("Registering: kmDevice0"), "Startup must reach console device registration")
+        XCTAssertFalse(output.lowercased().contains("panic"), output)
+        XCTAssertNil(programException)
+        XCTAssertFalse(client.exited)
+        XCTAssertFalse(firmwareFailures.contains { $0.contains("Forth string too long") })
+        // This is a kernel-handoff regression, not proof of installer readiness.
+    }
+}

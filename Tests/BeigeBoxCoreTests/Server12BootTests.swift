@@ -68,6 +68,16 @@ final class Server12BootTests: XCTestCase {
         var reachedUserMode = false
         var consoleRegistered = false
         var waitCallers = Set<UInt32>()
+        let traceStartup = ProcessInfo.processInfo.environment["BEIGEBOX_SERVER12_TRACE_STARTUP"] == "1"
+        var startupCalls = 0
+        func guestText(_ address: UInt32, limit: Int = 256) -> String {
+            var bytes: [UInt8] = []
+            for offset in 0..<limit {
+                guard let value = try? cpu.load(address &+ UInt32(offset), 1), value != 0 else { break }
+                bytes.append(UInt8(truncatingIfNeeded: value))
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
         let budget = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SERVER12_STEPS"] ?? "2000000000") ?? 2_000_000_000
         while cpu.retired < budget && programException == nil && !client.exited {
             if !keyInjected && cpu.retired >= 400_000_000 && driverHits[0x15B828, default: 0] > 0 {
@@ -79,7 +89,24 @@ final class Server12BootTests: XCTestCase {
                 if cpu.msr & 0x4000 != 0 {
                     if !reachedUserMode { print(String(format: "USER pc=%08X retired=%llu", cpu.pc, cpu.retired)) }
                     reachedUserMode = true
+                    if traceStartup && startupCalls < 1000 && [4, 5, 59].contains(cpu.gpr[0]),
+                       (try? cpu.load(cpu.pc, 4)) == 0x44000002 {
+                        if cpu.gpr[0] == 4 {
+                            print(String(format: "STARTUP write fd=%u text=%@ retired=%llu", cpu.gpr[3], guestText(cpu.gpr[4], limit: min(Int(cpu.gpr[5]), 512)), cpu.retired))
+                        } else {
+                            print(String(format: "STARTUP %@ path=%@ retired=%llu", cpu.gpr[0] == 59 ? "exec" : "open", guestText(cpu.gpr[3]), cpu.retired))
+                        }
+                        startupCalls += 1
+                    }
                     return
+                }
+                if traceStartup && startupCalls < 1000 {
+                    switch cpu.pc {
+                    case 0xAC390, 0xAC85C:
+                        print(String(format: "STARTUP %@ proc=%08X retired=%llu", cpu.pc == 0xAC390 ? "exit" : "wait4", cpu.gpr[3], cpu.retired))
+                        startupCalls += 1
+                    default: break
+                    }
                 }
                 if cpu.pc == 0x7729C {
                     rootMountResult = cpu.gpr[3]

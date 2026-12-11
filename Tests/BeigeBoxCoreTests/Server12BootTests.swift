@@ -53,7 +53,9 @@ final class Server12BootTests: XCTestCase {
             0x153F04: "AppleCuda probe", 0x153FD8: "AppleCuda init",
             0x158A28: "IOADBBus probe", 0x158B28: "IOADBBus init",
             0x15B8F0: "PPCKeyboard probe", 0x15B828: "PPCKeyboard kbdInit",
-            0x15B71C: "PPCKeyboard interrupt", 0x203698: "IODeviceTreeBus probeBus"
+            0x15B71C: "PPCKeyboard interrupt", 0x203698: "IODeviceTreeBus probeBus",
+            0x10B378: "autoconf", 0x10B444: "autoconf complete",
+            0x1C4390: "configureThread", 0xC9B4: "vfs_mountroot", 0x77114: "ffs_mountroot"
         ]
         defer {
             for address in driverEntries.keys.sorted() {
@@ -62,6 +64,8 @@ final class Server12BootTests: XCTestCase {
         }
         var keyInjected = false
         var keyTransitions: [UInt32] = []
+        var consoleRegistered = false
+        var waitCallers = Set<UInt32>()
         let budget = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SERVER12_STEPS"] ?? "1500000000") ?? 1_500_000_000
         while cpu.retired < budget && programException == nil && !client.exited {
             if !keyInjected && cpu.retired >= 400_000_000 && driverHits[0x15B828, default: 0] > 0 {
@@ -70,6 +74,16 @@ final class Server12BootTests: XCTestCase {
                 keyInjected = true
             }
             try machine.run(100_000) { cpu in
+                if consoleRegistered && cpu.pc == 0xEA644 && waitCallers.count < 32 && waitCallers.insert(cpu.lr).inserted {
+                    print(String(format: "WAIT event=%08X caller=%08X retired=%llu", cpu.gpr[3], cpu.lr, cpu.retired))
+                    var frame = cpu.gpr[1]
+                    for _ in 0..<10 {
+                        guard let next = try? cpu.load(frame, 4), next > frame,
+                              let link = try? cpu.load(next + 8, 4) else { break }
+                        print(String(format: "WAIT FRAME %08X lr=%08X", next, link))
+                        frame = next
+                    }
+                }
                 if cpu.pc == 0x15B538 {
                     keyTransitions.append(cpu.gpr[3])
                     print("KEY transition", cpu.gpr[3], cpu.gpr[4])
@@ -98,6 +112,7 @@ final class Server12BootTests: XCTestCase {
                     console.append(byte)
                     line.append(byte)
                     if byte == 10 || line.count == 256 {
+                        if String(decoding: line, as: UTF8.self).contains("Registering: kmDevice0") { consoleRegistered = true }
                         print("KERNEL", String(decoding: line, as: UTF8.self))
                         line.removeAll(keepingCapacity: true)
                     }

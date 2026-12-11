@@ -60,9 +60,20 @@ final class Server12BootTests: XCTestCase {
                 print("DRIVER \(driverEntries[address]!) hits=\(driverHits[address, default: 0])")
             }
         }
+        var keyInjected = false
+        var keyTransitions: [UInt32] = []
         let budget = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SERVER12_STEPS"] ?? "1500000000") ?? 1_500_000_000
         while cpu.retired < budget && programException == nil && !client.exited {
+            if !keyInjected && cpu.retired >= 400_000_000 && driverHits[0x15B828, default: 0] > 0 {
+                machine.cuda.key(0, down: true)
+                machine.cuda.key(0, down: false)
+                keyInjected = true
+            }
             try machine.run(100_000) { cpu in
+                if cpu.pc == 0x15B538 {
+                    keyTransitions.append(cpu.gpr[3])
+                    print("KEY transition", cpu.gpr[3], cpu.gpr[4])
+                }
                 if let name = driverEntries[cpu.pc] {
                     driverHits[cpu.pc, default: 0] += 1
                     if driverHits[cpu.pc] == 1 {
@@ -98,9 +109,13 @@ final class Server12BootTests: XCTestCase {
         if !line.isEmpty { print("KERNEL", String(decoding: line, as: UTF8.self)) }
         XCTAssertEqual(rootModel, "AAPL,Gossamer", "The serialized device tree must retain the firmware model")
         XCTAssertTrue(output.contains("Kernel Release 5.6:"), "The kernel must advance beyond platform detection")
-        XCTAssertTrue(output.contains("Registering: AppleOHare"), "The PCI mac-io driver must initialize")
-        XCTAssertTrue(output.contains("Registering: event0"), "Startup must pass PCI device initialization")
-        XCTAssertTrue(output.contains("Registering: kmDevice0"), "Startup must reach console device registration")
+        XCTAssertTrue(output.contains("Registering: Cuda"), "The mac-io bus must enumerate CUDA")
+        XCTAssertTrue(output.contains("Registering: ADBBus"), "CUDA must discover the ADB bus")
+        XCTAssertTrue(output.contains("Registering: PPCKeyboard0"), "The ADB keyboard must register")
+        XCTAssertFalse(output.contains("No Keyboard Found"), output)
+        XCTAssertTrue(keyInjected)
+        XCTAssertEqual(keyTransitions, [0, 0x80], "The guest keyboard_updown handler must receive key down and up in order")
+        XCTAssertGreaterThan(driverHits[0x15B71C, default: 0], 0, "The guest must service the keyboard event")
         XCTAssertFalse(output.lowercased().contains("panic"), output)
         XCTAssertNil(programException)
         XCTAssertFalse(client.exited)

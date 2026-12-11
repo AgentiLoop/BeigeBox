@@ -48,9 +48,27 @@ final class Server12BootTests: XCTestCase {
         var rootModel: String?
         var console: [UInt8] = []
         var line: [UInt8] = []
+        var driverHits: [UInt32: Int] = [:]
+        let driverEntries: [UInt32: String] = [
+            0x153F04: "AppleCuda probe", 0x153FD8: "AppleCuda init",
+            0x158A28: "IOADBBus probe", 0x158B28: "IOADBBus init",
+            0x15B8F0: "PPCKeyboard probe", 0x15B828: "PPCKeyboard kbdInit",
+            0x15B71C: "PPCKeyboard interrupt", 0x203698: "IODeviceTreeBus probeBus"
+        ]
+        defer {
+            for address in driverEntries.keys.sorted() {
+                print("DRIVER \(driverEntries[address]!) hits=\(driverHits[address, default: 0])")
+            }
+        }
         let budget = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SERVER12_STEPS"] ?? "1500000000") ?? 1_500_000_000
         while cpu.retired < budget && programException == nil && !client.exited {
             try machine.run(100_000) { cpu in
+                if let name = driverEntries[cpu.pc] {
+                    driverHits[cpu.pc, default: 0] += 1
+                    if driverHits[cpu.pc] == 1 {
+                        print(String(format: "DRIVER %@ pc=%08X retired=%llu", name, cpu.pc, cpu.retired))
+                    }
+                }
                 // These symbols belong to the kernel shipped on the local Server 1.2 CD.
                 if cpu.pc == 0x224BB4 && rootModel == nil {
                     guard let pointer = try? cpu.load(cpu.gpr[1] + 60, 4) else { return }

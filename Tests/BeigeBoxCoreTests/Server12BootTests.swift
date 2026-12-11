@@ -11,7 +11,7 @@ final class Server12BootTests: XCTestCase {
         let url = URL(fileURLWithPath: path)
         try machine.attach(.cdrom, image: url, channel: 0)
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat,
-                                                      arguments: "/boot-disk:11,\\mach_kernel")
+                                                      arguments: "/boot-disk:11,\\mach_kernel rd=cdrom")
         let cpu = machine.cpu
         defer {
             print(String(format: "STOP pc=%08X lr=%08X retired=%llu", cpu.pc, cpu.lr, cpu.retired))
@@ -64,9 +64,11 @@ final class Server12BootTests: XCTestCase {
         }
         var keyInjected = false
         var keyTransitions: [UInt32] = []
+        var rootMountResult: UInt32?
+        var reachedUserMode = false
         var consoleRegistered = false
         var waitCallers = Set<UInt32>()
-        let budget = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SERVER12_STEPS"] ?? "1500000000") ?? 1_500_000_000
+        let budget = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SERVER12_STEPS"] ?? "2000000000") ?? 2_000_000_000
         while cpu.retired < budget && programException == nil && !client.exited {
             if !keyInjected && cpu.retired >= 400_000_000 && driverHits[0x15B828, default: 0] > 0 {
                 machine.cuda.key(0, down: true)
@@ -74,6 +76,15 @@ final class Server12BootTests: XCTestCase {
                 keyInjected = true
             }
             try machine.run(100_000) { cpu in
+                if cpu.msr & 0x4000 != 0 {
+                    if !reachedUserMode { print(String(format: "USER pc=%08X retired=%llu", cpu.pc, cpu.retired)) }
+                    reachedUserMode = true
+                    return
+                }
+                if cpu.pc == 0x7729C {
+                    rootMountResult = cpu.gpr[3]
+                    print("ROOT MOUNT result", cpu.gpr[3])
+                }
                 if consoleRegistered && cpu.pc == 0xEA644 && waitCallers.count < 32 && waitCallers.insert(cpu.lr).inserted {
                     print(String(format: "WAIT event=%08X caller=%08X retired=%llu", cpu.gpr[3], cpu.lr, cpu.retired))
                     var frame = cpu.gpr[1]
@@ -131,6 +142,9 @@ final class Server12BootTests: XCTestCase {
         XCTAssertTrue(keyInjected)
         XCTAssertEqual(keyTransitions, [0, 0x80], "The guest keyboard_updown handler must receive key down and up in order")
         XCTAssertGreaterThan(driverHits[0x15B71C, default: 0], 0, "The guest must service the keyboard event")
+        XCTAssertTrue(output.contains("root on sd0"), "Boot arguments must select the CD without a root-device prompt")
+        XCTAssertEqual(rootMountResult, 0, "The guest must mount the CD's UFS root successfully")
+        XCTAssertTrue(reachedUserMode, "Startup must enter user mode after mounting root")
         XCTAssertFalse(output.lowercased().contains("panic"), output)
         XCTAssertNil(programException)
         XCTAssertFalse(client.exited)

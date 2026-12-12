@@ -70,7 +70,7 @@ Open `Package.swift` in Xcode to browse the package; there is no Xcode applicati
 
 ## The app
 
-`Bundle/make-app.sh` builds `.build/BeigeBox.app` (this Mac's architecture, with its "BB" icon, libslirp and its libraries inside, ad-hoc signed; `SIGN_ID` names another identity). Opened from the Finder it shows its window as MacXT does: a toolbar with the ROM, Hard Disk and CD-ROM, then Start, Pause and Reset, and Machine, Disk and Window menus for memory, CPU speed, JIT, host routines, graphics, display and network. These choices are kept and apply at Start, which starts BeigeBox with them as command-line options; Pause and Reset act on the running machine. `.build/BeigeBox.app/Contents/MacOS/BeigeBox` also takes every command-line option below, and a `--display` run started from Terminal gets the same toolbar and menus.
+`Bundle/make-app.sh` builds `.build/BeigeBox.app` (this Mac's architecture, with its "BB" icon, libslirp and its libraries inside, ad-hoc signed; `SIGN_ID` names another identity). Opened from the Finder it shows its window as MacXT does: a toolbar with the ROM, Hard Disk and CD-ROM, then Start, Pause and Reset, and Machine, Disk and Window menus for memory, CPU speed, JIT, host routines, graphics, display and network. These choices are kept and apply at Start, which starts BeigeBox with them as command-line options; Machine › NVRAM File… / New NVRAM File… / No NVRAM File chooses the NVRAM file (`--nvram`), and Machine › Command-Line Options… shows every option of the next Start as one command line to edit by hand, including options with no menu such as `--boot-args` or `--disk-unit`. Pause and Reset act on the running machine. `.build/BeigeBox.app/Contents/MacOS/BeigeBox` also takes every command-line option below, and a `--display` run started from Terminal gets the same toolbar and menus.
 
 ## Running each system
 
@@ -131,6 +131,7 @@ Its kernel calibrates the CPU clock with a timing loop; below 134.5 million inst
 | `--physical-cdrom DEVICE` / `--list-optical` | real data CD/DVD, read-only |
 | `--disk PATH` / `--disk-unit 0\|1` | writable IDE hard-disk image, master or slave |
 | `--new-disk-mib N` | create a blank image at `--disk PATH` if missing (16…8192) |
+| `--nvram PATH` | keep the 8 KiB NVRAM (Open Firmware settings, nvramrc) in a file between runs; same as `BEIGEBOX_NVRAM` |
 | `--boot-device`, `--boot-file`, `--boot-command` | set Open Firmware boot variables |
 | `--direct-boot flat\|macho` / `--boot-args TEXT` | load a Rhapsody/Server secondary loader directly, firmware answered by the host |
 | `--graphics direct\|standard\|mach` | drawing mode, default mach (Mach64 engine) |

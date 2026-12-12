@@ -209,6 +209,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
                 + (settings.rom == nil ? "Choose a ROM" : "ROM: \(URL(fileURLWithPath: settings.rom!).lastPathComponent)")
                 + "\nHard disk: " + (settings.disk.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "none")
                 + "\nCD-ROM: " + (settings.cdName ?? "none")
+                + "\nNVRAM: " + (settings.nvram.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "none (starts empty)")
                 + "\n\nChoose the ROM, disks and settings in the toolbar or the Machine and Disk menus, then click Start."
             if window?.title != "BeigeBox" { window?.title = "BeigeBox" }
             refreshToolbar()
@@ -514,7 +515,12 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             item("Host Routines", #selector(toggleHostRoutines)),
             submenu("Graphics", LaunchSettings.graphicsModes.map { item($0.1, #selector(setGraphics(_:)), value: $0.0) }),
             submenu("Display", LaunchSettings.displays.map { item($0.1, #selector(setDisplay(_:)), value: $0.0) }),
-            item("Network", #selector(toggleNetwork))])
+            item("Network", #selector(toggleNetwork)),
+            .separator(),
+            item("NVRAM File…", #selector(chooseNVRAM)),
+            item("New NVRAM File…", #selector(newNVRAM)),
+            item("No NVRAM File", #selector(removeNVRAM)),
+            item("Command-Line Options…", #selector(editCommandLine))])
         _ = top("Disk", [item(Self.nextStart, nil),
                          item("Hard Disk Image…", #selector(chooseDisk)),
                          item("New Blank Hard Disk Image…", #selector(newDisk)),
@@ -557,6 +563,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         case #selector(toggleJIT): check(settings.jit)
         case #selector(toggleHostRoutines): check(settings.hostRoutines)
         case #selector(toggleNetwork): check(settings.network)
+        case #selector(removeNVRAM): return settings.nvram != nil
         case #selector(useDrive(_:)): check(value == settings.physicalCD)
         case #selector(removeDisk): return settings.disk != nil
         case #selector(ejectCD): return settings.cdrom != nil || settings.physicalCD != nil
@@ -636,6 +643,79 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         if let path = sender.representedObject as? String { change { $0.physicalCD = path; $0.cdrom = nil } }
     }
     @objc private func ejectCD() { change { $0.cdrom = nil; $0.physicalCD = nil } }
+
+    /// NVRAM holds Open Firmware's settings (boot-device, boot-command, nvramrc) that an
+    /// installer writes; the file keeps them from one run to the next (`--nvram`).
+    @objc private func chooseNVRAM() {
+        guard let path = choose("Choose an NVRAM file (8 KiB; it is written back as the machine runs)") else { return }
+        let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
+        if size != 8192 {
+            let alert = NSAlert()
+            alert.messageText = "\(URL(fileURLWithPath: path).lastPathComponent) is not an NVRAM file"
+            alert.informativeText = "An NVRAM file is exactly 8192 bytes; this one is \(size). Choose another file."
+            alert.runModal()
+            return
+        }
+        change { $0.nvram = path }
+    }
+
+    /// An NVRAM file that does not exist yet: the next Start begins with empty NVRAM and writes it there.
+    @objc private func newNVRAM() {
+        view?.releaseInput()
+        let panel = NSSavePanel()
+        panel.message = "Name the new NVRAM file; Start begins with empty NVRAM and keeps it there"
+        panel.nameFieldStringValue = settings.disk.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent + ".nvram" } ?? "BeigeBox.nvram"
+        if let disk = settings.disk { panel.directoryURL = URL(fileURLWithPath: disk).deletingLastPathComponent() }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if FileManager.default.fileExists(atPath: url.path) {
+            let alert = NSAlert()
+            alert.messageText = "\(url.lastPathComponent) already exists"
+            alert.informativeText = "To use it, choose Machine > NVRAM File…. BeigeBox does not replace an NVRAM file."
+            alert.runModal()
+            return
+        }
+        change { $0.nvram = url.path }
+    }
+
+    @objc private func removeNVRAM() { change { $0.nvram = nil } }
+
+    /// Every option of the next Start as one command line, to read, copy or edit by hand:
+    /// options with no menu (`--boot-args`, `--boot-device`, `--disk-unit`, …) included.
+    @objc private func editCommandLine() {
+        view?.releaseInput()
+        let field = NSTextField(string: settings.commandLine)
+        field.frame = NSRect(x: 0, y: 0, width: 620, height: 110)
+        field.usesSingleLineMode = false
+        field.cell?.wraps = true
+        field.cell?.isScrollable = false
+        field.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        var text = field.stringValue
+        while true {
+            let alert = NSAlert()
+            alert.messageText = "Command-Line Options"
+            alert.informativeText = "The options the next Start runs, as on a command line; see BeigeBox --help. "
+                + "--steps, --screenshot and --trace belong to a single run and are not kept. "
+                + "The display is chosen in Machine > Display."
+            field.stringValue = text
+            alert.accessoryView = field
+            alert.addButton(withTitle: "Apply")
+            alert.addButton(withTitle: "Cancel")
+            alert.window.initialFirstResponder = field
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            text = field.stringValue
+            do {
+                let options = try LaunchSettings.parse(text)
+                let display = settings.display
+                change { $0 = LaunchSettings(options: options, environment: display.isEmpty ? [:] : ["BEIGEBOX_DISPLAY": display]) }
+                return
+            } catch {
+                let problem = NSAlert()
+                problem.messageText = "These options cannot be used"
+                problem.informativeText = "\(error)"
+                problem.runModal()
+            }
+        }
+    }
 
     /// A blank image is made by the next Start (`--new-disk-mib`); an existing file is never overwritten.
     @objc private func newDisk() {

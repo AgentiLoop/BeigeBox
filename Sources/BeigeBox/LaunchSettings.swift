@@ -20,6 +20,9 @@ struct LaunchSettings: Codable, Equatable {
     /// `BEIGEBOX_DISPLAY`: "" (the 21-inch display), "hd" or "xhd".
     var display = ""
     var network = true
+    /// `--nvram`: the file the machine's NVRAM is loaded from and written back to; none
+    /// starts every run with empty NVRAM.
+    var nvram: String?
     /// Options no menu sets (`--boot-args`, `--disk-unit`, …), passed on unchanged.
     var other: [String: String] = [:]
 
@@ -47,6 +50,7 @@ struct LaunchSettings: Codable, Equatable {
         graphics = take("--graphics") ?? (options["--mach64"] == "off" ? "direct" : "mach")
         network = take("--ethernet") != "off"
         display = environment["BEIGEBOX_DISPLAY"]?.lowercased() ?? ""
+        nvram = take("--nvram") ?? environment["BEIGEBOX_NVRAM"]
         other = rest
     }
 
@@ -58,12 +62,55 @@ struct LaunchSettings: Codable, Equatable {
                  "--host-routines", hostRoutines ? "all" : "none", "--graphics", graphics]
         if let disk { args += ["--disk", disk] }
         if let physicalCD { args += ["--physical-cdrom", physicalCD] } else if let cdrom { args += ["--cdrom", cdrom] }
+        if let nvram { args += ["--nvram", nvram] }
         var other = self.other
         if !network { other["--ethernet"] = "off" } else if other["--ethernet"] == nil { other["--ethernet"] = "shared" }
         // A blank disk is made only for the image it was asked for.
         if other["--new-disk-mib"] != nil, let disk, FileManager.default.fileExists(atPath: disk) { other["--new-disk-mib"] = nil }
         for key in other.keys.sorted() { args += [key, other[key]!] }
         return args + ["--steps", "100000000000000", "--display"]
+    }
+
+    /// The options a person would type for these settings, quoted for a shell: what the
+    /// Command-Line Options window shows and edits.
+    var commandLine: String {
+        arguments.dropLast(3).map { word in
+            word.allSatisfy { $0.isLetter || $0.isNumber || "-_./=:,+@".contains($0) } ? word
+                : "'" + word.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }.joined(separator: " ")
+    }
+
+    /// Options typed as on a command line (quotes and backslashes as in a shell), checked
+    /// against the ones BeigeBox takes. `--survey` and `--display` take no value and are left out.
+    static func parse(_ text: String) throws -> [String: String] {
+        var words: [String] = [], word = "", quote: Character?, escaped = false, inWord = false
+        for c in text {
+            if escaped { word.append(c); escaped = false; continue }
+            if c == "\\" && quote != "'" { escaped = true; inWord = true; continue }
+            if let q = quote {
+                if c == q { quote = nil } else { word.append(c) }
+            } else if c == "'" || c == "\"" {
+                quote = c; inWord = true
+            } else if c.isWhitespace {
+                if inWord { words.append(word); word = ""; inWord = false }
+            } else {
+                word.append(c); inWord = true
+            }
+        }
+        guard quote == nil else { throw EmulationError.configuration("A quote is not closed") }
+        if inWord { words.append(word) }
+        words.removeAll { $0 == "--display" || $0 == "--survey" }
+        var options: [String: String] = [:], index = 0
+        while index < words.count {
+            let key = words[index]
+            guard BeigeBoxCommand.optionNames.contains(key) else { throw EmulationError.configuration("Unknown option: \(key)") }
+            guard index + 1 < words.count else { throw EmulationError.configuration("\(key) needs a value") }
+            guard options[key] == nil else { throw EmulationError.configuration("\(key) is given twice") }
+            options[key] = words[index + 1]
+            index += 2
+        }
+        guard options["--rom"] != nil else { throw EmulationError.configuration("--rom PATH is required") }
+        return options
     }
 
     var cdName: String? {
@@ -85,6 +132,7 @@ struct LaunchSettings: Codable, Equatable {
     func launch(then started: @escaping @MainActor @Sendable () -> Void) throws {
         var environment = ProcessInfo.processInfo.environment
         environment["BEIGEBOX_DISPLAY"] = display.isEmpty ? nil : display
+        environment["BEIGEBOX_NVRAM"] = nil // `--nvram` says which file, or none
         if Bundle.main.bundleURL.pathExtension == "app" {
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.arguments = arguments

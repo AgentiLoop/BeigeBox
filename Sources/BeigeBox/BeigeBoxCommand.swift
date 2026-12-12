@@ -30,6 +30,9 @@ struct BeigeBoxCommand {
         display.run()
     }
 
+    /// Every option that takes a value (`--survey` and `--display` take none).
+    nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--nvram"]
+
     static func run() throws {
         if CommandLine.arguments.count == 1, Bundle.main.bundleURL.pathExtension == "app" {
             try runAppWindow()
@@ -67,6 +70,9 @@ struct BeigeBoxCommand {
                            BEIGEBOX_OF_PRETEND_INTERPRET=1 answers its Forth without
                            running any of it, to show what it does next.
               --boot-args TEXT    the client's argument string (r6/r7), e.g. '-v'
+              --nvram PATH  keep the 8 KiB NVRAM (Open Firmware settings, nvramrc) in this file:
+                           loaded at the start, written back at a restart, a shutdown and the
+                           end of the run (same as BEIGEBOX_NVRAM=PATH, which it overrides)
               --graphics direct|standard|mach  drawing mode, default mach.
                            direct: guest software QuickDraw drawing.
                            standard: host-accelerated QuickDraw spans; software fallback.
@@ -144,7 +150,7 @@ struct BeigeBoxCommand {
         var index = 0
         while index < pairs.count {
             let key = pairs[index]
-            guard ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args"].contains(key),
+            guard optionNames.contains(key),
                   index + 1 < pairs.count, options[key] == nil else {
                 throw EmulationError.configuration("Invalid, missing, or repeated option: \(key); use --help")
             }
@@ -199,11 +205,11 @@ struct BeigeBoxCommand {
             throw EmulationError.configuration("--cpu-speed requires 1|1.5|2|4.5|8")
         }
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024, instructionsPerTimeBaseTick: perTick)
-        // BEIGEBOX_NVRAM=PATH: the 8 KiB of NVRAM, read from the file at the start when it is
+        // --nvram PATH or BEIGEBOX_NVRAM=PATH: the 8 KiB of NVRAM, read from the file at the start when it is
         // there and written back at a guest restart, a shutdown and the end of the run. Without
         // it every run starts with empty NVRAM, and the Open Firmware settings an installer
         // made (boot-device, nvramrc) last only until the emulator quits.
-        let nvramPath = ProcessInfo.processInfo.environment["BEIGEBOX_NVRAM"]
+        let nvramPath = options["--nvram"] ?? ProcessInfo.processInfo.environment["BEIGEBOX_NVRAM"]
         if let nvramPath, let kept = try? Data(contentsOf: URL(fileURLWithPath: nvramPath)) {
             machine.heathrow.restoreNVRAM(Array(kept))
             print("NVRAM: \(kept.count == 8192 ? "restored from" : "wrong size, ignored") \(nvramPath)")

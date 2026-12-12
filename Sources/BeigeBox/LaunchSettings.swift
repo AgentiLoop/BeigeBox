@@ -1,7 +1,7 @@
 import AppKit
 import BeigeBoxCore
 
-/// What the live window's Machine and Disk menus and toolbar choose: the command-line options
+/// What the live window's menus and toolbar choose: the command-line options
 /// a run starts with. A machine cannot change its ROM, memory or drives while it runs, so a
 /// change applies at the next Start, which relaunches BeigeBox with these options (the
 /// arrangement of ../MacXT's "Applies on Next Start" settings). They are kept in the user
@@ -23,7 +23,15 @@ struct LaunchSettings: Codable, Equatable {
     /// `--nvram`: the file the machine's NVRAM is loaded from and written back to; none
     /// starts every run with empty NVRAM.
     var nvram: String?
-    /// Options no menu sets (`--boot-args`, `--disk-unit`, …), passed on unchanged.
+    /// The CD image goes on the MESH SCSI bus as ID 3 (`--scsi-cdrom`) instead of IDE.
+    var scsiCD: Bool?
+    /// `--survey`: log unmapped accesses instead of stopping.
+    var survey: Bool?
+    /// `BEIGEBOX_SERIAL`: the file the guest's serial output is saved to.
+    var serial: String?
+    /// Options set through `other` by the Drives, Boot and Network menus (`--disk-unit`,
+    /// `--cdrom-channel`, `--boot-device`, `--direct-boot`, `--boot-args`, `--ethernet IF`, …)
+    /// and any others typed in Command-Line Options, passed on unchanged.
     var other: [String: String] = [:]
 
     static let memorySizes = [64, 128, 256, 512, 768]
@@ -43,6 +51,9 @@ struct LaunchSettings: Codable, Equatable {
         disk = take("--disk")
         cdrom = take("--cdrom")
         physicalCD = take("--physical-cdrom")
+        if let scsi = take("--scsi-cdrom") { cdrom = scsi; scsiCD = true }
+        survey = take("--survey") != nil ? true : nil
+        serial = environment["BEIGEBOX_SERIAL"]
         ramMiB = take("--ram-mib").flatMap(Int.init) ?? 64
         cpuSpeed = take("--cpu-speed") ?? "1"
         jit = take("--jit") == "on"
@@ -61,13 +72,16 @@ struct LaunchSettings: Codable, Equatable {
         args += ["--ram-mib", String(ramMiB), "--cpu-speed", cpuSpeed, "--jit", jit ? "on" : "off",
                  "--host-routines", hostRoutines ? "all" : "none", "--graphics", graphics]
         if let disk { args += ["--disk", disk] }
-        if let physicalCD { args += ["--physical-cdrom", physicalCD] } else if let cdrom { args += ["--cdrom", cdrom] }
-        if let nvram { args += ["--nvram", nvram] }
         var other = self.other
+        if let physicalCD { args += ["--physical-cdrom", physicalCD] } else if let cdrom { args += [scsiCD == true ? "--scsi-cdrom" : "--cdrom", cdrom] }
+        if physicalCD != nil || cdrom == nil || scsiCD == true { other["--cdrom-channel"] = nil }
+        if disk == nil { other["--disk-unit"] = nil }
+        if let nvram { args += ["--nvram", nvram] }
         if !network { other["--ethernet"] = "off" } else if other["--ethernet"] == nil { other["--ethernet"] = "shared" }
         // A blank disk is made only for the image it was asked for.
         if other["--new-disk-mib"] != nil, let disk, FileManager.default.fileExists(atPath: disk) { other["--new-disk-mib"] = nil }
         for key in other.keys.sorted() { args += [key, other[key]!] }
+        if survey == true { args.append("--survey") }
         return args + ["--steps", "100000000000000", "--display"]
     }
 
@@ -99,8 +113,9 @@ struct LaunchSettings: Codable, Equatable {
         }
         guard quote == nil else { throw EmulationError.configuration("A quote is not closed") }
         if inWord { words.append(word) }
-        words.removeAll { $0 == "--display" || $0 == "--survey" }
+        words.removeAll { $0 == "--display" }
         var options: [String: String] = [:], index = 0
+        if words.contains("--survey") { options["--survey"] = "on"; words.removeAll { $0 == "--survey" } }
         while index < words.count {
             let key = words[index]
             guard BeigeBoxCommand.optionNames.contains(key) else { throw EmulationError.configuration("Unknown option: \(key)") }
@@ -111,6 +126,21 @@ struct LaunchSettings: Codable, Equatable {
         }
         guard options["--rom"] != nil else { throw EmulationError.configuration("--rom PATH is required") }
         return options
+    }
+
+    /// This Mac's Ethernet and Wi-Fi interfaces, for bridging (`--ethernet IF`).
+    static var networkInterfaces: [String] {
+        var names: Set<String> = []
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return [] }
+        defer { freeifaddrs(list) }
+        var next = list
+        while let entry = next {
+            let name = String(cString: entry.pointee.ifa_name)
+            if name.hasPrefix("en") { names.insert(name) }
+            next = entry.pointee.ifa_next
+        }
+        return names.sorted { $0.count != $1.count ? $0.count < $1.count : $0 < $1 }
     }
 
     var cdName: String? {
@@ -133,6 +163,7 @@ struct LaunchSettings: Codable, Equatable {
         var environment = ProcessInfo.processInfo.environment
         environment["BEIGEBOX_DISPLAY"] = display.isEmpty ? nil : display
         environment["BEIGEBOX_NVRAM"] = nil // `--nvram` says which file, or none
+        environment["BEIGEBOX_SERIAL"] = serial
         if Bundle.main.bundleURL.pathExtension == "app" {
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.arguments = arguments

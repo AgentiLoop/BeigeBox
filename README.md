@@ -70,7 +70,16 @@ Open `Package.swift` in Xcode to browse the package; there is no Xcode applicati
 
 ## The app
 
-`Bundle/make-app.sh` builds `.build/BeigeBox.app` (this Mac's architecture, with its "BB" icon, libslirp and its libraries inside, ad-hoc signed; `SIGN_ID` names another identity). Opened from the Finder it shows its window as MacXT does: a toolbar with the ROM, Hard Disk and CD-ROM, then Start, Pause and Reset, and Machine, Disk and Window menus for memory, CPU speed, JIT, host routines, graphics, display and network. These choices are kept and apply at Start, which starts BeigeBox with them as command-line options; Machine › NVRAM File… / New NVRAM File… / No NVRAM File chooses the NVRAM file (`--nvram`), and Machine › Command-Line Options… shows every option of the next Start as one command line to edit by hand, including options with no menu such as `--boot-args` or `--disk-unit`. Pause and Reset act on the running machine. `.build/BeigeBox.app/Contents/MacOS/BeigeBox` also takes every command-line option below, and a `--display` run started from Terminal gets the same toolbar and menus.
+`Bundle/make-app.sh` builds `.build/BeigeBox.app` (this Mac's architecture, with its "BB" icon, libslirp and its libraries inside, ad-hoc signed; `SIGN_ID` names another identity). Opened from the Finder it shows its window as MacXT does. The toolbar has Start, Pause and Reset; ROM, Hard Disk and CD-ROM; and pop-ups for CPU speed, JIT or interpreter, and the display (21", HD, XHD). The menus:
+
+* **Machine**: Start, Pause, Reset; ROM, memory, CPU speed (`--cpu-speed`), JIT compiler (`--jit`), host routines, network (shared NAT, off, or bridged onto an interface: `--ethernet`); NVRAM file (`--nvram`); Command-Line Options…, every option of the next Start as one command line to edit by hand.
+* **Drives**: hard disk image, new blank image, IDE master or slave (`--disk-unit`); CD-ROM image (ISO) or a disc in this Mac's drive (`--physical-cdrom`), eject, and the CD's connection: IDE channel 1 or 0 (`--cdrom-channel`) or SCSI ID 3 (`--scsi-cdrom`).
+* **Boot**: boot as NVRAM says, an Open Firmware boot device, file and command (`--boot-device`, `--boot-file`, `--boot-command`), direct boot of a flat or Mach-O loader (`--direct-boot`) and its boot arguments (`--boot-args`).
+* **View**: display (`BEIGEBOX_DISPLAY`) and graphics mode (`--graphics`).
+* **Debug**: log unmapped accesses (`--survey`) and the serial output file (`BEIGEBOX_SERIAL`).
+* **Window**: minimize, zoom, 50–200% size.
+
+These choices are kept and apply at Start, which starts BeigeBox with them as command-line options. Pause and Reset act on the running machine. `.build/BeigeBox.app/Contents/MacOS/BeigeBox` also takes every command-line option below, and a `--display` run started from Terminal gets the same toolbar and menus.
 
 ## Running each system
 

@@ -19,7 +19,7 @@ struct BeigeBoxCommand {
 
 
     /// Opened as BeigeBox.app with no arguments, BeigeBox opens its window as ../MacXT does:
-    /// no machine running yet, the toolbar and the Machine and Disk menus showing the ROM,
+    /// no machine running yet, the toolbar and the menus showing the ROM,
     /// disks and settings last chosen (`LaunchSettings`), and Start running them.
     static func runAppWindow() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw EmulationError.configuration("No Metal device available") }
@@ -739,7 +739,8 @@ struct BeigeBoxCommand {
             emulation.name = "BeigeBox emulation"
             emulation.start()
             let display = try GuestDisplay(device: device, shared: shared, video: machine.video,
-                                           settings: LaunchSettings(options: options, environment: ProcessInfo.processInfo.environment))
+                                           settings: LaunchSettings(options: survey ? options.merging(["--survey": "on"]) { a, _ in a } : options,
+                                                                    environment: ProcessInfo.processInfo.environment))
             display.input = machine.cuda
             display.run()
             return

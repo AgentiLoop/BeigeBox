@@ -210,7 +210,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
                 + "\nHard disk: " + (settings.disk.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "none")
                 + "\nCD-ROM: " + (settings.cdName ?? "none")
                 + "\nNVRAM: " + (settings.nvram.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "none (starts empty)")
-                + "\n\nChoose the ROM, disks and settings in the toolbar or the Machine and Disk menus, then click Start."
+                + "\n\nChoose the ROM, disks and settings in the toolbar or the Machine, Drives, Boot, View and Debug menus, then click Start."
             if window?.title != "BeigeBox" { window?.title = "BeigeBox" }
             refreshToolbar()
             if starting, !launched {
@@ -444,7 +444,7 @@ final class GuestView: MTKView {
 
 // MARK: - Menus and toolbar
 
-// The Machine, Disk and Window menus and the toolbar over the guest's screen, laid out as
+// The Machine, Drives, Boot, View, Debug and Window menus and the toolbar over the guest's screen, laid out as
 // ../MacXT's (MacXTApp.swift: MenuCommands, DriveItems, EmulatorView's toolbar), with
 // BeigeBox's options in place of the NeXT machine's. What a run is started with — ROM,
 // memory, drives, processor speed — applies at the next Start, which starts BeigeBox again
@@ -452,6 +452,7 @@ final class GuestView: MTKView {
 private extension NSToolbarItem.Identifier {
     static let rom = Self("rom"), disk = Self("disk"), cd = Self("cd"), start = Self("start")
     static let pause = Self("pause"), reset = Self("reset"), status = Self("status"), hint = Self("hint")
+    static let speed = Self("speed"), jit = Self("jit"), display = Self("display")
 }
 
 extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate {
@@ -485,6 +486,8 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     }
 
     func buildMenus() {
+        // No window tabs, so AppKit adds no tab items to the View and Window menus.
+        NSWindow.allowsAutomaticWindowTabbing = false
         let main = NSMenu()
         func top(_ title: String, _ items: [NSMenuItem]) -> NSMenu {
             let menu = NSMenu(title: title)
@@ -510,22 +513,43 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             item(Self.nextStart, nil),
             item("ROM…", #selector(chooseROM)),
             submenu("Memory", LaunchSettings.memorySizes.map { item("\($0) MB", #selector(setMemory(_:)), tag: $0) }),
-            submenu("CPU Speed", LaunchSettings.cpuSpeeds.map { item(Self.speedLabel($0), #selector(setSpeed(_:)), value: $0) }),
-            item("JIT Compiler", #selector(toggleJIT)),
+            speedMenu(),
+            item("JIT Compiler (PowerPC → ARM64)", #selector(toggleJIT)),
             item("Host Routines", #selector(toggleHostRoutines)),
-            submenu("Graphics", LaunchSettings.graphicsModes.map { item($0.1, #selector(setGraphics(_:)), value: $0.0) }),
-            submenu("Display", LaunchSettings.displays.map { item($0.1, #selector(setDisplay(_:)), value: $0.0) }),
-            item("Network", #selector(toggleNetwork)),
+            submenu("Network", networkItems()),
             .separator(),
             item("NVRAM File…", #selector(chooseNVRAM)),
             item("New NVRAM File…", #selector(newNVRAM)),
             item("No NVRAM File", #selector(removeNVRAM)),
+            .separator(),
             item("Command-Line Options…", #selector(editCommandLine))])
-        _ = top("Disk", [item(Self.nextStart, nil),
-                         item("Hard Disk Image…", #selector(chooseDisk)),
-                         item("New Blank Hard Disk Image…", #selector(newDisk)),
-                         item("No Hard Disk", #selector(removeDisk)),
-                         .separator()] + cdItems())
+        _ = top("Drives", [item(Self.nextStart, nil),
+                           item("Hard Disk Image…", #selector(chooseDisk)),
+                           item("New Blank Hard Disk Image…", #selector(newDisk)),
+                           item("No Hard Disk", #selector(removeDisk)),
+                           submenu("Hard Disk Unit", [item("IDE Master (Unit 0)", #selector(setDiskUnit(_:)), value: "0"),
+                                                      item("IDE Slave (Unit 1)", #selector(setDiskUnit(_:)), value: "1")]),
+                           .separator()] + cdItems() + [
+                           submenu("CD-ROM Connection", [item("IDE Channel 1 Master", #selector(setCDBus(_:)), value: "1"),
+                                                         item("IDE Channel 0 Master", #selector(setCDBus(_:)), value: "0"),
+                                                         item("SCSI ID 3 (MESH)", #selector(setCDBus(_:)), value: "scsi")])])
+        _ = top("Boot", [item(Self.nextStart, nil),
+                         item("Boot as NVRAM Says", #selector(bootDefault)),
+                         item("Open Firmware Boot Device…", #selector(chooseBootDevice)),
+                         .separator(),
+                         submenu("Direct Boot (Skip the ROM's Firmware)", [
+                             item("Off", #selector(setDirectBoot(_:)), value: ""),
+                             item("Flat Loader", #selector(setDirectBoot(_:)), value: "flat"),
+                             item("Mach-O Loader", #selector(setDirectBoot(_:)), value: "macho")]),
+                         item("Boot Arguments…", #selector(chooseBootArgs))])
+        _ = top("View", [item("Display (Applies on Next Start)", nil)] + displayItems() + [
+                         .separator(),
+                         item("Graphics (Applies on Next Start)", nil)]
+                         + LaunchSettings.graphicsModes.map { item($0.1, #selector(setGraphics(_:)), value: $0.0) })
+        _ = top("Debug", [item(Self.nextStart, nil),
+                          item("Log Unmapped Accesses Instead of Stopping", #selector(toggleSurvey)),
+                          item("Serial Output File…", #selector(chooseSerial)),
+                          item("No Serial Output File", #selector(removeSerial))])
         let window = top("Window", [
             NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"),
             NSMenuItem(title: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: ""),
@@ -534,16 +558,36 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         NSApplication.shared.windowsMenu = window
     }
 
-    /// The CD-ROM drive's items, for the Disk menu and the drive's toolbar menu.
+    /// The CD-ROM drive's items, for the Drives menu and the drive's toolbar menu.
     private func cdItems() -> [NSMenuItem] {
         [item("Insert CD-ROM Image…", #selector(chooseCD)),
          submenu("Use CD-ROM Drive", [], delegate: true),
          item("Eject CD-ROM", #selector(ejectCD))]
     }
 
-    /// The Use CD-ROM Drive menu lists the data discs in this Mac's drives when it opens.
+    private func speedMenu() -> NSMenuItem {
+        submenu("CPU Speed", LaunchSettings.cpuSpeeds.map { item(Self.speedLabel($0), #selector(setSpeed(_:)), value: $0) })
+    }
+
+    private func displayItems() -> [NSMenuItem] {
+        LaunchSettings.displays.map { item($0.1, #selector(setDisplay(_:)), value: $0.0) }
+    }
+
+    private func networkItems() -> [NSMenuItem] {
+        [item("Shared (NAT, DHCP)", #selector(setNetwork(_:)), value: "shared"),
+         item("Off", #selector(setNetwork(_:)), value: "off"),
+         submenu("Bridge to Interface", [], delegate: true)]
+    }
+
+    /// Menus filled when they open: the discs in this Mac's drives, and its network interfaces.
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if menu.title == "Bridge to Interface" {
+            let names = LaunchSettings.networkInterfaces
+            if names.isEmpty { menu.addItem(item("No Ethernet or Wi-Fi Interface", nil)) }
+            for name in names { menu.addItem(item(name, #selector(setNetwork(_:)), value: name)) }
+            return
+        }
         let discs = (try? PhysicalOpticalMedia.availableDiscs()) ?? []
         if discs.isEmpty { menu.addItem(item("No Disc in a Drive of This Mac", nil)) }
         for disc in discs { menu.addItem(item("\(disc.path) (\(disc.size / 1_048_576) MB)", #selector(useDrive(_:)), value: disc.path)) }
@@ -562,7 +606,23 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         case #selector(setDisplay(_:)): check(value == settings.display)
         case #selector(toggleJIT): check(settings.jit)
         case #selector(toggleHostRoutines): check(settings.hostRoutines)
-        case #selector(toggleNetwork): check(settings.network)
+        case #selector(setNetwork(_:)):
+            let current = !settings.network ? "off" : settings.other["--ethernet"] ?? "shared"
+            check(value == current)
+        case #selector(setDiskUnit(_:)):
+            check(value == (settings.other["--disk-unit"] ?? "0"))
+            // The disk and an IDE CD cannot both be IDE0 master.
+            return settings.disk != nil && !(value == "0" && cdOnIDE0)
+        case #selector(setCDBus(_:)):
+            check(value == (settings.scsiCD == true ? "scsi" : settings.other["--cdrom-channel"] ?? "1"))
+            return settings.physicalCD == nil && !(value == "0" && settings.disk != nil && settings.other["--disk-unit"] != "1")
+        case #selector(bootDefault): check(settings.other["--boot-device"] == nil && settings.other["--direct-boot"] == nil)
+        case #selector(chooseBootDevice): check(settings.other["--boot-device"] != nil)
+        case #selector(setDirectBoot(_:)): check(value == (settings.other["--direct-boot"] ?? ""))
+        case #selector(chooseBootArgs): check(settings.other["--boot-args"] != nil); return settings.other["--direct-boot"] != nil
+        case #selector(setJIT(_:)): check((value == "on") == settings.jit)
+        case #selector(toggleSurvey): check(settings.survey == true)
+        case #selector(removeSerial): return settings.serial != nil
         case #selector(removeNVRAM): return settings.nvram != nil
         case #selector(useDrive(_:)): check(value == settings.physicalCD)
         case #selector(removeDisk): return settings.disk != nil
@@ -695,7 +755,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             alert.messageText = "Command-Line Options"
             alert.informativeText = "The options the next Start runs, as on a command line; see BeigeBox --help. "
                 + "--steps, --screenshot and --trace belong to a single run and are not kept. "
-                + "The display is chosen in Machine > Display."
+                + "The display is chosen in View, the serial output file in Debug."
             field.stringValue = text
             alert.accessoryView = field
             alert.addButton(withTitle: "Apply")
@@ -705,8 +765,10 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             text = field.stringValue
             do {
                 let options = try LaunchSettings.parse(text)
-                let display = settings.display
-                change { $0 = LaunchSettings(options: options, environment: display.isEmpty ? [:] : ["BEIGEBOX_DISPLAY": display]) }
+                var environment: [String: String] = [:]
+                if !settings.display.isEmpty { environment["BEIGEBOX_DISPLAY"] = settings.display }
+                if let serial = settings.serial { environment["BEIGEBOX_SERIAL"] = serial }
+                change { $0 = LaunchSettings(options: options, environment: environment) }
                 return
             } catch {
                 let problem = NSAlert()
@@ -744,12 +806,117 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     @objc private func setDisplay(_ sender: NSMenuItem) { change { $0.display = sender.representedObject as? String ?? "" } }
     @objc private func toggleJIT() { change { $0.jit.toggle() } }
     @objc private func toggleHostRoutines() { change { $0.hostRoutines.toggle() } }
-    @objc private func toggleNetwork() { change { $0.network.toggle() } }
+    @objc private func setJIT(_ sender: NSMenuItem) { change { $0.jit = sender.representedObject as? String == "on" } }
+
+    private var cdOnIDE0: Bool {
+        settings.cdrom != nil && settings.physicalCD == nil && settings.scsiCD != true && settings.other["--cdrom-channel"] == "0"
+    }
+
+    /// Shared NAT, off, or a bridge onto one of this Mac's interfaces (which needs BPF access).
+    @objc private func setNetwork(_ sender: NSMenuItem) {
+        let value = sender.representedObject as? String ?? "shared"
+        change {
+            $0.network = value != "off"
+            $0.other["--ethernet"] = value == "shared" || value == "off" ? nil : value
+        }
+    }
+
+    @objc private func setDiskUnit(_ sender: NSMenuItem) {
+        change { $0.other["--disk-unit"] = sender.representedObject as? String == "1" ? "1" : nil }
+    }
+
+    @objc private func setCDBus(_ sender: NSMenuItem) {
+        let value = sender.representedObject as? String
+        change {
+            $0.scsiCD = value == "scsi" ? true : nil
+            $0.other["--cdrom-channel"] = value == "0" ? "0" : nil
+        }
+    }
+
+    /// The boot settings kept in NVRAM, or the ROM's default when there are none.
+    @objc private func bootDefault() {
+        change { for key in ["--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args"] { $0.other[key] = nil } }
+    }
+
+    /// Text fields in an alert; nil when cancelled.
+    private func ask(_ title: String, _ info: String, _ fields: [(String, String)]) -> [String]? {
+        view?.releaseInput()
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = info
+        let inputs = fields.map { field -> NSTextField in
+            let input = NSTextField(string: field.1)
+            input.placeholderString = field.0
+            input.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+            input.widthAnchor.constraint(equalToConstant: 460).isActive = true
+            return input
+        }
+        let stack = NSStackView(views: zip(fields, inputs).flatMap { [NSTextField(labelWithString: $0.0.0), $0.1] })
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.frame = NSRect(x: 0, y: 0, width: 460, height: CGFloat(fields.count) * 48)
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Apply")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = inputs.first
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return inputs.map { $0.stringValue.trimmingCharacters(in: .whitespaces) }
+    }
+
+    /// `--boot-device`, `--boot-file` and `--boot-command`: Open Firmware's boot variables for
+    /// the next Start, without changing the NVRAM file.
+    @objc private func chooseBootDevice() {
+        guard let answers = ask("Open Firmware Boot Device",
+                                "An explicit Open Firmware device, partition or file for the next Start; the NVRAM "
+                                + "file is not changed. Leave the device empty to boot as NVRAM says.",
+                                [("Boot device (--boot-device)", settings.other["--boot-device"] ?? ""),
+                                 ("Boot file (--boot-file)", settings.other["--boot-file"] ?? ""),
+                                 ("Boot command (--boot-command), default boot", settings.other["--boot-command"] ?? "")])
+        else { return }
+        change {
+            let device = answers[0].isEmpty ? nil : answers[0]
+            $0.other["--boot-device"] = device
+            $0.other["--boot-file"] = device == nil || answers[1].isEmpty ? nil : answers[1]
+            $0.other["--boot-command"] = device == nil || answers[2].isEmpty ? nil : answers[2]
+            if device != nil { $0.other["--direct-boot"] = nil; $0.other["--boot-args"] = nil }
+        }
+    }
+
+    /// `--direct-boot`: load the medium's Apple_Rhapsody_Loader partition directly, with the
+    /// firmware answered by BeigeBox; always interpreted.
+    @objc private func setDirectBoot(_ sender: NSMenuItem) {
+        let mode = sender.representedObject as? String ?? ""
+        change {
+            $0.other["--direct-boot"] = mode.isEmpty ? nil : mode
+            if mode.isEmpty { $0.other["--boot-args"] = nil } else {
+                for key in ["--boot-device", "--boot-file", "--boot-command"] { $0.other[key] = nil }
+            }
+        }
+    }
+
+    @objc private func chooseBootArgs() {
+        guard let answers = ask("Boot Arguments", "The argument string the direct-booted loader receives, such as -v for a verbose boot.",
+                                [("Boot arguments (--boot-args)", settings.other["--boot-args"] ?? "")]) else { return }
+        change { $0.other["--boot-args"] = answers[0].isEmpty ? nil : answers[0] }
+    }
+
+    @objc private func toggleSurvey() { change { $0.survey = $0.survey == true ? nil : true } }
+
+    @objc private func chooseSerial() {
+        view?.releaseInput()
+        let panel = NSSavePanel()
+        panel.message = "Name the file the guest's serial output is saved to"
+        panel.nameFieldStringValue = "BeigeBox-serial.txt"
+        guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+        change { $0.serial = path }
+    }
+
+    @objc private func removeSerial() { change { $0.serial = nil } }
 
     // MARK: Toolbar
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.rom, .disk, .cd, .start, .pause, .reset, .flexibleSpace, .status, .hint]
+        [.start, .pause, .reset, .rom, .disk, .cd, .speed, .jit, .display, .flexibleSpace, .status, .hint]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -760,12 +927,25 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         let made: NSToolbarItem
         switch id {
-        case .cd:
+        case .cd, .speed, .jit, .display:
             let menuItem = NSMenuToolbarItem(itemIdentifier: id)
             let menu = NSMenu()
-            cdItems().forEach(menu.addItem)
+            switch id {
+            case .cd:
+                cdItems().forEach(menu.addItem)
+                menuItem.toolTip = "CD-ROM drive: an image file or a disc in one of this Mac's drives"
+            case .speed:
+                speedMenu().submenu!.items.forEach { $0.menu?.removeItem($0); menu.addItem($0) }
+                menuItem.toolTip = "CPU speed: guest instructions per guest second (applies on next Start)"
+            case .jit:
+                menu.addItem(item("JIT Compiler (PowerPC → ARM64)", #selector(setJIT(_:)), value: "on"))
+                menu.addItem(item("Interpreter", #selector(setJIT(_:)), value: "off"))
+                menuItem.toolTip = "How PowerPC code runs (applies on next Start)"
+            default:
+                displayItems().forEach(menu.addItem)
+                menuItem.toolTip = "The display attached to the Rage Pro (applies on next Start)"
+            }
             menuItem.menu = menu
-            menuItem.toolTip = "CD-ROM drive: an image file or a disc in one of this Mac's drives"
             made = menuItem
         case .status, .hint:
             let label = NSTextField(labelWithString: "")
@@ -781,7 +961,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             made.autovalidates = false
             made.target = self
             switch id {
-            case .rom: made.action = #selector(chooseROM); made.toolTip = "The Beige G3 ROM that Start runs"
+            case .rom: made.action = #selector(chooseROM)
             case .disk: made.action = #selector(chooseDisk); made.toolTip = "Hard disk image on IDE (it will be written to)"
             case .start: made.action = #selector(start); made.toolTip = "Start BeigeBox again with the chosen ROM, disks and settings"
             case .pause: made.action = #selector(togglePause)
@@ -798,11 +978,16 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     /// what is waiting for the next Start, and the capture hint.
     func refreshToolbar() {
         // Long file names are shortened in the middle, so the toolbar keeps its buttons in view.
-        func short(_ text: String) -> String { text.count <= 20 ? text : "\(text.prefix(9))…\(text.suffix(10))" }
+        func short(_ text: String) -> String { text.count <= 16 ? text : "\(text.prefix(7))…\(text.suffix(8))" }
         func name(_ path: String?) -> String? { path.map { short(URL(fileURLWithPath: $0).lastPathComponent) } }
-        toolbarItems[.rom]?.title = name(settings.rom) ?? "ROM…"
+        // The ROM's long file name is in its tooltip and the idle window, to leave the toolbar room.
+        toolbarItems[.rom]?.title = settings.rom == nil ? "ROM…" : "ROM"
+        toolbarItems[.rom]?.toolTip = settings.rom.map { "ROM: " + URL(fileURLWithPath: $0).lastPathComponent } ?? "The Beige G3 ROM that Start runs"
         toolbarItems[.disk]?.title = name(settings.disk) ?? "Hard Disk…"
         toolbarItems[.cd]?.title = settings.cdName.map(short) ?? "CD-ROM…"
+        toolbarItems[.speed]?.title = "\(settings.cpuSpeed)×"
+        toolbarItems[.jit]?.title = settings.jit ? "JIT" : "Interpreter"
+        toolbarItems[.display]?.title = ["hd": "HD", "xhd": "XHD"][settings.display] ?? "21\""
         toolbarItems[.start]?.title = "Start"
         toolbarItems[.pause]?.title = shared.paused ? "Resume" : "Pause"
         toolbarItems[.reset]?.title = "Reset"

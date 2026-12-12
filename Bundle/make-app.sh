@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Build .build/BeigeBox.app for this Mac's architecture, with its icon. Opened from the Finder it
-# shows its window with the toolbar and the Machine, Disk and Window menus, the last ROM, disks
+# shows its window with the toolbar and the Machine, Drives, Boot, View, Debug and Window menus, the last ROM, disks
 # and settings chosen there, and Start runs them; run as
 # .build/BeigeBox.app/Contents/MacOS/BeigeBox it takes the usual command-line options.
 # libslirp and the GLib libraries it needs are copied into Contents/Frameworks.

@@ -118,8 +118,11 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private var statusLabel: NSTextField?
     private var hintLabel: NSTextField?
     private var starting = false, launched = false
+    /// The app's window before Start: no machine runs behind it.
+    private let idle: Bool
 
-    init(device: MTLDevice, shared: GuestFrame, video: ATIRage, settings: LaunchSettings) throws {
+    init(device: MTLDevice, shared: GuestFrame, video: ATIRage, settings: LaunchSettings, idle: Bool = false) throws {
+        self.idle = idle
         self.device = device
         self.shared = shared
         self.startedWith = settings
@@ -198,6 +201,22 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         if shared.poweredOff {
             view?.releaseInput()
             NSApplication.shared.terminate(nil)
+            return
+        }
+        if idle {
+            diagnostic?.isHidden = false
+            diagnostic?.stringValue = "BeigeBox — Beige Power Macintosh G3\n\n"
+                + (settings.rom == nil ? "Choose a ROM" : "ROM: \(URL(fileURLWithPath: settings.rom!).lastPathComponent)")
+                + "\nHard disk: " + (settings.disk.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "none")
+                + "\nCD-ROM: " + (settings.cdName ?? "none")
+                + "\n\nChoose the ROM, disks and settings in the toolbar or the Machine and Disk menus, then click Start."
+            if window?.title != "BeigeBox" { window?.title = "BeigeBox" }
+            refreshToolbar()
+            if starting, !launched {
+                launched = true
+                do { try settings.launch { NSApplication.shared.terminate(nil) } }
+                catch { statusLabel?.stringValue = "Could not start BeigeBox: \(error)" }
+            }
             return
         }
         let status = shared.status
@@ -528,8 +547,8 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         let value = menuItem.representedObject as? String
         func check(_ on: Bool) { menuItem.state = on ? .on : .off }
         switch menuItem.action {
-        case #selector(togglePause): menuItem.title = shared.paused ? "Resume" : "Pause"; return !starting
-        case #selector(reset): return !starting
+        case #selector(togglePause): menuItem.title = shared.paused ? "Resume" : "Pause"; return !starting && !idle
+        case #selector(reset): return !starting && !idle
         case #selector(start): return !starting
         case #selector(setMemory(_:)): check(menuItem.tag == settings.ramMiB)
         case #selector(setSpeed(_:)): check(value == settings.cpuSpeed)
@@ -707,8 +726,10 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         toolbarItems[.start]?.title = "Start"
         toolbarItems[.pause]?.title = shared.paused ? "Resume" : "Pause"
         toolbarItems[.reset]?.title = "Reset"
-        for id in [NSToolbarItem.Identifier.start, .pause, .reset] { toolbarItems[id]?.isEnabled = !starting }
+        toolbarItems[.start]?.isEnabled = !starting
+        for id in [NSToolbarItem.Identifier.pause, .reset] { toolbarItems[id]?.isEnabled = !starting && !idle }
         let notice = starting ? "Starting…"
+            : idle ? ""
             : shared.paused ? "Paused"
             : settings != startedWith ? "Changes apply on next Start" : ""
         if statusLabel?.stringValue != notice { statusLabel?.stringValue = notice; statusLabel?.toolTip = notice }

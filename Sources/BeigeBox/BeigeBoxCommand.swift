@@ -18,36 +18,24 @@ struct BeigeBoxCommand {
     }
 
 
-    /// Opened as BeigeBox.app with no arguments: run the ROM, disks and settings last chosen in
-    /// the window's menus and toolbar (`LaunchSettings`). The first time, ask for a ROM, then a
-    /// hard-disk image and a CD image (Cancel skips either).
-    static func appArguments() -> [String]? {
-        guard CommandLine.arguments.count == 1, Bundle.main.bundleURL.pathExtension == "app" else { return nil }
-        var settings = LaunchSettings.saved ?? LaunchSettings()
-        if let rom = settings.rom, FileManager.default.fileExists(atPath: rom) {
-            if !settings.display.isEmpty { setenv("BEIGEBOX_DISPLAY", settings.display, 1) }
-            return settings.arguments
-        }
-        NSApplication.shared.setActivationPolicy(.regular)
-        NSApp.finishLaunching()
-        NSApp.activate(ignoringOtherApps: true)
-        func choose(_ message: String) -> String? {
-            let panel = NSOpenPanel()
-            panel.message = message
-            panel.prompt = "Choose"
-            guard panel.runModal() == .OK, let path = panel.url?.path else { return nil }
-            return path
-        }
-        guard let rom = choose("Choose a Beige Power Macintosh G3 ROM") else { exit(0) }
-        settings.rom = rom
-        settings.disk = choose("Choose a hard-disk image, or Cancel for none")
-        settings.cdrom = choose("Choose a CD image, or Cancel for none")
-        settings.save()
-        return settings.arguments
+    /// Opened as BeigeBox.app with no arguments, BeigeBox opens its window as ../MacXT does:
+    /// no machine running yet, the toolbar and the Machine and Disk menus showing the ROM,
+    /// disks and settings last chosen (`LaunchSettings`), and Start running them.
+    static func runAppWindow() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw EmulationError.configuration("No Metal device available") }
+        let shared = GuestFrame()
+        shared.finished = true // nothing to stop before Start
+        let settings = LaunchSettings.saved ?? LaunchSettings()
+        let display = try GuestDisplay(device: device, shared: shared, video: ATIRage(), settings: settings, idle: true)
+        display.run()
     }
 
     static func run() throws {
-        let args = appArguments() ?? Array(CommandLine.arguments.dropFirst())
+        if CommandLine.arguments.count == 1, Bundle.main.bundleURL.pathExtension == "app" {
+            try runAppWindow()
+            return
+        }
+        let args = Array(CommandLine.arguments.dropFirst())
         if args.isEmpty || args == ["--help"] {
             print("""
             BeigeBox — original Swift Beige Power Macintosh G3 emulator (bring-up stage)

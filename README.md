@@ -68,6 +68,10 @@ swift test -c release
 
 Open `Package.swift` in Xcode to browse the package; there is no Xcode application project. ROMs and OS media are not included; supply your own legally obtained copies. The examples below use paths under `roms/`, `cds/` and `disks/` (all ignored by git).
 
+## The app
+
+`Bundle/make-app.sh` builds `.build/BeigeBox.app` (this Mac's architecture, with its "BB" icon, libslirp and its libraries inside, ad-hoc signed; `SIGN_ID` names another identity). Opened from the Finder it shows its window as MacXT does: a toolbar with the ROM, Hard Disk and CD-ROM, then Start, Pause and Reset, and Machine, Disk and Window menus for memory, CPU speed, JIT, host routines, graphics, display and network. These choices are kept and apply at Start, which starts BeigeBox with them as command-line options; Pause and Reset act on the running machine. `.build/BeigeBox.app/Contents/MacOS/BeigeBox` also takes every command-line option below, and a `--display` run started from Terminal gets the same toolbar and menus.
+
 ## Running each system
 
 Click the live window to capture mouse and keyboard; **Escape** releases the pointer. Shut Down in the guest ends emulation.

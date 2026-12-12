@@ -28,6 +28,12 @@ final class GuestFrame: @unchecked Sendable {
     }
     var hasVideo: Bool { lock.lock(); defer { lock.unlock() }; return state != nil }
     var stop = false
+    /// Set by Pause in the window: the emulation thread runs nothing until it is cleared.
+    var paused = false
+    /// Set by Reset in the window; the emulation thread resets the machine and clears it.
+    var resetWanted = false
+    /// Set by the emulation thread when it has stopped and written back the disk and NVRAM.
+    var finished = false
     /// Set by the emulation thread when the guest switched the machine off; the window then quits.
     var poweredOff = false
     /// Counts keys and mouse movements handed to the guest. The emulation thread watches it:
@@ -104,10 +110,20 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private var diagnostic: NSTextField?
     /// Receives host keyboard and mouse input (the machine's CUDA/ADB controller).
     var input: Cuda?
+    /// The options this run started with, and the ones the menus and toolbar have chosen
+    /// since; the second take effect at Start.
+    private let startedWith: LaunchSettings
+    private var settings: LaunchSettings
+    private var toolbarItems: [NSToolbarItem.Identifier: NSToolbarItem] = [:]
+    private var statusLabel: NSTextField?
+    private var hintLabel: NSTextField?
+    private var starting = false, launched = false
 
-    init(device: MTLDevice, shared: GuestFrame, video: ATIRage) throws {
+    init(device: MTLDevice, shared: GuestFrame, video: ATIRage, settings: LaunchSettings) throws {
         self.device = device
         self.shared = shared
+        self.startedWith = settings
+        self.settings = settings
         let scanout = try MetalScanout(device: device, video: video)
         self.scanout = scanout
         super.init()
@@ -118,12 +134,16 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     func run() {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
-        let menu = NSMenu(), item = NSMenuItem(), sub = NSMenu()
-        sub.addItem(withTitle: "Quit BeigeBox", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        item.submenu = sub; menu.addItem(item); app.mainMenu = menu
+        buildMenus()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         window.title = "BeigeBox — Power Macintosh G3"
+        let toolbar = NSToolbar(identifier: "BeigeBox")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        window.toolbar = toolbar
+        window.toolbarStyle = .unifiedCompact
+        window.titleVisibility = .hidden
         window.contentAspectRatio = NSSize(width: 4, height: 3)
         let view = GuestView(frame: window.contentView!.bounds, device: device)
         view.onKey = { [weak self] code, down in self?.shared.noteInput(); self?.input?.key(code, down: down) }
@@ -195,6 +215,15 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         let hint = view?.captured == true ? "Esc releases the mouse" : "click to capture mouse"
         let title = "BeigeBox — Power Macintosh G3 — \(status.components(separatedBy: "\n").first ?? status) — \(hint)"
         if title != self.title { self.title = title; window?.title = title }
+        refreshToolbar()
+        if starting, !launched, shared.finished {
+            launched = true
+            do {
+                try settings.launch { NSApplication.shared.terminate(nil) }
+            } catch {
+                statusLabel?.stringValue = "Could not start BeigeBox: \(error)"
+            }
+        }
     }
 
     func windowDidResignKey(_ notification: Notification) { view?.releaseInput() }
@@ -390,5 +419,300 @@ final class GuestView: MTKView {
         held = []
         for (flag, code) in Self.modifierKeys where modifiers.contains(flag) { onKey?(code, false) }
         modifiers = []
+    }
+}
+
+// MARK: - Menus and toolbar
+
+// The Machine, Disk and Window menus and the toolbar over the guest's screen, laid out as
+// ../MacXT's (MacXTApp.swift: MenuCommands, DriveItems, EmulatorView's toolbar), with
+// BeigeBox's options in place of the NeXT machine's. What a run is started with — ROM,
+// memory, drives, processor speed — applies at the next Start, which starts BeigeBox again
+// with those options; Pause and Reset act on the running machine.
+private extension NSToolbarItem.Identifier {
+    static let rom = Self("rom"), disk = Self("disk"), cd = Self("cd"), start = Self("start")
+    static let pause = Self("pause"), reset = Self("reset"), status = Self("status"), hint = Self("hint")
+}
+
+extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate {
+    private static let nextStart = "Applies on Next Start (Not Reset)"
+    private static let windowScales = [50, 100, 150, 200]
+    private static let blankDisks = [("512 MB", 512), ("1 GB", 1024), ("2 GB", 2048), ("4 GB", 4096), ("8 GB", 8192)]
+
+    private func item(_ title: String, _ action: Selector?, tag: Int = 0, value: String? = nil) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.tag = tag
+        item.representedObject = value
+        return item
+    }
+
+    private func submenu(_ title: String, _ items: [NSMenuItem], delegate: Bool = false) -> NSMenuItem {
+        let holder = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let menu = NSMenu(title: title)
+        items.forEach(menu.addItem)
+        if delegate { menu.delegate = self }
+        holder.submenu = menu
+        return holder
+    }
+
+    private static func speedLabel(_ speed: String) -> String {
+        switch speed {
+        case "1": "1× (33.41 million instructions a second)"
+        case "4.5": "4.5× (Mac OS X Server)"
+        default: "\(speed)×"
+        }
+    }
+
+    func buildMenus() {
+        let main = NSMenu()
+        func top(_ title: String, _ items: [NSMenuItem]) -> NSMenu {
+            let menu = NSMenu(title: title)
+            items.forEach(menu.addItem)
+            let holder = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            holder.submenu = menu
+            main.addItem(holder)
+            return menu
+        }
+        _ = top("BeigeBox", [
+            NSMenuItem(title: "About BeigeBox", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""),
+            .separator(),
+            NSMenuItem(title: "Hide BeigeBox", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"),
+            NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: ""),
+            NSMenuItem(title: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: ""),
+            .separator(),
+            NSMenuItem(title: "Quit BeigeBox", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")])
+        _ = top("Machine", [
+            item("Start", #selector(start)),
+            item("Pause", #selector(togglePause)),
+            item("Reset", #selector(reset)),
+            .separator(),
+            item(Self.nextStart, nil),
+            item("ROM…", #selector(chooseROM)),
+            submenu("Memory", LaunchSettings.memorySizes.map { item("\($0) MB", #selector(setMemory(_:)), tag: $0) }),
+            submenu("CPU Speed", LaunchSettings.cpuSpeeds.map { item(Self.speedLabel($0), #selector(setSpeed(_:)), value: $0) }),
+            item("JIT Compiler", #selector(toggleJIT)),
+            item("Host Routines", #selector(toggleHostRoutines)),
+            submenu("Graphics", LaunchSettings.graphicsModes.map { item($0.1, #selector(setGraphics(_:)), value: $0.0) }),
+            submenu("Display", LaunchSettings.displays.map { item($0.1, #selector(setDisplay(_:)), value: $0.0) }),
+            item("Network", #selector(toggleNetwork))])
+        _ = top("Disk", [item(Self.nextStart, nil),
+                         item("Hard Disk Image…", #selector(chooseDisk)),
+                         item("New Blank Hard Disk Image…", #selector(newDisk)),
+                         item("No Hard Disk", #selector(removeDisk)),
+                         .separator()] + cdItems())
+        let window = top("Window", [
+            NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"),
+            NSMenuItem(title: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: ""),
+            .separator()] + Self.windowScales.map { item("\($0)% Size", #selector(scaleWindow(_:)), tag: $0) })
+        NSApplication.shared.mainMenu = main
+        NSApplication.shared.windowsMenu = window
+    }
+
+    /// The CD-ROM drive's items, for the Disk menu and the drive's toolbar menu.
+    private func cdItems() -> [NSMenuItem] {
+        [item("Insert CD-ROM Image…", #selector(chooseCD)),
+         submenu("Use CD-ROM Drive", [], delegate: true),
+         item("Eject CD-ROM", #selector(ejectCD))]
+    }
+
+    /// The Use CD-ROM Drive menu lists the data discs in this Mac's drives when it opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let discs = (try? PhysicalOpticalMedia.availableDiscs()) ?? []
+        if discs.isEmpty { menu.addItem(item("No Disc in a Drive of This Mac", nil)) }
+        for disc in discs { menu.addItem(item("\(disc.path) (\(disc.size / 1_048_576) MB)", #selector(useDrive(_:)), value: disc.path)) }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        let value = menuItem.representedObject as? String
+        func check(_ on: Bool) { menuItem.state = on ? .on : .off }
+        switch menuItem.action {
+        case #selector(togglePause): menuItem.title = shared.paused ? "Resume" : "Pause"; return !starting
+        case #selector(reset): return !starting
+        case #selector(start): return !starting
+        case #selector(setMemory(_:)): check(menuItem.tag == settings.ramMiB)
+        case #selector(setSpeed(_:)): check(value == settings.cpuSpeed)
+        case #selector(setGraphics(_:)): check(value == settings.graphics)
+        case #selector(setDisplay(_:)): check(value == settings.display)
+        case #selector(toggleJIT): check(settings.jit)
+        case #selector(toggleHostRoutines): check(settings.hostRoutines)
+        case #selector(toggleNetwork): check(settings.network)
+        case #selector(useDrive(_:)): check(value == settings.physicalCD)
+        case #selector(removeDisk): return settings.disk != nil
+        case #selector(ejectCD): return settings.cdrom != nil || settings.physicalCD != nil
+        case #selector(scaleWindow(_:)):
+            check(window.map { abs($0.contentLayoutRect.width - guestSize.width * CGFloat(menuItem.tag) / 100) < 1 } ?? false)
+            return fits(menuItem.tag)
+        default: break
+        }
+        return true
+    }
+
+    // MARK: Actions
+
+    private var guestSize: CGSize { shownSize == .zero ? CGSize(width: 640, height: 480) : shownSize }
+
+    private func fits(_ percent: Int) -> Bool {
+        guard let room = window?.screen?.visibleFrame.size else { return false }
+        let scale = CGFloat(percent) / 100
+        return guestSize.width * scale <= room.width && guestSize.height * scale + 60 <= room.height
+    }
+
+    @objc private func scaleWindow(_ sender: NSMenuItem) {
+        let scale = CGFloat(sender.tag) / 100
+        window?.setContentSize(NSSize(width: guestSize.width * scale, height: guestSize.height * scale))
+    }
+
+    /// Start BeigeBox again with the chosen options, once this run has stopped and written
+    /// back its disk and NVRAM, so that the two never have the same images open.
+    @objc private func start() {
+        if settings.rom == nil { chooseROM() }
+        guard settings.rom != nil else { return }
+        settings.save()
+        view?.releaseInput()
+        starting = true
+        shared.paused = false
+        shared.stop = true
+        refreshToolbar()
+    }
+
+    @objc private func togglePause() {
+        view?.releaseInput()
+        shared.paused.toggle()
+        shared.noteInput()
+        refreshToolbar()
+    }
+
+    @objc private func reset() { shared.paused = false; shared.resetWanted = true; shared.noteInput() }
+
+    private func change(_ edit: (inout LaunchSettings) -> Void) {
+        edit(&settings)
+        settings.save()
+        refreshToolbar()
+    }
+
+    private func choose(_ message: String) -> String? {
+        view?.releaseInput()
+        let panel = NSOpenPanel()
+        panel.message = message
+        panel.prompt = "Choose"
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url?.path
+    }
+
+    @objc private func chooseROM() {
+        if let rom = choose("Choose a Beige Power Macintosh G3 ROM (read only)") { change { $0.rom = rom } }
+    }
+    @objc private func chooseDisk() {
+        if let disk = choose("Choose a hard disk image (it will be written to)") {
+            change { $0.disk = disk; $0.other["--new-disk-mib"] = nil }
+        }
+    }
+    @objc private func removeDisk() { change { $0.disk = nil; $0.other["--new-disk-mib"] = nil } }
+    @objc private func chooseCD() {
+        if let cd = choose("Choose a CD-ROM image, such as an .iso file (read only)") { change { $0.cdrom = cd; $0.physicalCD = nil } }
+    }
+    @objc private func useDrive(_ sender: NSMenuItem) {
+        if let path = sender.representedObject as? String { change { $0.physicalCD = path; $0.cdrom = nil } }
+    }
+    @objc private func ejectCD() { change { $0.cdrom = nil; $0.physicalCD = nil } }
+
+    /// A blank image is made by the next Start (`--new-disk-mib`); an existing file is never overwritten.
+    @objc private func newDisk() {
+        view?.releaseInput()
+        let panel = NSSavePanel()
+        panel.message = "Name the new hard disk image; Start creates it blank"
+        panel.nameFieldStringValue = "BeigeBox.img"
+        let size = NSPopUpButton()
+        Self.blankDisks.forEach { size.addItem(withTitle: $0.0) }
+        size.selectItem(at: 2)
+        panel.accessoryView = size
+        guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+        if FileManager.default.fileExists(atPath: path) {
+            let alert = NSAlert()
+            alert.messageText = "\(panel.url!.lastPathComponent) already exists"
+            alert.informativeText = "BeigeBox never overwrites a disk image. Choose another name."
+            alert.runModal()
+            return
+        }
+        change { $0.disk = path; $0.other["--new-disk-mib"] = String(Self.blankDisks[size.indexOfSelectedItem].1) }
+    }
+
+    @objc private func setMemory(_ sender: NSMenuItem) { change { $0.ramMiB = sender.tag } }
+    @objc private func setSpeed(_ sender: NSMenuItem) { change { $0.cpuSpeed = sender.representedObject as? String ?? "1" } }
+    @objc private func setGraphics(_ sender: NSMenuItem) { change { $0.graphics = sender.representedObject as? String ?? "mach" } }
+    @objc private func setDisplay(_ sender: NSMenuItem) { change { $0.display = sender.representedObject as? String ?? "" } }
+    @objc private func toggleJIT() { change { $0.jit.toggle() } }
+    @objc private func toggleHostRoutines() { change { $0.hostRoutines.toggle() } }
+    @objc private func toggleNetwork() { change { $0.network.toggle() } }
+
+    // MARK: Toolbar
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.rom, .disk, .cd, .start, .pause, .reset, .flexibleSpace, .status, .hint]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let made: NSToolbarItem
+        switch id {
+        case .cd:
+            let menuItem = NSMenuToolbarItem(itemIdentifier: id)
+            let menu = NSMenu()
+            cdItems().forEach(menu.addItem)
+            menuItem.menu = menu
+            menuItem.toolTip = "CD-ROM drive: an image file or a disc in one of this Mac's drives"
+            made = menuItem
+        case .status, .hint:
+            let label = NSTextField(labelWithString: "")
+            label.font = .preferredFont(forTextStyle: .callout)
+            label.lineBreakMode = .byTruncatingTail
+            label.widthAnchor.constraint(lessThanOrEqualToConstant: id == .status ? 360 : 200).isActive = true
+            made = NSToolbarItem(itemIdentifier: id)
+            made.view = label
+            if id == .status { statusLabel = label } else { hintLabel = label }
+        default:
+            made = NSToolbarItem(itemIdentifier: id)
+            made.isBordered = true
+            made.autovalidates = false
+            made.target = self
+            switch id {
+            case .rom: made.action = #selector(chooseROM); made.toolTip = "The Beige G3 ROM that Start runs"
+            case .disk: made.action = #selector(chooseDisk); made.toolTip = "Hard disk image on IDE (it will be written to)"
+            case .start: made.action = #selector(start); made.toolTip = "Start BeigeBox again with the chosen ROM, disks and settings"
+            case .pause: made.action = #selector(togglePause)
+            default: made.action = #selector(reset); made.toolTip = "Restart the guest, as its reset line would"
+            }
+        }
+        made.label = id.rawValue
+        toolbarItems[id] = made
+        refreshToolbar()
+        return made
+    }
+
+    /// Titles that follow the settings and the machine: the drives' names, Pause or Resume,
+    /// what is waiting for the next Start, and the capture hint.
+    func refreshToolbar() {
+        // Long file names are shortened in the middle, so the toolbar keeps its buttons in view.
+        func short(_ text: String) -> String { text.count <= 20 ? text : "\(text.prefix(9))…\(text.suffix(10))" }
+        func name(_ path: String?) -> String? { path.map { short(URL(fileURLWithPath: $0).lastPathComponent) } }
+        toolbarItems[.rom]?.title = name(settings.rom) ?? "ROM…"
+        toolbarItems[.disk]?.title = name(settings.disk) ?? "Hard Disk…"
+        toolbarItems[.cd]?.title = settings.cdName.map(short) ?? "CD-ROM…"
+        toolbarItems[.start]?.title = "Start"
+        toolbarItems[.pause]?.title = shared.paused ? "Resume" : "Pause"
+        toolbarItems[.reset]?.title = "Reset"
+        for id in [NSToolbarItem.Identifier.start, .pause, .reset] { toolbarItems[id]?.isEnabled = !starting }
+        let notice = starting ? "Starting…"
+            : shared.paused ? "Paused"
+            : settings != startedWith ? "Changes apply on next Start" : ""
+        if statusLabel?.stringValue != notice { statusLabel?.stringValue = notice; statusLabel?.toolTip = notice }
+        let hint = view?.captured == true ? "(esc)ape key exits mouse" : ""
+        if hintLabel?.stringValue != hint { hintLabel?.stringValue = hint }
     }
 }

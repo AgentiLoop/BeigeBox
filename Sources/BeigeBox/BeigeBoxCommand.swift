@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import CryptoKit
 import Metal
 import CoreGraphics
@@ -17,8 +18,36 @@ struct BeigeBoxCommand {
     }
 
 
+    /// Opened as BeigeBox.app with no arguments: run the ROM, disks and settings last chosen in
+    /// the window's menus and toolbar (`LaunchSettings`). The first time, ask for a ROM, then a
+    /// hard-disk image and a CD image (Cancel skips either).
+    static func appArguments() -> [String]? {
+        guard CommandLine.arguments.count == 1, Bundle.main.bundleURL.pathExtension == "app" else { return nil }
+        var settings = LaunchSettings.saved ?? LaunchSettings()
+        if let rom = settings.rom, FileManager.default.fileExists(atPath: rom) {
+            if !settings.display.isEmpty { setenv("BEIGEBOX_DISPLAY", settings.display, 1) }
+            return settings.arguments
+        }
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApp.finishLaunching()
+        NSApp.activate(ignoringOtherApps: true)
+        func choose(_ message: String) -> String? {
+            let panel = NSOpenPanel()
+            panel.message = message
+            panel.prompt = "Choose"
+            guard panel.runModal() == .OK, let path = panel.url?.path else { return nil }
+            return path
+        }
+        guard let rom = choose("Choose a Beige Power Macintosh G3 ROM") else { exit(0) }
+        settings.rom = rom
+        settings.disk = choose("Choose a hard-disk image, or Cancel for none")
+        settings.cdrom = choose("Choose a CD image, or Cancel for none")
+        settings.save()
+        return settings.arguments
+    }
+
     static func run() throws {
-        let args = Array(CommandLine.arguments.dropFirst())
+        let args = appArguments() ?? Array(CommandLine.arguments.dropFirst())
         if args.isEmpty || args == ["--help"] {
             print("""
             BeigeBox — original Swift Beige Power Macintosh G3 emulator (bring-up stage)
@@ -423,6 +452,16 @@ struct BeigeBoxCommand {
                     + (turboLevel == 1 ? ", half idle wait, 5-second disk/network boost (BEIGEBOX_TURBO=1)" : "")
                     + (holdMilliseconds == 0 ? ", drawing shown as it happens" : ", picture taken when the guest stops drawing, or after \(holdMilliseconds) ms"))
                 while done < budget && !shared.stop {
+                    // Pause and Reset from the window's Machine menu and toolbar.
+                    if shared.paused {
+                        shared.rest(upTo: 0.1)
+                        deadline = ProcessInfo.processInfo.systemUptime
+                        continue
+                    }
+                    if shared.resetWanted {
+                        shared.resetWanted = false
+                        m.resetRequested = true
+                    }
                     if bootKeyHeld, let bootKey {
                         let taken = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal &+ UInt64(m.heathrow.mesh.cdbCount)
                         if taken >= 250 {
@@ -690,6 +729,8 @@ struct BeigeBoxCommand {
                     try? Data(bytes: m.bus.ramPointer, count: m.bus.ramSize).write(to: URL(fileURLWithPath: path))
                     log("Wrote \(m.bus.ramSize) bytes of guest RAM to \(path)\n\(m.diagnostics())")
                 }
+                keepNVRAM()
+                shared.finished = true
                 if done >= budget {
                     let hostSeconds = max(0.001, ProcessInfo.processInfo.systemUptime - pacingFrom)
                     shared.status = "STOP: instruction budget exhausted"
@@ -703,7 +744,8 @@ struct BeigeBoxCommand {
             emulation.qualityOfService = .userInteractive
             emulation.name = "BeigeBox emulation"
             emulation.start()
-            let display = try GuestDisplay(device: device, shared: shared, video: machine.video)
+            let display = try GuestDisplay(device: device, shared: shared, video: machine.video,
+                                           settings: LaunchSettings(options: options, environment: ProcessInfo.processInfo.environment))
             display.input = machine.cuda
             display.run()
             return

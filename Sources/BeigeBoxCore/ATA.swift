@@ -77,8 +77,28 @@ public final class ATADevice {
 
     public init(kind: Kind, image: BlockImage) { self.kind = kind; self.image = image }
 
-    /// CHS geometry reported in IDENTIFY words 1, 3, 6 (16 heads × 63 sectors).
-    var cylinders: Int { Int(min(16383, sectorCount / (16 * 63))) }
+    /// The drive's CHS geometry (IDENTIFY words 1, 3 and 6): 16 heads, and the most sectors to
+    /// a track, 63 at most, that divide the medium into whole cylinders, so that the geometry
+    /// and the LBA capacity (words 60-61) name the same number of sectors, as they do on the
+    /// drives of the time. Rhapsody's IDE driver takes the capacity from the geometry: with 63
+    /// sectors on every image it saw "2080 cylinders, 16 heads, 63 spt", 1023 MB of a 1024 MB
+    /// disk, while Mac OS had partitioned it by the LBA count. Its installer's newfs then
+    /// failed on its first write, to the partition's last block, 500 sectors past what the
+    /// driver would address ("write error: 1047546 / wtfs: Invalid argument", DISK
+    /// INITIALIZATION FAILED; trace of 2026-12-11). A medium that no track length divides
+    /// keeps 63 sectors, and the remainder is out of reach of whoever goes by the geometry.
+    var geometry: (cylinders: Int, heads: Int, sectors: Int) {
+        for sectors in stride(from: 63, through: 1, by: -1) where sectorCount % UInt64(16 * sectors) == 0 {
+            let cylinders = sectorCount / UInt64(16 * sectors)
+            if cylinders <= 65535 { return (Int(cylinders), 16, sectors) }
+        }
+        return (Int(min(16383, sectorCount / (16 * 63))), 16, 63)
+    }
+    /// The translation CHS addresses are read by: the drive's geometry, until the host sets
+    /// its own with INITIALIZE DEVICE PARAMETERS.
+    var translation: (heads: Int, sectors: Int)? = nil
+    var heads: Int { translation?.heads ?? geometry.heads }
+    var sectorsPerTrack: Int { translation?.sectors ?? geometry.sectors }
 
     func identify() -> [UInt8] {
         var words = [UInt16](repeating: 0, count: 256)
@@ -94,13 +114,16 @@ public final class ATADevice {
         } else {
             let lba = UInt32(min(sectorCount, 0x0FFF_FFFF))
             words[0] = 0x0040 // fixed disk
-            words[1] = UInt16(cylinders); words[3] = 16; words[6] = 63
+            let geometry = self.geometry
+            words[1] = UInt16(geometry.cylinders); words[3] = UInt16(geometry.heads); words[6] = UInt16(geometry.sectors)
             string("BB0001", 10, 10); string("1.0", 23, 4); string("BeigeBox ATA Disk", 27, 20)
             words[47] = 0x8010 // READ/WRITE MULTIPLE up to 16 sectors
             words[49] = 0x0200 // LBA supported
             words[53] = 0x0001
-            words[54] = UInt16(cylinders); words[55] = 16; words[56] = 63
-            let chs = UInt32(cylinders) * 16 * 63
+            // The current translation: the geometry, or what the host set in its place.
+            let cylinders = translation == nil ? UInt64(geometry.cylinders) : min(65535, sectorCount / UInt64(heads * sectorsPerTrack))
+            words[54] = UInt16(cylinders); words[55] = UInt16(heads); words[56] = UInt16(sectorsPerTrack)
+            let chs = UInt32(cylinders) * UInt32(heads * sectorsPerTrack)
             words[57] = UInt16(chs & 0xFFFF); words[58] = UInt16(chs >> 16)
             words[59] = 0x0100 | UInt16(multipleCount)
             words[60] = UInt16(lba & 0xFFFF); words[61] = UInt16(lba >> 16)
@@ -189,7 +212,7 @@ public final class ATAChannel {
         atapiRemaining = []; atapiChunk = 0
         readMultiple = 1; writeMultiple = 1; writtenInBlock = 0
         if interruptPending { interruptPending = false; onInterrupt?(false) }
-        for d in devices { d?.senseKey = 0; d?.asc = 0; d?.mediaChanged = true; d?.multipleCount = 16 }
+        for d in devices { d?.senseKey = 0; d?.asc = 0; d?.mediaChanged = true; d?.multipleCount = 16; d?.translation = nil }
         reset()
     }
 
@@ -242,7 +265,8 @@ public final class ATAChannel {
             return UInt64(deviceHead & 0x0F) << 24 | UInt64(cylinderHigh) << 16 | UInt64(cylinderLow) << 8 | UInt64(sector)
         }
         let cylinder = UInt64(cylinderHigh) << 8 | UInt64(cylinderLow)
-        return (cylinder * 16 + UInt64(deviceHead & 0x0F)) * 63 + UInt64(max(sector, 1)) - 1
+        let heads = UInt64(device?.heads ?? 16), sectors = UInt64(device?.sectorsPerTrack ?? 63)
+        return (cylinder * heads + UInt64(deviceHead & 0x0F)) * sectors + UInt64(max(sector, 1)) - 1
     }
 
     private func setLBA(_ value: UInt64) {
@@ -279,7 +303,12 @@ public final class ATAChannel {
             writeMultiple = op == 0xC5 ? d.multipleCount : 1; writtenInBlock = 0
             buffer = []; bufferIndex = 0
             status[selected] = 0x58 // DRQ for first block (no interrupt before first data on PIO out)
-        case 0x40, 0x41, 0x10, 0x70, 0x91, 0xE0, 0xE1, 0xE2, 0xE3, 0xE6, 0xE7, 0xEA, 0xEF, 0x00:
+        case 0x91:
+            // INITIALIZE DEVICE PARAMETERS: sectors to a track in the count register, the
+            // last head's number in the head field. CHS addresses are read by it from now on.
+            if count > 0 { d.translation = (Int(deviceHead & 0x0F) + 1, Int(count)) }
+            status[selected] = 0x50; raise()
+        case 0x40, 0x41, 0x10, 0x70, 0xE0, 0xE1, 0xE2, 0xE3, 0xE6, 0xE7, 0xEA, 0xEF, 0x00:
             status[selected] = 0x50; raise()
         case 0xE5: count = 0xFF; status[selected] = 0x50; raise()
         case 0xC6: d.multipleCount = max(1, Int(count)); status[selected] = 0x50; raise()

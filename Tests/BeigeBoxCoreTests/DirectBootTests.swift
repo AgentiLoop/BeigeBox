@@ -125,7 +125,7 @@ final class DirectBootTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
-        let opened = try interpret("\" /ATY,mach64\" open-dev", returns: 2, machine: machine, client: client)
+        let opened = try interpret("\" /ATY,mach64_3DUPro\" open-dev", returns: 2, machine: machine, client: client)
         XCTAssertEqual(opened[0], 0)
         let handle = opened[1]
         XCTAssertNotEqual(handle, 0)
@@ -878,7 +878,7 @@ final class DirectBootTests: XCTestCase {
         for (path, handle) in [("/", UInt32(1)), ("/chosen", 2), ("/memory", 3), ("/openprom", 4), ("/boot-disk", 5),
                                ("/mac-io/escc", 7), ("/mac-io/mesh", 8), ("/mac-io/davbus", 9),
                                ("/mac-io/floppy", 10), ("/mac-io/via-cuda", 11), ("/mac-io/ide", 12),
-                               ("/ATY,mach64", 6), ("/mac-io", 13)] {
+                               ("/ATY,mach64_3DUPro", 6), ("/mac-io", 13)] {
             for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
                 try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
             }

@@ -61,7 +61,7 @@ public final class Cuda {
         autopoll = false; oneSecondMode = 0; secondTimer = 0; pollTimer = 0; settle = nil
         adb = ADBBus()
         inputLock.lock()
-        hostKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; mouseButton = false
+        hostKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; mouseButtons = 0
         inputLock.unlock()
         via.inputB = 0xFF
     }
@@ -142,9 +142,9 @@ public final class Cuda {
     // as ADB autopoll packets [0, 0x40, Talk R0 command, data...].
     private let inputLock = NSLock()
     private var hostKeys: [UInt8] = []
-    private var hostButtons: [Bool] = []
+    private var hostButtons: [UInt8] = []
     private var hostDX = 0, hostDY = 0
-    private var mouseButton = false
+    private var mouseButtons: UInt8 = 0
     /// Guest cycles accumulated since the last autopoll deadline (visible for tests).
     var pollTimer = 0
 
@@ -154,10 +154,14 @@ public final class Cuda {
     }
 
     /// Queue relative mouse motion (+x right, +y down) and the button state (thread-safe).
-    public func mouse(dx: Int, dy: Int, button: Bool) {
+    public func mouse(dx: Int, dy: Int, button: Bool) { mouse(dx: dx, dy: dy, buttons: button ? 1 : 0) }
+
+    /// The same for both of the mouse's buttons: bit 0 of `buttons` is the first (left)
+    /// button, bit 1 the second (right); set = held down.
+    public func mouse(dx: Int, dy: Int, buttons: UInt8) {
         inputLock.lock()
         hostDX += dx; hostDY += dy
-        if button != (hostButtons.last ?? mouseButton) { hostButtons.append(button) }
+        if buttons & 3 != (hostButtons.last ?? mouseButtons) { hostButtons.append(buttons & 3) }
         inputLock.unlock()
     }
 
@@ -169,13 +173,11 @@ public final class Cuda {
             let second = hostKeys.isEmpty ? 0xFF : hostKeys.removeFirst()
             queue.append([0, 0x40, adb.devices[0].address << 4 | 0x0C, first, second])
         } else if hostDX != 0 || hostDY != 0 || !hostButtons.isEmpty {
-            // Mouse register 0: [button up | 7-bit Y delta, 1 | 7-bit X delta].
-            if !hostButtons.isEmpty { mouseButton = hostButtons.removeFirst() }
+            if !hostButtons.isEmpty { mouseButtons = hostButtons.removeFirst() }
             let dx = max(-63, min(63, hostDX)), dy = max(-63, min(63, hostDY))
             hostDX -= dx; hostDY -= dy
-            queue.append([0, 0x40, adb.devices[1].address << 4 | 0x0C,
-                          (mouseButton ? 0 : 0x80) | UInt8(truncatingIfNeeded: dy) & 0x7F,
-                          0x80 | UInt8(truncatingIfNeeded: dx) & 0x7F])
+            queue.append([0, 0x40, adb.devices[1].address << 4 | 0x0C]
+                         + adb.mouseReport(dx: dx, dy: dy, buttons: mouseButtons))
         }
     }
 
@@ -362,6 +364,29 @@ public struct ADBBus {
 
     public init() {}
 
+    /// The mouse's register 0 for a movement of `dx`, `dy` (−63...63 each) with `buttons`
+    /// held (bit 0 first, bit 1 second).
+    ///
+    /// Handlers 1 and 2, the classic protocol of Apple's one-button mouse: [button up |
+    /// 7-bit Y, 1 | 7-bit X]. The second button is not reported: a host that left the mouse
+    /// there takes it for a one-button mouse.
+    ///
+    /// Handler 4, the extended protocol, adds a byte: [first up | Y6-0, second up | X6-0,
+    /// third up | Y9-7 | fourth up | X9-7]. This mouse has two buttons and reports the
+    /// second in all three of the other buttons' bits, which is what Rhapsody's and Mac OS X
+    /// Server's driver asks of it: `dispatchPointerEvent:` (0x130C24 in Rhapsody DR2's
+    /// kernel, 0x15AAD8 in Server 1.2's) takes the right button to be down only when the
+    /// device has more than one button and its second, third and fourth are all down.
+    func mouseReport(dx: Int, dy: Int, buttons: UInt8) -> [UInt8] {
+        let first: UInt8 = buttons & 1 != 0 ? 0 : 0x80, second: UInt8 = buttons & 2 != 0 ? 0 : 0x80
+        guard devices[1].handler == 4 else {
+            return [first | UInt8(truncatingIfNeeded: dy) & 0x7F, 0x80 | UInt8(truncatingIfNeeded: dx) & 0x7F]
+        }
+        let high = (UInt8(truncatingIfNeeded: dy >> 7) & 7) << 4 | UInt8(truncatingIfNeeded: dx >> 7) & 7
+        return [first | UInt8(truncatingIfNeeded: dy) & 0x7F, second | UInt8(truncatingIfNeeded: dx) & 0x7F,
+                second | second >> 4 | high]
+    }
+
     mutating func command(_ command: UInt8, _ data: [UInt8]) -> ([UInt8], Bool) {
         let address = command >> 4
         let kind = (command >> 2) & 3
@@ -376,6 +401,11 @@ public struct ADBBus {
             if register == 3 {
                 return ([0x60 | devices[index].address, devices[index].handler], false)
             }
+            if register == 1 && index == 1 && devices[index].handler == 4 {
+                // The extended mouse's description: identifier, 200 counts to the inch (what
+                // a host assumes of handler 2), class 1 = mouse, two buttons.
+                return (Array("bbox".utf8) + [0x00, 0xC8, 0x01, 0x02], false)
+            }
             if register == 0 {
                 if devices[index].pending.isEmpty { return ([], true) }
                 let bytes = Array(devices[index].pending.prefix(2))
@@ -388,8 +418,8 @@ public struct ADBBus {
                 let newHandler = data[1]
                 if newHandler == 0xFE { // address change
                     devices[index].address = data[0] & 0x0F
-                } else if index == 1 ? newHandler == 1 || newHandler == 2 : newHandler != 0 && newHandler < 0xFD {
-                    // The mouse is a classic 100/200 cpi device: it refuses handler 4 (extended protocol).
+                } else if index == 1 ? newHandler == 1 || newHandler == 2 || newHandler == 4 : newHandler != 0 && newHandler < 0xFD {
+                    // The mouse takes the classic 100 and 200 cpi protocols and the extended one.
                     devices[index].handler = newHandler
                 }
             }

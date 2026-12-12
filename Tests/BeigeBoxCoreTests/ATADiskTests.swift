@@ -47,6 +47,59 @@ final class ATADiskTests: XCTestCase {
         XCTAssertEqual(c.read(register: 7, width: 1), 0x50)
     }
 
+    /// Rhapsody's IDE driver sizes the disk by its geometry and Mac OS by the LBA count, so
+    /// the two have to agree: a 1 GiB image is 4,096 cylinders of 16 heads and 32 sectors,
+    /// not 2,080 of 63, which left the last 512 sectors out and made Rhapsody's newfs fail.
+    func testGeometryCoversTheWholeImage() throws {
+        func identify(mebibytes: Int) throws -> [UInt16] {
+            try? FileManager.default.removeItem(at: url)
+            let c = try channel(mebibytes: mebibytes)
+            c.write(register: 7, width: 1, value: 0xEC)
+            return (0..<256).map { _ in c.readDataWord() }
+        }
+        var words = try identify(mebibytes: 1024)
+        XCTAssertEqual([words[1], words[3], words[6]], [4096, 16, 32])
+        XCTAssertEqual([words[54], words[55], words[56]], [4096, 16, 32])
+        XCTAssertEqual(UInt32(words[57]) | UInt32(words[58]) << 16, 2_097_152)
+        XCTAssertEqual(UInt32(words[60]) | UInt32(words[61]) << 16, 2_097_152)
+        words = try identify(mebibytes: 63) // 129,024 sectors: 128 cylinders of 16 × 63
+        XCTAssertEqual([words[1], words[3], words[6]], [128, 16, 63])
+        XCTAssertEqual(UInt32(words[57]) | UInt32(words[58]) << 16, 129_024)
+    }
+
+    /// CHS addresses go by the reported geometry, and by the host's own translation once it
+    /// has set one with INITIALIZE DEVICE PARAMETERS.
+    func testCHSAddressesFollowTheGeometryAndTheHostsTranslation() throws {
+        let c = try channel() // 16 MiB: 64 cylinders of 16 heads and 32 sectors
+        let image = try BlockImage(url: url, readOnly: false)
+        func mark(_ lba: Int, _ value: UInt8) { image.write(UInt64(lba) * 512, [value]) }
+        func readCHS(_ cylinder: UInt32, _ head: UInt32, _ sector: UInt32) -> UInt8 {
+            c.write(register: 6, width: 1, value: 0xA0 | head)
+            c.write(register: 2, width: 1, value: 1)
+            c.write(register: 3, width: 1, value: sector)
+            c.write(register: 4, width: 1, value: cylinder & 0xFF)
+            c.write(register: 5, width: 1, value: cylinder >> 8)
+            c.write(register: 7, width: 1, value: 0x20)
+            let first = c.readDataWord()
+            for _ in 1..<256 { _ = c.readDataWord() }
+            return UInt8(first & 0xFF)
+        }
+        mark((3 * 16 + 5) * 32 + 6, 0x11)
+        mark((3 * 8 + 5) * 17 + 6, 0x22)
+        XCTAssertEqual(readCHS(3, 5, 7), 0x11)
+        c.write(register: 6, width: 1, value: 0xA7) // 8 heads
+        c.write(register: 2, width: 1, value: 17)   // 17 sectors to a track
+        c.write(register: 7, width: 1, value: 0x91)
+        XCTAssertEqual(c.read(register: 7, width: 1), 0x50)
+        XCTAssertEqual(readCHS(3, 5, 7), 0x22)
+        c.write(register: 7, width: 1, value: 0xEC)
+        let words = (0..<256).map { _ in c.readDataWord() }
+        XCTAssertEqual([words[1], words[3], words[6]], [64, 16, 32], "the drive's own geometry stays")
+        XCTAssertEqual([words[54], words[55], words[56]], [240, 8, 17])
+        c.hardReset()
+        XCTAssertEqual(readCHS(3, 5, 7), 0x11)
+    }
+
     func testReadDropsDataRequestAfterLastSector() throws {
         let c = try channel()
         start(c, 0x20, lba: 0, sectors: 2)

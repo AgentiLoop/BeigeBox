@@ -26,6 +26,11 @@ public final class Heathrow: MemoryMappedDevice {
     /// IDE channels at +0x20000 and +0x21000 (Heathrow interrupts 13 and 14).
     public let ide = [ATAChannel(), ATAChannel()]
     public internal(set) var nvram = [UInt8](repeating: 0, count: 8192)
+    /// Puts back NVRAM contents kept from an earlier run, as the battery keeps them in the machine.
+    public func restoreNVRAM(_ contents: [UInt8]) {
+        guard contents.count == nvram.count else { return }
+        nvram = contents
+    }
     /// Sound cell and codec at +0x14000; its output stream is DBDMA channel 8.
     public let sound = SoundCodec()
     public let scc = SCC85C30()

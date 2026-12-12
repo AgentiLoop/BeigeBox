@@ -63,9 +63,14 @@ struct BeigeBoxCommand {
                            leaves the guest as the interpreter would. Names: \(GuestRoutines.catalogue.map(\.name).joined(separator: ", "))
               --jit on|off  compile guest code to host code instead of interpreting it,
                            default off. Same guest behaviour, instruction for instruction.
-              --cpu-speed 1|1.5|2  guest processor speed, default 1: 33.41 million instructions
+              --cpu-speed 1|1.5|2|4.5|8  guest processor speed, default 1: 33.41 million instructions
                            a guest second; 2 is 66.82 million. The guest's clock, sound and
-                           devices keep real time; the host does the extra work.
+                           devices keep real time; the host does the extra work. 4.5 (150.35
+                           million) and 8 (267.28 million) are for Mac OS X Server: its kernel
+                           times a loop of 11.25 million instructions against a VIA timer that
+                           wraps after 83.7 ms, and below 134.5 million a second it reads wrong
+                           clock speeds (502 MHz and a 1004 MHz bus at speed 1) and keeps time
+                           15 times slow. 4.5 is the slowest step above that.
               --new-disk-mib N  with --disk: if PATH does not exist, create a blank N MiB image
                            there first (16...8192); an existing image is never overwritten
               --display    open a live Metal window showing the emulated ATI display; click it to
@@ -82,8 +87,10 @@ struct BeigeBoxCommand {
               --video-test        open labeled Metal test pattern; close window or Command-Q to exit
               --video-self-test   verify GPU-rendered pixels without opening a window
               --video-smoke-test  verify pixels, then show three frames and close automatically
-            Sound: the live window plays the guest's sound output on the default output device and
-            runs in real time while a sound plays. No sound input. ROMs are read-only.
+            Sound: the live window plays the guest's sound output on the default output device. The
+            sound chip keeps the host's clock, so a sound plays at its true speed even where the
+            guest is emulated slower than real time, and a guest that is faster is held to real
+            time while it plays. No sound input. ROMs are read-only.
             Shut Down in the guest switches the machine off: emulation ends and the live window quits.
             Exit: 0 = budget exhausted (not boot success) or guest shut down, 1 = input error, 2 = emulation stopped.
             Video diagnostics: 0 = completed, 1 = unavailable GPU or diagnostic failure.
@@ -171,10 +178,23 @@ struct BeigeBoxCommand {
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         // The time base ticks 16,705,000 times a guest second; the instructions the guest
         // runs between two ticks are its speed.
-        guard let perTick = ["1": UInt32(2), "1.5": 3, "2": 4][options["--cpu-speed"] ?? "1"] else {
-            throw EmulationError.configuration("--cpu-speed requires 1|1.5|2")
+        guard let perTick = ["1": UInt32(2), "1.5": 3, "2": 4, "4.5": 9, "8": 16][options["--cpu-speed"] ?? "1"] else {
+            throw EmulationError.configuration("--cpu-speed requires 1|1.5|2|4.5|8")
         }
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024, instructionsPerTimeBaseTick: perTick)
+        // BEIGEBOX_NVRAM=PATH: the 8 KiB of NVRAM, read from the file at the start when it is
+        // there and written back at a guest restart, a shutdown and the end of the run. Without
+        // it every run starts with empty NVRAM, and the Open Firmware settings an installer
+        // made (boot-device, nvramrc) last only until the emulator quits.
+        let nvramPath = ProcessInfo.processInfo.environment["BEIGEBOX_NVRAM"]
+        if let nvramPath, let kept = try? Data(contentsOf: URL(fileURLWithPath: nvramPath)) {
+            machine.heathrow.restoreNVRAM(Array(kept))
+            print("NVRAM: \(kept.count == 8192 ? "restored from" : "wrong size, ignored") \(nvramPath)")
+        }
+        let keepNVRAM = {
+            guard let nvramPath else { return }
+            try? Data(machine.heathrow.nvram).write(to: URL(fileURLWithPath: nvramPath))
+        }
         if let bootDevice = options["--boot-device"] {
             try machine.heathrow.configureFirmwareBoot(device: bootDevice, file: options["--boot-file"] ?? "",
                                                        command: options["--boot-command"] ?? "boot")
@@ -233,13 +253,16 @@ struct BeigeBoxCommand {
                 throw EmulationError.configuration("--direct-boot needs a medium: --scsi-cdrom, --cdrom or --disk")
             }
             var lines = 0
+            let ofLogLines = Int(ProcessInfo.processInfo.environment["BEIGEBOX_OF_LOG_LINES"] ?? "") ?? 2000
             let (client, loaded) = try OpenFirmwareClient.boot(
                 machine: machine, image: URL(fileURLWithPath: (medium as NSString).expandingTildeInPath),
                 mode: kind, arguments: options["--boot-args"] ?? "") { line in
-                    guard lines < 2000 else { return }
+                    // BEIGEBOX_OF_LOG_LINES raises the limit when a boot has to be followed
+                    // all the way to the kernel's entry.
+                    guard lines < ofLogLines else { return }
                     lines += 1
                     print("OF: \(line)")
-                    if lines == 2000 { print("OF: further client interface calls not printed") }
+                    if lines == ofLogLines { print("OF: further client interface calls not printed") }
                 }
             firmware = client
             print("Direct boot: \(loaded.partition.description)")
@@ -319,6 +342,7 @@ struct BeigeBoxCommand {
             let budget = steps
             let audio = AudioOutput()
             machine.heathrow.sound.output = { samples, rate in audio.play(samples, rate: rate) }
+            audio.keepClock(of: machine)
             // The emulation runs on a thread of its own, asked for as interactive work. A
             // thread that sleeps most of a second — which a rested guest does — is otherwise
             // taken for background work and put on an efficiency core, where the same
@@ -369,6 +393,9 @@ struct BeigeBoxCommand {
                 // restart: until it moves, the guest is still in its firmware.
                 var commandsAtStart = UInt64(0)
                 var spinning = false, spread = 0, repeats = 8
+                // The guest had external interrupts off at the start of the last pass and at
+                // the end of each of its eight parts.
+                var interruptsOff = false
                 var wokeWorking = 0, wokeInput = 0, wokeSpread = 0
                 var deadline = ProcessInfo.processInfo.systemUptime, logged = 0
                 // Guest time actually elapsed, against host time, so a host that cannot keep
@@ -380,6 +407,14 @@ struct BeigeBoxCommand {
                 // pictures of it the window was given.
                 var burst = (passes: 0, fromCycles: UInt64(0), toCycles: UInt64(0), fromHost: 0.0, toHost: 0.0,
                              writes: UInt64(0), rectangles: 0, slowest: 0.0, shownFrom: UInt64(0)), quiet = 0
+                // BEIGEBOX_BOOT_KEY=<hex ADB key code>: a key held down from power-on, as a hand
+                // on the keyboard at the startup chime is; 08 is C, which has the ROM start up
+                // from the CD. The window only passes keys on once it has been clicked, which
+                // is later than the ROM looks. Pressed again every 20 million instructions
+                // (a CUDA reset empties the key queue) and released when the drives have
+                // taken 250 commands, by when the startup disk is chosen and loading.
+                let bootKey = UInt8(ProcessInfo.processInfo.environment["BEIGEBOX_BOOT_KEY"] ?? "", radix: 16)
+                var bootKeyHeld = bootKey != nil, bootKeyAt = 0
                 let pacingFrom = ProcessInfo.processInfo.systemUptime
                 log("START live display, budget \(budget) instructions, "
                     + (turbo ? "UNTHROTTLED: no real-time target (BEIGEBOX_TURBO)"
@@ -388,6 +423,17 @@ struct BeigeBoxCommand {
                     + (turboLevel == 1 ? ", half idle wait, 5-second disk/network boost (BEIGEBOX_TURBO=1)" : "")
                     + (holdMilliseconds == 0 ? ", drawing shown as it happens" : ", picture taken when the guest stops drawing, or after \(holdMilliseconds) ms"))
                 while done < budget && !shared.stop {
+                    if bootKeyHeld, let bootKey {
+                        let taken = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal &+ UInt64(m.heathrow.mesh.cdbCount)
+                        if taken >= 250 {
+                            m.cuda.key(bootKey, down: false)
+                            bootKeyHeld = false
+                            log("BOOT KEY \(hex(UInt32(bootKey))) released after \(done / 1_000_000)M instructions")
+                        } else if done >= bootKeyAt {
+                            m.cuda.key(bootKey, down: true)
+                            bootKeyAt = done + 20_000_000
+                        }
+                    }
                     let started = ProcessInfo.processInfo.systemUptime
                     var cyclesBefore = m.cpu.elapsedCycles
                     let commands = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
@@ -415,7 +461,13 @@ struct BeigeBoxCommand {
                     // Firmware initialization also has narrow loops; do not treat it as
                     // an idle desktop before the boot device has even been accessed. That
                     // holds after a restart as it does after power-on.
-                    if turbo || started < ioActiveUntil || deepest == 1 || commands == commandsAtStart || diskActive || started < audioActiveUntil || typed || spread > localityLimit {
+                    // Nor is a guest idle that keeps interrupts off pass after pass: nothing
+                    // the skipped time could bring will end its loop, only a count of its own
+                    // instructions. Mac OS X Server's kernel starts by timing 11.25 million
+                    // instructions against VIA timer 1 (run_clock_test, 0x227480); with three
+                    // quarters of each frame skipped it measured 0 Hz for every clock and
+                    // never ran a timer again (the black screen after its installer's restart).
+                    if turbo || started < ioActiveUntil || deepest == 1 || commands == commandsAtStart || diskActive || started < audioActiveUntil || typed || spread > localityLimit || interruptsOff {
                         idleFrames = 0
                     } else if drew {
                         idleFrames = 0
@@ -429,6 +481,7 @@ struct BeigeBoxCommand {
                     var page = m.cpu.pc & ~0xFFF
                     var narrowest = 64
                     var paths = Set<UInt64>()
+                    var masked = m.cpu.msr & 0x8000 == 0
                     // Guest time of this pass spent on a redraw whose picture is held back.
                     var heldCycles = UInt64(0)
                     do {
@@ -460,6 +513,7 @@ struct BeigeBoxCommand {
                                     drawn = m.video.drawCount &+ UInt64(m.video.rectangleCount)
                                     shared.publish(m.video.displayState(), drew: true)
                                     log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far")
+                                    keepNVRAM()
                                     continue
                                 }
                                 let to = m.cpu.elapsedCycles
@@ -480,6 +534,7 @@ struct BeigeBoxCommand {
                             }
                             narrowest = min(narrowest, m.bus.writtenPages.nonzeroBitCount)
                             paths.insert(m.path)
+                            if m.cpu.msr & 0x8000 != 0 { masked = false }
                             if m.cpu.pc & ~0xFFF != page { page = m.cpu.pc & ~0xFFF; pageChanges += 1 }
                         }
                     } catch {
@@ -492,6 +547,7 @@ struct BeigeBoxCommand {
                         break
                     }
                     spinning = pageChanges == 0 && m.bus.writeGeneration == writes
+                    interruptsOff = masked
                     spread = narrowest
                     repeats = paths.count
                     let diskWorking = diskActive
@@ -516,7 +572,7 @@ struct BeigeBoxCommand {
                         && ProcessInfo.processInfo.systemUptime >= ioActiveUntil
                         && m.video.drawCount &+ UInt64(m.video.rectangleCount) == work
                         && shared.inputCount == inputs && spread <= localityLimit
-                        && ProcessInfo.processInfo.systemUptime >= audioActiveUntil
+                        && ProcessInfo.processInfo.systemUptime >= audioActiveUntil && !masked
                     if resting { m.idle(frame - instructions) }
                     let elapsedGuest = m.cpu.elapsedCycles - cyclesBefore
                     guestCycles += elapsedGuest
@@ -556,10 +612,14 @@ struct BeigeBoxCommand {
                         audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25
                     }
                     let now = ProcessInfo.processInfo.systemUptime
-                    if turbo || !resting || diskWorking || now < audioActiveUntil || heldCycles >= elapsedGuest {
+                    // While the guest plays sound it is kept to real time, busy or not: its
+                    // sound chip runs on the host's clock (AudioOutput), and a guest left to
+                    // run ahead of that would hear its own sound slowed down. Nothing waits
+                    // for the sound itself any more.
+                    let sounding = now < audioActiveUntil
+                    if turbo || (!sounding && (!resting || diskWorking || heldCycles >= elapsedGuest)) {
                         // Disk work may burst at full speed; reset the deadline so pacing
                         // resumes without catch-up when the disk activity window expires.
-                        // AudioOutput.play supplies backpressure; never add another sleep.
                         // A redraw the window is waiting for is likewise done as fast as the
                         // host can do it: the wait is what the user sees. A guest that draws
                         // without a pause is hurried only until its first picture (FrameHold).
@@ -568,10 +628,10 @@ struct BeigeBoxCommand {
                         // Bound catch-up after host stalls. Unlike a duty budget, time
                         // spent executing is subtracted, not multiplied into more sleep.
                         // Guest time spent on a held redraw is not slept for.
-                        deadline = max(deadline, started - 0.03) + Double(elapsedGuest - heldCycles) / rate
+                        deadline = max(deadline, started - 0.03) + Double(elapsedGuest - min(heldCycles, elapsedGuest)) / rate
                         let wait = deadline - now
                         if wait > 0 {
-                            let sleep = turboLevel == 1 ? wait / 2 : wait
+                            let sleep = turboLevel == 1 && !sounding ? wait / 2 : wait
                             // Discard the omitted half so it cannot accumulate as sleep debt.
                             deadline -= wait - sleep
                             Thread.sleep(forTimeInterval: sleep)
@@ -579,6 +639,7 @@ struct BeigeBoxCommand {
                     }
                     if m.poweredOff {
                         log("SHUTDOWN: guest switched the machine off (CUDA power-down command) after \(m.cpu.retired / 1_000_000)M instructions; quitting")
+                        keepNVRAM()
                         shared.poweredOff = true
                         break
                     }
@@ -622,6 +683,12 @@ struct BeigeBoxCommand {
                 log("Graphics: software INIT patches \(m.softwareDrawingPatches), host QuickDraw spans \(m.acceleratedSpans), Mach64 rectangles \(m.video.rectangleCount)")
                 if !m.guestRoutines.enabled.isEmpty {
                     log("Host routines run: " + m.guestRoutines.enabled.map { "\($0.name) \(m.guestRoutines.runs[$0.name] ?? 0)" }.joined(separator: ", "))
+                }
+                // BEIGEBOX_RAM=PATH: guest RAM when the live run ends, as the run without a
+                // window writes it: the kernel's message buffer is in there.
+                if let path = ProcessInfo.processInfo.environment["BEIGEBOX_RAM"] {
+                    try? Data(bytes: m.bus.ramPointer, count: m.bus.ramSize).write(to: URL(fileURLWithPath: path))
+                    log("Wrote \(m.bus.ramSize) bytes of guest RAM to \(path)\n\(m.diagnostics())")
                 }
                 if done >= budget {
                     let hostSeconds = max(0.001, ProcessInfo.processInfo.systemUptime - pacingFrom)
@@ -692,6 +759,7 @@ struct BeigeBoxCommand {
             machine.heathrow.dbdma[0].trace = { write("DMA \($0)") }
         }
         // BEIGEBOX_ATI_LOG=PATH: writes to the ATI drawing-engine registers (0x100 and up).
+        var flushATILog: () -> Void = {}
         if let path = ProcessInfo.processInfo.environment["BEIGEBOX_ATI_LOG"], FileManager.default.createFile(atPath: path, contents: nil),
            let atiLog = FileHandle(forWritingAtPath: path) {
             var pendingLines = ""
@@ -700,15 +768,32 @@ struct BeigeBoxCommand {
                 pendingLines += "\(cpu.retired) \(String(offset, radix: 16)) \(String(value, radix: 16))\n"
                 if pendingLines.utf8.count > 60_000 { atiLog.write(Data(pendingLines.utf8)); pendingLines = "" }
             }
+            flushATILog = { atiLog.write(Data(pendingLines.utf8)); pendingLines = "" }
         }
         // BEIGEBOX_SOUND_WAV=PATH: what the guest plays, as a 16-bit stereo WAV file.
         // BEIGEBOX_SOUND_LOG=1: print sound register writes and every block of frames played.
-        // BEIGEBOX_SOUND_PLAY=1: play it on the host as the live window does (which holds emulation
-        // to real time while a sound runs) and report what reached the host mixer.
+        // BEIGEBOX_SOUND_PLAY=1: play it on the host as the live window does (the sound chip then
+        // runs on the host's clock, whatever the speed of emulation) and report what reached the
+        // host mixer.
+        // BEIGEBOX_SOUND_CLOCK=x: the sound chip takes x times the frames in a guest second, which
+        // is what a guest emulated at 1/x of real time sees of a chip on the host's clock; 2 is
+        // a guest at half speed. For checking, repeatably, that a guest's driver keeps up with it.
+        // Guest time then stays the chip's clock with BEIGEBOX_SOUND_PLAY too (x = 1: the way
+        // sound was played until 2026-12-11, to compare with).
         let soundFile = ProcessInfo.processInfo.environment["BEIGEBOX_SOUND_WAV"].flatMap { WAVFile(path: $0) }
         let soundLog = ProcessInfo.processInfo.environment["BEIGEBOX_SOUND_LOG"] != nil
         let soundPlay = ProcessInfo.processInfo.environment["BEIGEBOX_SOUND_PLAY"] != nil ? AudioOutput() : nil
         soundPlay?.measureMixer()
+        soundPlay?.keepClock(of: machine)
+        if let factor = Double(ProcessInfo.processInfo.environment["BEIGEBOX_SOUND_CLOCK"] ?? ""), factor > 0 {
+            let sound = machine.heathrow.sound, channels = [machine.heathrow.dbdma[8], machine.heathrow.dbdma[9]], paced = sound.onRateChange
+            sound.onRateChange = { rate in
+                paced?(rate)
+                for channel in channels { channel.bytesPerSecond = Int(Double(rate * 4) * factor) }
+            }
+            for channel in channels { channel.hostCredit = nil }
+            sound.onRateChange?(sound.sampleRate)
+        }
         if soundLog { machine.heathrow.sound.trace = { print("SOUND[\(cpu.retired)] \($0)") } }
         if soundFile != nil || soundLog || soundPlay != nil {
             machine.heathrow.sound.output = { samples, rate in
@@ -720,7 +805,7 @@ struct BeigeBoxCommand {
         let sampleFrom = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SAMPLE_FROM"] ?? "") ?? .max
         let scriptAt = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT_AT"] ?? "") ?? .max // TEMP-SCRIPT
         let script = ((try? String(contentsOfFile: ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT"] ?? "", encoding: .utf8)) ?? "").split(separator: "\n").map { $0.split(separator: " ").map(String.init) }.filter { !$0.isEmpty }
-        var scriptPC = 0, scriptWait: UInt64 = 0, scriptButton = false
+        var scriptPC = 0, scriptWait: UInt64 = 0, scriptButton = false, scriptOtherButtons: UInt8 = 0
         var samples: [UInt32: Int] = [:]
         var ppcSamples: [UInt32: Int] = [:]
         if let from = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SCC_TRACE"] ?? "") {
@@ -735,6 +820,13 @@ struct BeigeBoxCommand {
             }
         }
         let dumpDiag = {
+            keepNVRAM()
+            flushATILog()
+            // BEIGEBOX_SERIAL=PATH: everything the guest sent to the serial ports (the last
+            // 64 KiB), which is where Open Firmware and a kernel without a display print.
+            if let path = ProcessInfo.processInfo.environment["BEIGEBOX_SERIAL"] {
+                try? Data(machine.serialOutput).write(to: URL(fileURLWithPath: path))
+            }
             soundFile?.close()
             if let soundPlay { usleep(400_000); print("DIAG " + soundPlay.report) }
             print(machine.diagnostics())
@@ -815,10 +907,14 @@ struct BeigeBoxCommand {
                         let dx = (Int(c[1]) ?? 0) - h, dy = (Int(c[2]) ?? 0) - v
                         if abs(dx) <= 1 && abs(dy) <= 1 { scriptPC += 1 } else {
                             func s(_ d: Int) -> Int { abs(d) > 40 ? (d > 0 ? 8 : -8) : abs(d) > 6 ? (d > 0 ? 3 : -3) : d.signum() }
-                            machine.cuda.mouse(dx: s(dx), dy: s(dy), button: scriptButton)
+                            machine.cuda.mouse(dx: s(dx), dy: s(dy), buttons: (scriptButton ? 1 : 0) | scriptOtherButtons)
                         }
                         scriptWait = cpu.retired + 800_000
-                    case "down", "up": scriptButton = c[0] == "down"; machine.cuda.mouse(dx: 0, dy: 0, button: scriptButton); scriptPC += 1; scriptWait = cpu.retired + 3_000_000
+                    case "rel": machine.cuda.mouse(dx: Int(c[1]) ?? 0, dy: Int(c[2]) ?? 0, buttons: (scriptButton ? 1 : 0) | scriptOtherButtons); scriptPC += 1; scriptWait = cpu.retired + 800_000
+                    case "down", "up": scriptButton = c[0] == "down"; machine.cuda.mouse(dx: 0, dy: 0, buttons: (scriptButton ? 1 : 0) | scriptOtherButtons); scriptPC += 1; scriptWait = cpu.retired + 3_000_000
+                    case "rdown", "rup": // the mouse's second (right) button
+                        scriptOtherButtons = c[0] == "rdown" ? 2 : 0
+                        machine.cuda.mouse(dx: 0, dy: 0, buttons: (scriptButton ? 1 : 0) | scriptOtherButtons); scriptPC += 1; scriptWait = cpu.retired + 3_000_000
                     case "keydown", "keyup": machine.cuda.key(UInt8(c[1], radix: 16) ?? 0, down: c[0] == "keydown"); scriptPC += 1; scriptWait = cpu.retired + 2_000_000
                     case "snap":
                         print("SCRIPT snap \(c[1]) at \(cpu.retired / 1_000_000)M mouse v\(cpu.peek(0x830, width: 2) ?? 0) h\(cpu.peek(0x832, width: 2) ?? 0) IDE " + machine.heathrow.ide[0].commandCounts.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " "))

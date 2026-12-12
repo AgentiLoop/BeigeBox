@@ -26,7 +26,8 @@ import Foundation
 ///   of that block is host data, so a HOST_DATA write is still taken by the engine while a
 ///   host transfer is under way, and so are the words that pad the transfer's last block
 ///   of sixteen (`hostDataTail`). Shorter pictures leave the blocks exactly as they were.
-/// - DST_OFF_PITCH and SRC_OFF_PITCH take bit 20 into their offset (`offsetMask`).
+/// - DST_OFF_PITCH and SRC_OFF_PITCH take bit 20 into their offset (`offsetMask`), for as long
+///   as the picture is that long (`engineOffsetMask`).
 /// The auxiliary aperture holds block 1 at offset 0 and block 0 (the register
 /// block) at offset 0x400, with the upper 2 KiB reserved, and maps no frame
 /// buffer (3D RAGE LT PRO Register Reference, section 5.1). A driver that maps
@@ -160,6 +161,13 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     /// 8-byte units. The reference gives it 20 bits, which reach 8 MiB; bit 20 is used here as
     /// well so that it reaches this card's 16 MiB (model choice).
     static let offsetMask: UInt32 = 0x1F_FFFF
+    /// The offset bits the engine takes from DST_OFF_PITCH and SRC_OFF_PITCH: bit 20 with them
+    /// only while the picture runs past 8 MiB, and the reference's 20 otherwise. Mac OS X
+    /// Server's driver writes its frame buffer's place in the aperture there, which is in the
+    /// big-endian half and so has bit 20 set (0x281000E0 at 1280×1024, trace of 2026-12-11),
+    /// and means the first 8 MiB. While bit 20 counted, its window moves were copied 8 MiB up
+    /// and never reached the picture.
+    var engineOffsetMask: UInt32 { pictureCoversRegisterBlocks ? Self.offsetMask : 0xF_FFFF }
 
     public init() {
         vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: Self.vramAlignment)

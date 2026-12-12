@@ -107,4 +107,45 @@ final class SoundTests: XCTestCase {
         XCTAssertEqual(m.heathrow.interruptEvents[0] & (1 << 8), 1 << 8, "sound output DMA interrupt")
         XCTAssertEqual(m.heathrow.dbdma[8].status & 0x0400, 0, "the STOP command ends the program")
     }
+
+    /// With a host that plays the sound, the chip's sample clock is the host's: a block is
+    /// finished when the host says its frames have been taken, however much guest time has
+    /// passed. (Mac OS X Server ran at half of real time under load, live log of 2026-12-11,
+    /// and by guest time every block reached the listener late.)
+    func testOutputChannelFollowsTheHostsClockWhenThereIsOne() throws {
+        let m = try machine()
+        var blocks = 0
+        m.heathrow.sound.output = { _, _ in blocks += 1 }
+        func descriptor(_ at: UInt32, _ words: [UInt32]) throws { for (k, w) in words.enumerated() { try m.bus.write(at + UInt32(k * 4), value: w.byteSwapped) } }
+        for k in 0..<4 { try descriptor(0x1000 + UInt32(k * 16), [0x0000_0000 | 1024 * 4, 0x2000, 0, 0]) } // OUTPUT_MORE, 1,024 frames
+        try descriptor(0x1040, [0x7000_0000, 0, 0, 0])                                                    // STOP
+        try m.bus.write(0x100, value: 0x4800_0000)
+        m.cpu.pc = 0x100
+        var taken: Int? = 0, asked = 0
+        m.heathrow.dbdma[8].hostCredit = { asked += 1; return taken }
+        try set(m, 0x14000, 0x11) // 44,100 frames a second: 23 ms a block by guest time
+        try set(m, 0x880C, 0x1000)
+        try set(m, 0x8800, 0x8000_8000) // RUN
+        let second = m.cuda.instructionsPerSecond
+        try m.run(second / 2)
+        XCTAssertEqual(blocks, 0, "half a guest second, and the host has taken nothing")
+        XCTAssertEqual(Double(asked), 500, accuracy: 5, "asked once a millisecond of guest time")
+        func ask(_ times: Int) throws { let until = asked + times; while asked < until { try m.run(64) }; try m.run(640) }
+        taken = 1024
+        try ask(5)
+        XCTAssertEqual(blocks, 1, "4,096 bytes taken finish the first block; 1,024 are towards the next")
+        // The emulation thread was held up and the host reports far more than the guest could
+        // have refilled: what counts is the block waited for or 50 ms (8,820 bytes), no more.
+        taken = 1_000_000
+        try ask(1)
+        XCTAssertEqual(blocks, 3)
+        taken = 0
+        try m.run(second / 10)
+        XCTAssertEqual(blocks, 3)
+        // No host device after all: guest time paces the channel again.
+        taken = nil
+        try m.run(second / 10)
+        XCTAssertEqual(blocks, 4)
+        XCTAssertEqual(m.heathrow.dbdma[8].status & 0x0400, 0)
+    }
 }

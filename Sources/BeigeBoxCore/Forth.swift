@@ -43,6 +43,16 @@ final class Forth {
     var milliseconds: (() throws -> UInt32)?
     var delayMilliseconds: ((UInt32) throws -> Void)?
     var findPackage: ((String) throws -> UInt32?)?
+    /// Resolve a device path for find-device, which selects rather than opens.
+    var findDevice: ((String) throws -> UInt32?)?
+    /// The path of a package, for pwd.
+    var findDevicePath: ((UInt32) throws -> String?)?
+    /// Where this engine reports what it could not do, for the run's log.
+    var note: ((String) -> Void)?
+    /// Create an unnamed child of the given package, for new-device.
+    var createDevice: ((UInt32) throws -> UInt32)?
+    /// Give a package being created its name and its place in the tree.
+    var nameDevice: ((UInt32, String) throws -> Void)?
     var packageProperty: ((UInt32, String) throws -> (UInt32, UInt32)?)?
     var openDevice: ((String) throws -> UInt32)?
     var closeDevice: ((UInt32) throws -> Void)?
@@ -104,6 +114,10 @@ final class Forth {
         let instanceID = words.count
         define("my-self", .value(0))
         define("active-package", .value(0))
+        // Apple's firmware carries a deferred boot-progress hook. Mac OS X Server 1.2's
+        // loader installs its own animation into it ("['] slw_spin to spin"), and the
+        // definition that does so fails to compile when the word is not there at all.
+        define("spin", .deferred(nil))
         primitive("frame-buffer-adr") { f in
             guard let address = f.frameBufferAddress else { throw Fault(code: -21, description: "no frame buffer") }
             try f.push(address())
@@ -144,6 +158,24 @@ final class Forth {
             defer { f.words[instanceID] = saved }
             try f.execute(.call(Int(token) - 1))
         }
+        // IEEE 1275-1994 6.3.2.4: open a support package by name, with an argument
+        // string. The packages this firmware publishes take no arguments.
+        primitive("$open-package") { f in
+            let name = try f.guestName()
+            _ = try f.guestName()
+            guard let open = f.openDevice else { throw Fault(code: -21, description: "no device provider") }
+            try f.push(open("/packages/" + name))
+        }
+        // obp-tftp's network load, which this firmware does not provide. It exists
+        // because the loader takes its execution token while patching that package.
+        primitive("load") { f in try f.push(0) }
+        // IEEE 1275-1994 5.3.3: byte-load evaluates an FCode image. This firmware has
+        // no FCode evaluator, so the image is skipped and the run's log says so; the
+        // packages it would have installed stay as this firmware publishes them.
+        primitive("byte-load") { f in
+            let reader = try f.pop(), address = try f.pop()
+            f.note?("byte-load: FCode image at \(hex(address)) (reader \(reader)) not evaluated")
+        }
         primitive("open-dev") { f in
             let path = try f.guestName()
             guard let open = f.openDevice else { throw Fault(code: -21, description: "no device provider") }
@@ -165,6 +197,80 @@ final class Forth {
             guard let find = f.findPackage else { throw Fault(code: -21, description: "no package provider") }
             if let handle = try find(name) { try f.push(handle); try f.push(.max) }
             else { try f.push(0) }
+        }
+        // IEEE 1275-1994 6.3.2.3: the device-node words. DR2's loader uses them to attach
+        // a native display driver: it selects the display with find-device, then sets the
+        // node's driver,AAPL,MacOS,PowerPC property to the NDRV it read from the disk.
+        primitive("find-device") { f in
+            let path = try f.guestName()
+            try f.selectDevice(path)
+        }
+        primitive("dev") { f in
+            guard let input = f.input else { throw Fault(code: -16, description: "no Forth input") }
+            try f.selectDevice(input.requiredName())
+        }
+        // device-end abandons any node being created as well as the selection.
+        // IEEE 1275-1994 6.3.2.2 package-to-path, as a Forth word: Mac OS X Server 1.2's
+        // loader reaches it by taking pwd's execution token and subtracting 0x138, the
+        // distance between the two words in Apple's firmware ("['] pwd 138 - execute"),
+        // and uses it to find the path of the display it is about to open. The two words
+        // are placed that same distance apart here so the arithmetic lands on this one.
+        primitive("(package-to-path)") { f in
+            let length = try f.pop(), buffer = try f.pop(), package = try f.pop()
+            guard length > 0, let path = try f.findDevicePath?(package), let write = f.write else {
+                try f.push(.max)
+                return
+            }
+            let bytes = Array(path.utf8)
+            let count = min(bytes.count, Int(length) - 1)
+            for (offset, byte) in bytes.prefix(count).enumerated() {
+                try f.tick()
+                try write(buffer &+ UInt32(offset), 1, UInt32(byte))
+            }
+            try write(buffer &+ UInt32(count), 1, 0)
+            try f.push(UInt32(count))
+        }
+        let pathWord = words.count - 1
+        while words.count < pathWord + 0x138 { words.append(.primitive { _ in }) }
+        // The user-interface word that shows the selected device.
+        primitive("pwd") { f in
+            guard let package = try f.findDevicePath?(f.activePackage) else { return }
+            try f.emit(Array(package.utf8) + [13, 10])
+        }
+        primitive("device-end") { f in
+            f.deviceStack.removeAll()
+            try f.selectPackage(0)
+        }
+        // The loader ends its selection and then assigns the package it kept on the stack,
+        // so this word leaves the stack alone.
+        primitive("unselect-dev") { _ in }
+        // A byte array in guest memory is already its own property encoding.
+        primitive("encode-bytes") { f in
+            guard f.stack.count >= 2 else { throw f.underflow() }
+        }
+        primitive("2swap") { f in
+            let d = try f.pop(), c = try f.pop(), b = try f.pop(), a = try f.pop()
+            try f.push(c); try f.push(d); try f.push(a); try f.push(b)
+        }
+        primitive("new-device") { f in
+            guard let create = f.createDevice else { throw Fault(code: -21, description: "no device provider") }
+            guard f.deviceStack.count < 8 else { throw Fault(code: -21, description: "device nesting too deep") }
+            let parent = f.activePackage
+            let child = try create(parent)
+            f.deviceStack.append(parent)
+            try f.selectPackage(child)
+        }
+        primitive("device-name") { f in
+            let name = try f.guestName()
+            guard let rename = f.nameDevice else { throw Fault(code: -21, description: "no device provider") }
+            guard f.activePackage != 0 else { throw Fault(code: -22, description: "no device being created") }
+            try rename(f.activePackage, name)
+        }
+        primitive("finish-device") { f in
+            guard let parent = f.deviceStack.popLast() else {
+                throw Fault(code: -22, description: "no device being created")
+            }
+            try f.selectPackage(parent)
         }
         primitive("get-my-property") { f in
             let name = try f.guestName()
@@ -248,6 +354,15 @@ final class Forth {
             try f.push(c); try f.push(a); try f.push(b)
         }
         primitive("nip") { f in let b = try f.pop(); _ = try f.pop(); try f.push(b) }
+        primitive("tuck") { f in
+            let b = try f.pop(), a = try f.pop()
+            try f.push(b); try f.push(a); try f.push(b)
+        }
+        primitive("2over") { f in
+            guard f.stack.count >= 4 else { throw f.underflow() }
+            let a = f.stack[f.stack.count - 4], b = f.stack[f.stack.count - 3]
+            try f.push(a); try f.push(b)
+        }
         primitive("?dup") { f in let x = try f.pop(); try f.push(x); if x != 0 { try f.push(x) } }
         primitive("depth") { f in try f.push(UInt32(f.stack.count)) }
         primitive("pick") { f in
@@ -316,11 +431,30 @@ final class Forth {
         binary("=", { $0 == $1 ? .max : 0 })
         binary("<", { Int32(bitPattern: $0) < Int32(bitPattern: $1) ? .max : 0 })
         binary(">=", { Int32(bitPattern: $0) >= Int32(bitPattern: $1) ? .max : 0 })
+        // Signed division, with the divide-by-zero throw IEEE 1275-1994 gives it.
+        for name in ["/", "mod"] {
+            primitive(name) { f in
+                let divisor = Int32(bitPattern: try f.pop()), dividend = Int32(bitPattern: try f.pop())
+                guard divisor != 0, !(dividend == Int32.min && divisor == -1) else {
+                    throw Fault(code: -10, description: "Forth division by zero")
+                }
+                try f.push(UInt32(bitPattern: name == "/" ? dividend / divisor : dividend % divisor))
+            }
+        }
+        binary("<=", { Int32(bitPattern: $0) <= Int32(bitPattern: $1) ? .max : 0 })
+        binary(">", { Int32(bitPattern: $0) > Int32(bitPattern: $1) ? .max : 0 })
+        binary("<>", { $0 != $1 ? .max : 0 })
         binary("u<", { $0 < $1 ? .max : 0 })
         binary("lshift", { $1 < 32 ? $0 << $1 : 0 })
         binary("rshift", { $1 < 32 ? $0 >> $1 : 0 })
+        // Apple's firmware spells the shifts << and >> as well.
+        binary("<<", { $1 < 32 ? $0 << $1 : 0 })
+        binary(">>", { $1 < 32 ? $0 >> $1 : 0 })
         unary("invert", ~); unary("not", ~)
         unary("negate", { 0 &- $0 }); unary("0=", { $0 == 0 ? .max : 0 })
+        unary("0<>", { $0 != 0 ? .max : 0 })
+        unary("0<", { Int32(bitPattern: $0) < 0 ? .max : 0 })
+        unary("0>", { Int32(bitPattern: $0) > 0 ? .max : 0 })
         unary("1+", { $0 &+ 1 }); unary("1-", { $0 &- 1 })
         unary("4+", { $0 &+ 4 })
         unary("2*", { $0 &* 2 }); unary("2/", { UInt32(bitPattern: Int32(bitPattern: $0) >> 1) })
@@ -436,6 +570,28 @@ final class Forth {
         return ["read": readToken, "seek": UInt32(words.count)]
     }
 
+    /// Package-local memory-management methods for /chosen's mmu instance.
+    func mmuMethods(map: @escaping (UInt32, UInt32, UInt32, UInt32) throws -> Void = { _, _, _, _ in },
+                    unmap: @escaping (UInt32, UInt32) throws -> Void = { _, _ in },
+                    translate: @escaping (UInt32) -> (UInt32, UInt32)?) -> [String: UInt32] {
+        words.append(.primitive { f in
+            let virtual = try f.pop()
+            guard let (physical, mode) = translate(virtual) else { try f.push(0); return }
+            try f.push(physical); try f.push(mode); try f.push(.max)
+        })
+        let translateToken = UInt32(words.count)
+        words.append(.primitive { f in
+            let mode = try f.pop(), size = try f.pop(), virtual = try f.pop(), physical = try f.pop()
+            try map(physical, virtual, size, mode)
+        })
+        let mapToken = UInt32(words.count)
+        words.append(.primitive { f in
+            let size = try f.pop(), virtual = try f.pop()
+            try unmap(virtual, size)
+        })
+        return ["translate": translateToken, "map": mapToken, "unmap": UInt32(words.count)]
+    }
+
     func displayMethods(setColors: @escaping (UInt32, UInt32, UInt32) throws -> Void) -> [String: UInt32] {
         words.append(.primitive { f in
             let count = try f.pop(), start = try f.pop(), address = try f.pop()
@@ -448,6 +604,10 @@ final class Forth {
 
     private func primitive(_ name: String, _ body: @escaping (Forth) throws -> Void) {
         define(name, .primitive(body))
+    }
+    /// Publish a firmware constant: the name pushes this cell.
+    func defineConstant(_ name: String, _ value: UInt32) {
+        define(name, .body([.literal(value)]))
     }
     private func guestName() throws -> String {
         let count = try pop(), address = try pop()
@@ -475,6 +635,21 @@ final class Forth {
     private var activePackage: UInt32 {
         guard let id = dictionary["active-package"], case .value(let package) = words[id] else { return 0 }
         return package
+    }
+    private var deviceStack: [UInt32] = []
+    /// Make a package current for property definitions, as find-device does.
+    private func selectPackage(_ package: UInt32) throws {
+        guard let id = dictionary["active-package"] else {
+            throw Fault(code: -13, description: "no active-package word")
+        }
+        words[id] = .value(package)
+    }
+    private func selectDevice(_ path: String) throws {
+        guard let find = findDevice else { throw Fault(code: -21, description: "no device provider") }
+        guard let package = try find(path) else {
+            throw Fault(code: -13, description: "no such device: \(path)")
+        }
+        try selectPackage(package)
     }
     private func wordID(_ name: String) -> Int? {
         packageWords[activePackage]?[name.lowercased()] ?? dictionary[name.lowercased()]
@@ -528,10 +703,20 @@ final class Forth {
                     let name = try parser.required(), x = try pop()
                     if token.lowercased() == "value" { define(name, .value(x)) }
                     else { define(name, .body([.literal(x)])) }
+                // IEEE 1275-1994 A.2: "n buffer: name" reserves n bytes; the name pushes
+                // their address. Mac OS X Server 1.2's loader defines its own buffers.
+                case "buffer:":
+                    let name = try parser.required(), size = try pop()
+                    guard size > 0, size <= 65536, let store = storeString else {
+                        throw Fault(code: -18, description: "invalid Forth buffer size")
+                    }
+                    define(name, .body([.literal(try store([UInt8](repeating: 0, count: Int(size)), true))]))
                 case "to": try assign(try valueID(parser.required()))
                 case "defer": define(try parser.requiredName(), .deferred(nil))
                 case ".\"": try emit(parser.string(hexSequences: true))
-                case "[']": throw Fault(code: -14, description: "compile-only Forth word: [']")
+                // Apple's firmware accepts ['] while interpreting as well, and the
+                // loader uses it that way when it patches a package's word.
+                case "[']": try push(executionToken(parser.requiredName()))
                 case "{", "->": throw Fault(code: -14, description: "compile-only Forth word: \(token)")
                 case "h#", "d#": try push(number(try parser.required(), radix: token.lowercased() == "h#" ? 16 : 10))
                 case "\"", "s\"":

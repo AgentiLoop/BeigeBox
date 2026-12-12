@@ -19,10 +19,29 @@ public final class DBDMAChannel {
     public var bytesPerSecond: Int? = nil
     /// Elapsed guest cycles per guest second: the unit `accrue` is given.
     public var cyclesPerSecond = 33_410_000
+    /// A paced device whose clock the host keeps (the sound chip while the host plays its
+    /// output, `SoundClock`): the bytes it has taken since this was last asked, or nil when
+    /// the host has no such device after all and guest time paces the channel as before.
+    /// Asked once a millisecond of guest time while the channel runs. What the channel may
+    /// hold unspent is then the command it is waiting to finish, or 50 ms if that is more,
+    /// so that time in which the guest did not run is not made up for in a burst.
+    public var hostCredit: (() -> Int?)? = nil
     var credit = 0
     var creditPhase = 0
+    private var unasked = 0, waitingFor = 0
     public func accrue(_ cycles: Int) {
         guard let rate = bytesPerSecond, status & 0x0400 != 0, cycles > 0 else { return }
+        var cycles = cycles
+        if let hostCredit {
+            unasked += cycles
+            guard unasked >= cyclesPerSecond / 1000 else { return }
+            cycles = unasked
+            unasked = 0
+            if let earned = hostCredit() {
+                credit = min(credit + earned, max(waitingFor, rate / 20))
+                return
+            }
+        }
         // Whole seconds are split off before multiplying and the remainder is kept, so the
         // byte rate does not depend on how the caller divides up the elapsed time.
         let phase = creditPhase + (cycles % cyclesPerSecond) * rate
@@ -34,6 +53,7 @@ public final class DBDMAChannel {
     public func reset() {
         status = 0; commandPointer = 0; interruptSelect = 0; branchSelect = 0; waitSelect = 0
         interruptRaised = false; credit = 0; creditPhase = 0; waitingNext = nil
+        unasked = 0; waitingFor = 0
     }
     private var waitingNext: UInt32? = nil
     /// Device side: called for OUTPUT commands with the bytes read from memory.
@@ -95,8 +115,9 @@ public final class DBDMAChannel {
             let count = Int(w0 & 0xFFFF)
             var residual = 0
             if bytesPerSecond != nil && command <= 3 {
-                guard credit >= count else { return } // device still busy with earlier data
+                guard credit >= count else { waitingFor = count; return } // device still busy with earlier data
                 credit -= count
+                waitingFor = 0
             }
             switch command {
             case 0, 1: // OUTPUT_MORE / OUTPUT_LAST

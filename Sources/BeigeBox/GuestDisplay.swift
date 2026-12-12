@@ -127,7 +127,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         window.contentAspectRatio = NSSize(width: 4, height: 3)
         let view = GuestView(frame: window.contentView!.bounds, device: device)
         view.onKey = { [weak self] code, down in self?.shared.noteInput(); self?.input?.key(code, down: down) }
-        view.onMouse = { [weak self] dx, dy, button in self?.shared.noteInput(); self?.input?.mouse(dx: dx, dy: dy, button: button) }
+        view.onMouse = { [weak self] dx, dy, buttons in self?.shared.noteInput(); self?.input?.mouse(dx: dx, dy: dy, buttons: buttons) }
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         // Not animated: the emulation asks for a redraw when the guest's picture has moved,
@@ -248,10 +248,11 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
 /// the view has the focus.
 final class GuestView: MTKView {
     var onKey: ((UInt8, Bool) -> Void)?
-    var onMouse: ((Int, Int, Bool) -> Void)?
+    /// Movement, and the buttons held: bit 0 the left button, bit 1 the right.
+    var onMouse: ((Int, Int, UInt8) -> Void)?
     var guestSize = CGSize(width: 640, height: 480)
     private(set) var captured = false
-    private var buttonDown = false
+    private var buttonsDown: UInt8 = 0
     private var remainder = NSPoint.zero
     private var modifiers: NSEvent.ModifierFlags = []
     private var held: Set<UInt8> = []
@@ -340,11 +341,12 @@ final class GuestView: MTKView {
         let dx = Int(remainder.x), dy = Int(remainder.y)
         remainder.x -= CGFloat(dx)
         remainder.y -= CGFloat(dy)
-        if dx != 0 || dy != 0 { onMouse?(dx, dy, buttonDown) }
+        if dx != 0 || dy != 0 { onMouse?(dx, dy, buttonsDown) }
     }
 
     override func mouseMoved(with event: NSEvent) { moveMouse(event) }
     override func mouseDragged(with event: NSEvent) { moveMouse(event) }
+    override func rightMouseDragged(with event: NSEvent) { moveMouse(event) }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
@@ -356,14 +358,24 @@ final class GuestView: MTKView {
             flagsChanged(with: event)
             return // The capturing click is not sent to the guest.
         }
-        buttonDown = true
-        onMouse?(0, 0, true)
+        press(1)
     }
 
-    override func mouseUp(with event: NSEvent) {
-        guard buttonDown else { return }
-        buttonDown = false
-        onMouse?(0, 0, false)
+    override func mouseUp(with event: NSEvent) { release(1) }
+
+    /// The right button goes to the guest once the pointer is captured; it does not capture.
+    override func rightMouseDown(with event: NSEvent) { if captured { press(2) } }
+    override func rightMouseUp(with event: NSEvent) { release(2) }
+
+    private func press(_ button: UInt8) {
+        buttonsDown |= button
+        onMouse?(0, 0, buttonsDown)
+    }
+
+    private func release(_ button: UInt8) {
+        guard buttonsDown & button != 0 else { return }
+        buttonsDown &= ~button
+        onMouse?(0, 0, buttonsDown)
     }
 
     /// Give the pointer back to the host and release everything the guest holds down.
@@ -373,7 +385,7 @@ final class GuestView: MTKView {
             CGAssociateMouseAndMouseCursorPosition(1)
             NSCursor.unhide()
         }
-        if buttonDown { buttonDown = false; onMouse?(0, 0, false) }
+        if buttonsDown != 0 { buttonsDown = 0; onMouse?(0, 0, 0) }
         for code in held { onKey?(code, false) }
         held = []
         for (flag, code) in Self.modifierKeys where modifiers.contains(flag) { onKey?(code, false) }

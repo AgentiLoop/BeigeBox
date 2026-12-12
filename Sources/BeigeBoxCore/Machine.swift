@@ -242,7 +242,8 @@ public final class Machine {
                         channel.interruptRaised = false
                         let source = index == 2 || index == 3 ? index + 30 : index
                         heathrow.setInterrupt(source, true, edge: true)
-                        heathrow.setInterrupt(source, false)
+                        // The pulse ends; the event it latched stays until it is acknowledged.
+                        heathrow.setInterrupt(source, false, edge: true)
                     }
                 }
             }
@@ -296,7 +297,7 @@ public final class Machine {
                 channel.interruptRaised = false
                 let source = index == 2 || index == 3 ? index + 30 : index
                 heathrow.setInterrupt(source, true, edge: true)
-                heathrow.setInterrupt(source, false)
+                heathrow.setInterrupt(source, false, edge: true)
             }
         }
         updateInterrupts()

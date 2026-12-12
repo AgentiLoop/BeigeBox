@@ -65,28 +65,37 @@ public final class OpenFirmwareClient {
     private unowned let machine: Machine
     /// Real-mode RAM ownership shared by client claim/release calls.
     private let memory: FirmwareMemory
+    /// IEEE 1275-1994 6.3.2.4: /mmu's claim allocates virtual addresses, which are a
+    /// separate space from the physical ones /memory hands out. Mac OS X Server 1.2's
+    /// loader claims a range from each for the same address, so one allocator for both
+    /// rejects its second request.
+    private let virtualMemory: FirmwareMemory
     private let bootMedium: FileHandle
     private let bootMediumSize: UInt64
+    /// The same medium, for reading its file systems (UFSVolume).
+    private let medium: BlockImage
     private struct Stream {
         let start: UInt64
         let size: UInt64
         var position: UInt64 = 0
+        /// A file read out of the medium's file system, rather than a range of it.
+        var bytes: [UInt8]?
     }
     private let partitions: [ApplePartitionMap.Entry]
     private var streams: [UInt32: Stream] = [:]
     private let stringBase: UInt32
     private var stringNext: UInt32
     private var stringSlot = 0
-    private let packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4, "/boot-disk": 5,
-                                                  "/ATY,mach64": 6, "/mac-io/escc": 7, "/mac-io/mesh": 8, "/mac-io/davbus": 9,
+    private var packagePaths: [String: UInt32] = ["/": 1, "/chosen": 2, "/memory": 3, "/openprom": 4, "/boot-disk": 5,
+                                                  "/ATY,mach64_3DUPro": 6, "/mac-io/escc": 7, "/mac-io/mesh": 8, "/mac-io/davbus": 9,
                                                   "/mac-io/floppy": 10, "/mac-io/via-cuda": 11, "/mac-io/ide": 12,
-                                                  "/mac-io": 13]
-    /// Each package's parent. Rhapsody's autoconf matches its driver config table
-    /// against the names of the root's children (observed: it compares each entry's
-    /// "Matching" value with "memory", "dbdma", ... at 0x15C4B4), so the mac-io devices
-    /// are published as children of the root rather than of /mac-io.
-    private let parents: [UInt32: UInt32] = [2: 1, 3: 1, 4: 1, 5: 1, 6: 1,
-                                             7: 13, 8: 13, 9: 13, 10: 13, 11: 13, 12: 13, 13: 1]
+                                                  "/mac-io": 13, "/packages": 14,
+                                                  "/packages/obp-tftp": 15, "/packages/mac-parts": 16,
+                                                  "/options": 17, "/mmu": 18, "/aliases": 19, "/mac-io/nvram": 20, "/pci": 21]
+    /// The mac-io controller is PCI device 16; its on-chip devices remain its children.
+    private var parents: [UInt32: UInt32] = [2: 1, 3: 1, 4: 1, 5: 1, 6: 21,
+                                             7: 13, 8: 13, 9: 13, 10: 13, 11: 13, 12: 13, 13: 21, 14: 1,
+                                             15: 14, 16: 14, 17: 1, 18: 1, 19: 1, 20: 13, 21: 1]
     /// Where this firmware puts the mac-io controller. A firmware assignment, not a
     /// measured board reset: `boot` programs the same value into Heathrow's BAR, and
     /// the /mac-io node publishes it as AAPL,address.
@@ -104,9 +113,11 @@ public final class OpenFirmwareClient {
     private var chosenMemory: UInt32 = 0
 
     private init(machine: Machine, handlerAddress: UInt32, stackPointer: UInt32,
-                 argumentsAddress: UInt32, arguments: String, bootMedium: FileHandle, bootMediumSize: UInt64,
+                 argumentsAddress: UInt32, arguments: String, medium: BlockImage,
+                 bootMedium: FileHandle, bootMediumSize: UInt64,
                  partitions: [ApplePartitionMap.Entry]) {
         self.machine = machine
+        self.medium = medium
         self.bootMedium = bootMedium
         self.bootMediumSize = bootMediumSize
         self.partitions = partitions
@@ -123,10 +134,20 @@ public final class OpenFirmwareClient {
         stringBase = UInt32(machine.bus.ramSize - 0x10_0000)
         stringNext = stringBase + 0x2_0000
         memory = FirmwareMemory(limit: stringBase)
+        virtualMemory = FirmwareMemory(limit: stringBase)
         func text(_ value: String) -> [UInt8] { Array(value.utf8) + [0] }
         func cell(_ value: UInt32) -> [UInt8] {
             [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: value >> $0) }
         }
+        // Server 1.2 treats bootargs as a kernel pathname, but reads kernel flags
+        // from machargs. Keep DR2's flags-only argument convention unchanged.
+        let bootWords = arguments.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+        let hasKernelPath = arguments.hasPrefix("/")
+        let bootPathArgument = hasKernelPath ? String(bootWords[0]) : arguments
+        let kernelArguments = hasKernelPath ? (bootWords.count > 1 ? String(bootWords[1]) : "") : arguments
+        // The display's identity as its PCI configuration space gives it (lane order).
+        let displayID = ((try? machine.video.read(offset: 0x00, width: 4)) ?? 0).byteSwapped
+        let displayClass = ((try? machine.video.read(offset: 0x08, width: 4)) ?? 0).byteSwapped
         properties = [
             // IEEE 1275-1994: the root node's name is "device-tree". Rhapsody's kernel
             // matches its IODeviceTreeBus driver on that name, and that bus is what
@@ -137,7 +158,12 @@ public final class OpenFirmwareClient {
             // DR2's loader reads the kernel's arguments from /chosen's machargs property
             // (its Forth: `" /chosen" find-package if " machargs" rot GPP$ ...`), so the
             // run's --boot-args have to appear there as well as in bootargs.
-            2: ["name": text("chosen"), "bootargs": text(arguments), "machargs": text(arguments)],
+            2: ["name": text("chosen"), "bootargs": text(bootPathArgument), "machargs": text(kernelArguments),
+                // IEEE 1275-1994 3.5: the path the kernel is loaded from. Mac OS X Server
+                // 1.2's loader prefers it over boot-file, and parses the partition suffix
+                // in hexadecimal, so it has to be the same string boot-file carries: the
+                // UFS partition that holds mach_kernel, not the loader's own partition.
+                "bootpath": text(bootFile)],
             3: ["name": text("memory"), "device_type": text("memory"),
                 "reg": cell(0) + cell(UInt32(machine.bus.ramSize))],
             4: ["name": text("openprom"), "model": text("BeigeBox original firmware")],
@@ -146,11 +172,16 @@ public final class OpenFirmwareClient {
             // dbdma node's AAPL,address, then each controller's own offset from its reg,
             // and adds the two. The offsets are this machine's modeled Heathrow decodes;
             // the base is the firmware assignment `boot` writes to Heathrow's BAR.
-            13: ["name": text("pci106b,7"), "device_type": text("dbdma"),
-                "ranges": cell(0) + cell(Self.platformIOBase) + cell(0x8_0000),
+            13: ["name": text("pci106b,10"), "device_type": text("dbdma"),
+                "ranges": cell(0) + cell(0x0200_0000) + cell(0) + cell(Self.platformIOBase) + cell(0x8_0000),
                 "#address-cells": cell(1), "#size-cells": cell(1),
                 "AAPL,address": cell(Self.platformIOBase),
-                "reg": cell(0x8000) + cell(0xD00) + cell(0)],
+                "reg": cell(0x8000) + cell(0) + cell(0) + cell(0) + cell(0),
+                "assigned-addresses": cell(0x8200_8010) + cell(0) + cell(Self.platformIOBase) + cell(0) + cell(0x8_0000)],
+            21: ["name": text("pci"), "device_type": text("pci"), "compatible": text("grackle"),
+                 "#address-cells": cell(3), "#size-cells": cell(2), "bus-range": cell(0) + cell(0),
+                 "ranges": cell(0x0100_0000) + cell(0) + cell(0) + cell(Grackle.base - 0x00C0_0000) + cell(0) + cell(0x1_0000)
+                    + cell(0x0200_0000) + cell(0) + cell(0x8000_0000) + cell(0x8000_0000) + cell(0) + cell(0x7E00_0000)],
             // The serial offset is the kernel's own constant; this node only has to exist.
             7: ["name": text("escc"), "device_type": text("escc"),
                 "AAPL,address": cell(Self.platformIOBase + 0x1_2000)],
@@ -170,27 +201,69 @@ public final class OpenFirmwareClient {
             11: ["name": text("via-cuda"), "device_type": text("cuda"),
                  "reg": cell(0x1_6000) + cell(0x2000) + cell(0), "interrupts": cell(18), "AAPL,interrupts": cell(18),
                  "AAPL,address": cell(Self.platformIOBase + 0x1_6000)],
-            // The loader looks for this node by name when it loads a native display
-            // driver ("Looking for device ATY,mach64"), and the kernel matches its own
+            // The name the machine's own firmware gives the onboard Rage Pro (ATIRage's
+            // FCode, the Mac OS ROM's driver). The loader attaches the disk's native
+            // driver of the same name: Mac OS X Server 1.2 has one for ATY,mach64 (the
+            // GX card, which programs an external RAMDAC and clock chip this chip does
+            // not have: it left the pixel mask 0 and the screen white), one for
+            // ATY,mach64_3DU and one for ATY,mach64_3DUPro. The kernel matches its own
             // framebuffer driver on device_type display.
-            6: ["name": text("ATY,mach64"), "device_type": text("display"),
+            6: ["name": text("ATY,mach64_3DUPro"), "device_type": text("display"),
+                 "reg": cell(0x9000) + cell(0) + cell(0) + cell(0) + cell(0),
+                 "assigned-addresses": cell(0x8200_9010) + cell(0) + cell(Self.displayBase) + cell(0) + cell(0x100_0000)
+                    + cell(0x8200_9018) + cell(0) + cell(Self.displayRegisterBase) + cell(0) + cell(0x1000),
+                 "interrupts": cell(UInt32(Machine.videoInterrupt)), "AAPL,interrupts": cell(UInt32(Machine.videoInterrupt)),
                  "AAPL,address": cell(Self.displayBase), "address": cell(Self.displayBase),
                  "width": cell(UInt32(Self.displayWidth)), "height": cell(UInt32(Self.displayHeight)),
                  "depth": cell(UInt32(Self.displayDepth)),
-                 "linebytes": cell(UInt32(Self.displayWidth * Self.displayDepth / 8))],
+                 "linebytes": cell(UInt32(Self.displayWidth * Self.displayDepth / 8)),
+                 // PCI Bus Binding to IEEE 1275, 2.5: every PCI device node carries these.
+                 // Mac OS X Server 1.2's Rage Pro driver ends its Initialize by reading
+                 // vendor-id and fails with nrNotFoundErr (-2539) without it.
+                 "vendor-id": cell(displayID & 0xFFFF), "device-id": cell(displayID >> 16),
+                 "revision-id": cell(displayClass & 0xFF), "class-code": cell(displayClass >> 8)],
             12: ["name": text("ide"), "device_type": text("ide"),
                  // Two (offset, size) pairs, one per channel: a third, zero-sized pair
                  // made the kernel's bus reject the node ("couldn't get physical range").
                  "reg": cell(0x2_0000) + cell(0x1000) + cell(0x2_1000) + cell(0x1000),
                  "interrupts": cell(13) + cell(14),
                  "AAPL,interrupts": cell(13) + cell(14),
-                 "AAPL,address": cell(Self.platformIOBase + 0x2_0000) + cell(Self.platformIOBase + 0x2_1000)]
+                 "AAPL,address": cell(Self.platformIOBase + 0x2_0000) + cell(Self.platformIOBase + 0x2_1000)],
+            // IEEE 1275-1994 3.3: the standard home of support packages. Mac OS X
+            // Server 1.2's loader selects it with find-device before it reads anything
+            // and gives up when it is not there.
+            14: ["name": text("packages"), "device_type": text("packages")],
+            // The two support packages Apple's firmware publishes that this loader
+            // selects by name: it patches obp-tftp's loader word and renames mac-parts
+            // before installing its own partition reader.
+            15: ["name": text("obp-tftp"), "device_type": text("tftp")],
+            16: ["name": text("mac-parts"), "device_type": text("mac-parts")],
+            // IEEE 1275-1994 3.5: /options publishes the configuration variables.
+            // Mac OS X Server 1.2's loader reads them and stops when the node is absent.
+            17: ["name": text("options"), "boot-device": text("/boot-disk"), "boot-file": text(""),
+                 "default-boot-device": text("/boot-disk"), "input-device": text("kbd"),
+                 "output-device": text("screen"), "auto-boot?": text("true"),
+                 "use-nvramrc?": text("false"), "nvramrc": text("")],
+            // The memory-management package /chosen's mmu handle refers to. The client
+            // runs under the BAT identity mapping this firmware leaves in place.
+            18: ["name": text("mmu"), "device_type": text("mmu")],
+            // IEEE 1275-1994 3.3: /aliases maps short names to device paths. The loader
+            // looks the display up as "screen" and the boot medium as the boot device.
+            19: ["name": text("aliases"), "screen": text("/ATY,mach64_3DUPro"),
+                 "disk": text("/boot-disk"), "cd": text("/boot-disk")],
+            // Server 1.2's get_nvram_addr_offset reads reg[0]; ReadNVRAM uses
+            // that offset with the same 16-byte stride HeathrowIO implements.
+            20: ["name": text("nvram"), "device_type": text("nvram"),
+                 "reg": cell(0x6_0000) + cell(0x2_0000)]
         ]
         chosenMemory = openDevice("/memory")
         properties[2]?["memory"] = cell(chosenMemory)
         // IEEE 1275-1994 3.5: /chosen's stdout is the console's open instance. It is how
         // an OS finds the display the firmware was using, so it points at /display.
-        properties[2]?["stdout"] = cell(openDevice("/ATY,mach64"))
+        properties[2]?["stdout"] = cell(openDevice("/ATY,mach64_3DUPro"))
+        // IEEE 1275-1994 3.5: /chosen's mmu is the open instance of the memory-management
+        // package. Mac OS X Server 1.2's loader asks for it before it maps anything.
+        properties[2]?["mmu"] = cell(openDevice("/mmu"))
         forth.milliseconds = { [unowned self] in self.milliseconds }
         forth.delayMilliseconds = { [unowned machine] duration in
             let perMillisecond = UInt64(max(1, machine.cuda.instructionsPerSecond / 1000))
@@ -198,6 +271,13 @@ public final class OpenFirmwareClient {
             machine.cpu.skipTime(Int(UInt64(duration) * perMillisecond))
         }
         forth.findPackage = { [unowned self] path in self.packagePaths[path] }
+        forth.findDevice = { [unowned self] path in self.devicePackage(path) }
+        forth.note = { [unowned self] message in self.log?(message) }
+        forth.findDevicePath = { [unowned self] package in
+            self.packagePaths.first(where: { $0.value == package })?.key
+        }
+        forth.createDevice = { [unowned self] parent in try self.createDevice(parent: parent) }
+        forth.nameDevice = { [unowned self] package, name in try self.nameDevice(package, name: name) }
         forth.openDevice = { [unowned self] path in self.openDevice(path) }
         forth.closeDevice = { [unowned self] handle in self.closeDevice(handle) }
         forth.instancePackage = { [unowned self] handle in self.instances[handle] }
@@ -207,6 +287,13 @@ public final class OpenFirmwareClient {
             },
             release: { [unowned self] address, size in
                 self.memory.release(address: address, size: size)
+            })
+        let mmuAllocation = forth.memoryMethods(
+            claim: { [unowned self] address, size, alignment in
+                self.virtualMemory.claim(address: address, size: size, alignment: alignment)
+            },
+            release: { [unowned self] address, size in
+                self.virtualMemory.release(address: address, size: size)
             })
         let streamMethods = forth.streamMethods(
             read: { [unowned self] handle, address, count in
@@ -219,7 +306,7 @@ public final class OpenFirmwareClient {
                 throw Forth.Fault(code: -9, description: "invalid display palette")
             }
             for index in 0..<Int(count) * 3 {
-                machine.video.palette[Int(start) * 3 + index] = machine.bus.ramPointer[Int(address) + index]
+                machine.video.palette[Int(start) * 3 + index] = UInt8(try machine.cpu.load(address + UInt32(index), 1))
             }
         }
         forth.frameBufferAddress = { Self.displayBase }
@@ -230,8 +317,26 @@ public final class OpenFirmwareClient {
             self.properties[package]?[name] = bytes
             self.propertyAddresses[package]?.removeValue(forKey: name)
         }
+        let pageTable = FirmwarePageTable(machine: machine, limit: stringBase)
+        memory.reserve(address: pageTable.base, size: pageTable.size)
+        virtualMemory.reserve(address: pageTable.base, size: pageTable.size)
+        let mmuMethods = forth.mmuMethods(
+            map: { physical, virtual, size, mode in
+                try pageTable.map(physical: physical, virtual: virtual, size: size, mode: mode)
+            },
+            unmap: { virtual, size in try pageTable.unmap(virtual: virtual, size: size) },
+            translate: { [unowned machine] virtual in
+                guard let physical = try? machine.cpu.translate(virtual, kind: .read) else { return nil }
+                return (physical, 0)
+            })
         forth.findMethod = { package, name in
-            package == 3 ? memoryMethods[name] : (package == 5 ? streamMethods[name] : (package == 6 ? displayMethods[name] : nil))
+            switch package {
+            case 3: return memoryMethods[name]
+            case 5: return streamMethods[name]
+            case 6: return displayMethods[name]
+            case 18: return mmuMethods[name] ?? mmuAllocation[name]
+            default: return nil
+            }
         }
         forth.packageProperty = { [unowned self] handle, name in
             guard let bytes = self.properties[handle]?[name] else { return nil }
@@ -257,17 +362,17 @@ public final class OpenFirmwareClient {
                 || (address >= Self.displayBase && UInt64(address) + UInt64(width) <= UInt64(Self.displayBase) + UInt64(Self.displayWidth * Self.displayHeight)) else {
                 throw Forth.Fault(code: -9, description: "Forth read outside RAM")
             }
-            return try machine.bus.read(address, width: width)
+            return try machine.cpu.load(address, width)
         }
         forth.write = { [unowned machine] address, width, value in
             guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize)
                 || (address >= Self.displayBase && UInt64(address) + UInt64(width) <= UInt64(Self.displayBase) + UInt64(Self.displayWidth * Self.displayHeight)) else {
                 throw Forth.Fault(code: -9, description: "Forth write outside RAM")
             }
-            try machine.bus.write(address, width: width, value: value)
+            try machine.cpu.store(address, width, value)
         }
         forth.storeString = { [unowned self] bytes, persistent in
-            guard bytes.count <= 65536 else {
+            guard persistent || bytes.count <= 65536 else {
                 throw Forth.Fault(code: -18, description: "Forth string too long")
             }
             let address: UInt32
@@ -286,6 +391,13 @@ public final class OpenFirmwareClient {
                 self.machine.bus.ramPointer[Int(address) + offset] = byte
             }
             return address
+        }
+        // IEEE 1275-1994 7.4.3: stdout is a firmware variable holding the console's
+        // instance handle, so the name pushes the address of that cell. Mac OS X Server
+        // 1.2's loader reads it, and writes zero into it to silence the console.
+        if let store = forth.storeString, let console = properties[2]?["stdout"],
+           let address = try? store(console, true) {
+            forth.defineConstant("stdout", address)
         }
     }
 
@@ -314,10 +426,11 @@ public final class OpenFirmwareClient {
         let handler = UInt32(ramSize - 0x8000)
         let client = OpenFirmwareClient(machine: machine, handlerAddress: handler,
                                         stackPointer: UInt32(ramSize - 0x1_0000),
-                                        argumentsAddress: handler + 0x40, arguments: arguments,
+                                        argumentsAddress: handler + 0x40, arguments: arguments, medium: medium,
                                         bootMedium: try FileHandle(forReadingFrom: url), bootMediumSize: medium.size,
                                         partitions: map.entries)
         client.log = log
+        client.attachDisplayDriver(medium: medium, partitions: map.entries)
 
         var segments: [String] = []
         var entry = partition.bootEntry
@@ -329,6 +442,8 @@ public final class OpenFirmwareClient {
             }
             code.withUnsafeBytes { memcpy(ram + Int(partition.bootLoad), $0.baseAddress!, code.count) }
             client.memory.reserve(address: partition.bootLoad, size: UInt32(code.count))
+            // Identity mapping: the image occupies the same virtual addresses.
+            client.virtualMemory.reserve(address: partition.bootLoad, size: UInt32(code.count))
             segments.append("flat \(code.count) bytes at \(hex(partition.bootLoad))")
         case .machO:
             guard let image else {
@@ -340,6 +455,7 @@ public final class OpenFirmwareClient {
                 }
                 memset(ram + Int(segment.address), 0, Int(segment.size))
                 client.memory.reserve(address: segment.address, size: segment.size)
+                client.virtualMemory.reserve(address: segment.address, size: segment.size)
                 let count = min(Int(segment.fileSize), max(0, code.count - Int(segment.offset)))
                 if count > 0 {
                     code.withUnsafeBytes { memcpy(ram + Int(segment.address), $0.baseAddress! + Int(segment.offset), count) }
@@ -402,30 +518,147 @@ public final class OpenFirmwareClient {
         return UInt32(truncatingIfNeeded: machine.cpu.elapsedCycles / perMillisecond)
     }
 
+/// IEEE 1275 find-device selects a node by path. A bare name is taken relative to
+    /// the root, which is how the loader names the display it is about to patch.
+    /// Where Rhapsody keeps the native display drivers on its own file system.
+    private static let displayDriverDirectory = "/private/Drivers/ppc/IONDRV.config"
+
+    /// Publish the display's native driver, the way a real machine's Open Firmware
+    /// publishes the one in its ROM: IEEE 1275 names the property
+    /// driver,AAPL,MacOS,PowerPC, and Rhapsody's IONDRVFramebuffer runs that code.
+    /// Rhapsody ships the drivers in IONDRV.config without the table its loader would
+    /// need to match one to a device ("Open failed for .../IONDRV.config/Default.table"),
+    /// so the firmware reads them from the boot medium and picks the driver whose own
+    /// code names this display.
+    private func attachDisplayDriver(medium: BlockImage, partitions: [ApplePartitionMap.Entry]) {
+        guard let nameBytes = properties[6]?["name"],
+              let name = String(bytes: nameBytes.prefix(while: { $0 != 0 }), encoding: .utf8) else { return }
+        for partition in partitions where partition.type == "Apple_Rhapsody_UFS" {
+            let start = UInt64(partition.start) * UInt64(ApplePartitionMap.blockSize)
+            guard start < medium.size, let volume = UFSVolume(image: medium, partitionStart: start) else { continue }
+            for file in volume.names(in: Self.displayDriverDirectory).sorted() where file.hasSuffix("_ndrv") {
+                guard let code = volume.file(at: Self.displayDriverDirectory + "/" + file),
+                      code.starts(with: Array("Joy!peff".utf8)),
+                      Self.contains(code, Array(name.utf8)) else { continue }
+                properties[6]?["driver,AAPL,MacOS,PowerPC"] = code
+                propertyAddresses[6]?.removeValue(forKey: "driver,AAPL,MacOS,PowerPC")
+                log?("display driver \(file), \(code.count) bytes, published on \(name) as driver,AAPL,MacOS,PowerPC")
+                return
+            }
+        }
+        log?("no native display driver for \(name) in \(Self.displayDriverDirectory) on the boot medium")
+    }
+
+    private static func contains(_ bytes: [UInt8], _ pattern: [UInt8]) -> Bool {
+        guard !pattern.isEmpty, bytes.count >= pattern.count else { return false }
+        for start in 0...(bytes.count - pattern.count) where bytes[start] == pattern[0] {
+            if Array(bytes[start..<(start + pattern.count)]) == pattern { return true }
+        }
+        return false
+    }
+
+    /// IEEE 1275 find-device selects a node by path. A bare name is taken relative to
+    /// the root, and then looked up in /aliases, which is how this loader asks for the
+    /// display ("screen") and the boot medium.
+    private func devicePackage(_ path: String) -> UInt32? {
+        if path == "/" { return 1 }
+        if let package = packagePaths[path.hasPrefix("/") ? path : "/" + path] { return package }
+        // A full boot path carries the partition and file after a colon; the node is
+        // what comes before it.
+        let device = String(path.prefix(while: { $0 != ":" }))
+        if !device.isEmpty, device != path, let package = packagePaths[device] { return package }
+        guard !path.isEmpty, !path.hasPrefix("/"),
+              let alias = properties[19]?[device],
+              let target = String(bytes: alias.prefix(while: { $0 != 0 }), encoding: .utf8) else { return nil }
+        return packagePaths[target]
+    }
+
+    /// new-device: an unnamed child of the given package. It gets its path from
+    /// device-name, so until then it is only reachable through active-package.
+    private func createDevice(parent: UInt32) throws -> UInt32 {
+        guard properties[parent] != nil else {
+            throw Forth.Fault(code: -9, description: "invalid parent package")
+        }
+        guard properties.count < 64, let handle = properties.keys.max().map({ $0 + 1 }) else {
+            throw Forth.Fault(code: -21, description: "device tree full")
+        }
+        properties[handle] = [:]
+        parents[handle] = parent
+        return handle
+    }
+
+    private func nameDevice(_ package: UInt32, name: String) throws {
+        guard let parent = parents[package], properties[package] != nil,
+              !name.isEmpty, !name.contains("/") else {
+            throw Forth.Fault(code: -9, description: "invalid device name")
+        }
+        guard let parentPath = packagePaths.first(where: { $0.value == parent })?.key else {
+            throw Forth.Fault(code: -9, description: "parent package has no path")
+        }
+        let path = (parentPath == "/" ? "" : parentPath) + "/" + name
+        guard packagePaths[path] == nil else {
+            throw Forth.Fault(code: -9, description: "device already exists: \(path)")
+        }
+        packagePaths.removeValue(forKey: packagePaths.first(where: { $0.value == package })?.key ?? "")
+        packagePaths[path] = package
+        properties[package]?["name"] = Array(name.utf8) + [0]
+        propertyAddresses[package]?.removeValue(forKey: "name")
+        log?("new device \(path) phandle=\(hex(package)) parent=\(hex(parent))")
+    }
+
+    
+
+    /// Every open, from the client interface or from Forth, with its result.
     private func openDevice(_ path: String) -> UInt32 {
+        let handle = resolveOpen(path)
+        log?("open \(path) -> \(hex(handle))")
+        return handle
+    }
+
+    private func resolveOpen(_ path: String) -> UInt32 {
         // /boot-disk:N selects a decimal, 1-based APM entry; zero selects the raw medium.
-        // Aliases and filenames are not supported.
+        // ":N,\file" opens that file in the partition's UFS, the way Open Firmware's
+        // partition and file system packages do. Short names come from /aliases.
         guard instances.count < 256, nextInstance < UInt32.max else { return 0 }
         let package: UInt32
         var stream: Stream?
-        if path == "/ATY,mach64" {
+        if path == "/ATY,mach64_3DUPro" || (!path.hasPrefix("/") && devicePackage(path) == 6) {
             package = 6
         } else if path == "/memory" {
             package = 3
         } else if path == "/boot-disk" || path.hasPrefix("/boot-disk:") {
             package = 5
-            let suffix = path == "/boot-disk" ? "0" : String(path.dropFirst("/boot-disk:".count))
+            let specifier = path == "/boot-disk" ? "0" : String(path.dropFirst("/boot-disk:".count))
+            let fields = specifier.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)
+            let suffix = String(fields[0])
+            let file = fields.count == 2 ? String(fields[1]) : ""
             guard !suffix.isEmpty, suffix.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
                   let index = UInt32(suffix) else { return 0 }
             if index == 0 {
+                guard file.isEmpty else { return 0 }
                 stream = Stream(start: 0, size: bootMediumSize)
             } else {
                 guard let entry = partitions.first(where: { $0.index == Int(index) }) else { return 0 }
                 let start = UInt64(entry.start) * UInt64(ApplePartitionMap.blockSize)
                 let size = UInt64(entry.blocks) * UInt64(ApplePartitionMap.blockSize)
                 guard size > 0, start <= bootMediumSize, size <= bootMediumSize - start else { return 0 }
-                stream = Stream(start: start, size: size)
+                if file.isEmpty {
+                    stream = Stream(start: start, size: size)
+                } else {
+                    // "\mach_kernel" is an Open Firmware path: backslashes separate it.
+                    let name = "/" + file.split(separator: "\\").joined(separator: "/")
+                    guard let volume = UFSVolume(image: medium, partitionStart: start),
+                          let bytes = volume.file(at: name) else {
+                        log?("boot-disk open \(path): no \(name) in p\(index)")
+                        return 0
+                    }
+                    stream = Stream(start: start, size: UInt64(bytes.count), bytes: bytes)
+                }
             }
+        } else if let known = packagePaths[path] {
+            // Any other node in the tree opens as a plain instance with no stream,
+            // which is what a support package under /packages is.
+            package = known
         } else {
             return 0
         }
@@ -473,10 +706,15 @@ public final class OpenFirmwareClient {
             return 0
         }
         do {
-            try bootMedium.seek(toOffset: absolute)
-            let data = try bootMedium.read(upToCount: length) ?? Data()
-            let bytes = Array(data)
-            machine.bus.writeDMA(address, bytes: bytes[...])
+            let bytes: [UInt8]
+            if let file = stream.bytes {
+                // A file stream: its bytes were read out of the file system at open.
+                bytes = Array(file[Int(stream.position)..<(Int(stream.position) + length)])
+            } else {
+                try bootMedium.seek(toOffset: absolute)
+                bytes = Array(try bootMedium.read(upToCount: length) ?? Data())
+            }
+            try writeClientBytes(address, bytes: bytes)
             streams[handle]?.position = stream.position + UInt64(bytes.count)
             if let log {
                 let prefix = bytes.prefix(16).map { String(format: "%02X", $0) }.joined()
@@ -539,7 +777,7 @@ public final class OpenFirmwareClient {
             guard args.count == 1, returns == 1, let path = string(at: args[0]) else {
                 cpu.gpr[3] = .max; return
             }
-            results = [packagePaths[path] ?? .max]
+            results = [devicePackage(path) ?? .max]
         case "package-to-path":
             // IEEE 1275-1994 6.3.2.2: phandle, buffer, length -> the node's path length.
             // DR2's loader asks for the display's path before it attaches that device's
@@ -554,8 +792,8 @@ public final class OpenFirmwareClient {
                 results = [.max]; break
             }
             let written = min(bytes.count, room)
-            for offset in 0..<written { machine.bus.ramPointer[Int(args[1]) + offset] = bytes[offset] }
-            machine.bus.ramPointer[Int(args[1]) + written] = 0
+            do { try writeClientBytes(args[1], bytes: Array(bytes.prefix(written)) + [0]) }
+            catch { results = [.max]; break }
             results = [UInt32(written)]
         case "peer", "child", "parent":
             guard args.count == 1, returns == 1 else { cpu.gpr[3] = .max; return }
@@ -591,10 +829,22 @@ public final class OpenFirmwareClient {
                 }
             }
             let bytes = Array(next.utf8) + [0]
-            for (offset, byte) in bytes.enumerated() {
-                machine.bus.ramPointer[Int(args[2]) + offset] = byte
-            }
+            do { try writeClientBytes(args[2], bytes: bytes) }
+            catch { results = [.max]; break }
             results = [flag]
+        case "setprop":
+            guard args.count == 4, returns == 1,
+                  let property = string(at: args[1]) else { cpu.gpr[3] = .max; return }
+            guard properties[args[0]] != nil,
+                  UInt64(args[2]) + UInt64(args[3]) <= UInt64(machine.bus.ramSize) else {
+                results = [.max]; break
+            }
+            guard let bytes = try? readClientBytes(args[2], count: Int(args[3])) else {
+                results = [.max]; break
+            }
+            properties[args[0]]?[property] = bytes
+            propertyAddresses[args[0]]?.removeValue(forKey: property)
+            results = [args[3]]
         case "getproplen", "getprop":
             guard args.count == (name == "getprop" ? 4 : 2), returns == 1,
                   let property = string(at: args[1]) else { cpu.gpr[3] = .max; return }
@@ -606,7 +856,8 @@ public final class OpenFirmwareClient {
                 guard count == 0 || UInt64(args[2]) + UInt64(count) <= UInt64(machine.bus.ramSize) else {
                     cpu.gpr[3] = .max; return
                 }
-                for offset in 0..<count { machine.bus.ramPointer[Int(args[2]) + offset] = bytes[offset] }
+                do { try writeClientBytes(args[2], bytes: Array(bytes.prefix(count))) }
+                catch { cpu.gpr[3] = .max; return }
             }
             results = [UInt32(bytes.count)]
         case "write":
@@ -616,8 +867,8 @@ public final class OpenFirmwareClient {
             let length = Int(args.count > 2 ? args[2] : 0)
             var text: [UInt8] = []
             for k in 0..<min(length, 4096) {
-                guard let byte = machine.bus.memoryPointer((args[1] &+ UInt32(k)), 1) else { break }
-                text.append(byte.pointee)
+                guard let byte = try? machine.cpu.load(args[1] &+ UInt32(k), 1) else { break }
+                text.append(UInt8(byte))
             }
             consoleOutput += text
             if consoleOutput.count > 1 << 16 { consoleOutput.removeFirst(1 << 15) }
@@ -689,13 +940,52 @@ public final class OpenFirmwareClient {
         }
         // The return values go after the arguments, as many as the caller made room for.
         for (k, value) in results.prefix(returns).enumerated() {
-            try? machine.bus.write(array + 12 + UInt32((count + k) * 4), value: value)
+            do { try cpu.store(array + 12 + UInt32((count + k) * 4), 4, value) }
+            catch { cpu.gpr[3] = .max; return }
         }
         cpu.gpr[3] = failed ? UInt32(bitPattern: -1) : 0
     }
 
     private func word(_ address: UInt32) -> UInt32? {
-        try? machine.bus.read(address)
+        try? machine.cpu.load(address, 4)
+    }
+
+    private func clientBuffer(_ address: UInt32, count: Int, writing: Bool) throws -> [(UInt32, Int)] {
+        guard count >= 0, UInt64(address) + UInt64(count) <= UInt64(machine.bus.ramSize) else {
+            throw Forth.Fault(code: -9, description: "client buffer outside RAM")
+        }
+        var pages: [(UInt32, Int)] = []
+        var offset = 0
+        while offset < count {
+            let virtual = address + UInt32(offset)
+            let length = min(count - offset, 4096 - Int(virtual & 0xFFF))
+            let physical = try machine.cpu.translate(virtual, kind: writing ? .write : .read)
+            guard UInt64(physical) + UInt64(length) <= UInt64(machine.bus.ramSize) else {
+                throw Forth.Fault(code: -9, description: "client buffer maps outside RAM")
+            }
+            pages.append((physical, length))
+            offset += length
+        }
+        return pages
+    }
+
+    private func writeClientBytes(_ address: UInt32, bytes: [UInt8]) throws {
+        let pages = try clientBuffer(address, count: bytes.count, writing: true)
+        var offset = 0
+        for (physical, length) in pages {
+            machine.bus.writeDMA(physical, bytes: bytes[offset..<(offset + length)])
+            offset += length
+        }
+    }
+
+    private func readClientBytes(_ address: UInt32, count: Int) throws -> [UInt8] {
+        let pages = try clientBuffer(address, count: count, writing: false)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(count)
+        for (physical, length) in pages {
+            bytes.append(contentsOf: UnsafeBufferPointer(start: machine.bus.ramPointer + Int(physical), count: length))
+        }
+        return bytes
     }
 
     /// Require a terminator within 64 KiB of RAM. Forth source must retain newlines
@@ -704,8 +994,8 @@ public final class OpenFirmwareClient {
         var bytes: [UInt8] = []
         for k in 0..<65536 {
             guard UInt64(address) + UInt64(k) < UInt64(machine.bus.ramSize),
-                  let pointer = machine.bus.memoryPointer(address + UInt32(k), 1) else { return nil }
-            let byte = pointer.pointee
+                  let value = try? machine.cpu.load(address + UInt32(k), 1) else { return nil }
+            let byte = UInt8(value)
             if byte == 0 { return String(decoding: bytes, as: UTF8.self) }
             bytes.append(byte)
         }

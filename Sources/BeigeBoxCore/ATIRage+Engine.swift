@@ -146,7 +146,7 @@ extension ATIRage {
         op.x = Int(register(0x104) & 0x1FFF); op.y = Int(register(0x108) & 0x7FFF)
         op.width = Int(register(0x110) & 0x1FFF); op.height = Int(register(0x114) & 0x7FFF)
         op.xStep = direction & 1 != 0 ? 1 : -1; op.yStep = direction & 2 != 0 ? 1 : -1
-        op.destination = Int(register(0x100) & Self.offsetMask) * 8; op.destinationPitch = Int(register(0x100) >> 22) * 8
+        op.destination = Int(register(0x100) & engineOffsetMask) * 8; op.destinationPitch = Int(register(0x100) >> 22) * 8
         op.left = Int(register(0x2A0) & 0x1FFF); op.right = Int(register(0x2A4) & 0x1FFF)
         op.top = Int(register(0x2AC) & 0x7FFF); op.bottom = Int(register(0x2B0) & 0x7FFF)
         op.writeMask = register(0x2C8)
@@ -202,7 +202,7 @@ extension ATIRage {
     private func blitSource(_ op: inout Rectangle) -> Bool {
         let sourceControl = register(0x1B4)
         guard sourceControl & 4 == 0 else { unsupported("linear blit source"); return false }
-        op.source = Int(register(0x180) & Self.offsetMask) * 8; op.sourcePitch = Int(register(0x180) >> 22) * 8
+        op.source = Int(register(0x180) & engineOffsetMask) * 8; op.sourcePitch = Int(register(0x180) >> 22) * 8
         op.sourceX = Int(register(0x184) & 0x1FFF); op.sourceY = Int(register(0x188) & 0x7FFF)
         op.tiled = sourceControl & 1 != 0; op.rotated = sourceControl & 3 == 3
         op.width1 = Int(register(0x190) & 0x1FFF); op.height1 = Int(register(0x194) & 0x7FFF)

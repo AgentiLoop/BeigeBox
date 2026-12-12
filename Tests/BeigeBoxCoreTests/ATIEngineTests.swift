@@ -465,4 +465,21 @@ final class ATIEngineTests: XCTestCase {
         XCTAssertEqual(video.registers[0x240 / 4], 3)
         XCTAssertEqual(try video.memoryRead(0x817F_FF30, width: 4).byteSwapped, 0x1103_0023)
     }
+
+    /// Mac OS X Server's driver moves a window by copying it, and gives the engine its frame
+    /// buffer's place in the aperture: the big-endian half, so bit 20 of the offset is set
+    /// (trace of 2026-12-11, 1280×1024 in 256 colours, a window dragged two pixels right).
+    /// The picture is in the first 8 MiB and the copy must land there, as on the chip, whose
+    /// offset field ends at bit 19; taken as 8 MiB further up, the window never moved on screen.
+    func testOffsetBitTwentyIsIgnoredForAPictureInTheFirstEightMebibytes() throws {
+        let line = 0x700 + 215 * 1280
+        try set(0x100, 0x2810_00E0); try set(0x180, 0x2810_00E0)
+        try set(0x2A0, 0); try set(0x2AC, 0); try set(0x2B0, 0x3FFF); try set(0x2A4, 0xFFF)
+        for x in 262...856 { video.vram[line + x] = UInt8(truncatingIfNeeded: x) }
+        try set(0x1B4, 0); try set(0x2D8, 0x300); try set(0x2D4, 0x0007_0003); try set(0x190, 0x253); try set(0x130, 2)
+        try set(0x18C, 0x0358_00D7); try set(0x10C, 0x035A_00D7); try set(0x118, 0x0253_0002)
+        XCTAssertEqual((264...858).map { video.vram[line + $0] }, (262...856).map { UInt8(truncatingIfNeeded: $0) })
+        XCTAssertEqual(video.vram[0x80_0000 + line + 858], 0)
+        XCTAssertTrue(video.unsupportedDraws.isEmpty)
+    }
 }

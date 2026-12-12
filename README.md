@@ -1,10 +1,145 @@
 # BeigeBox
 
-An original Swift emulator project targeting the **Beige Power Macintosh G3** and eventually **Mac OS 8, Mac OS 9, and Mac OS X 10.0**.
+An original Swift emulator of the **Beige Power Macintosh G3** (PowerPC 750, Grackle, Heathrow, ATI 3D Rage Pro) for Apple Silicon Macs. It runs real Apple ROMs and real install media. No emulator source was copied or consulted.
 
-**Status: not stable yet.** This is early bring-up software; expect bugs, missing hardware and breaking changes. It boots the Mac OS 8.5 install disc. With no disk attached, both supplied ROMs run power-on self test, Open Firmware and the Mac OS ROM (nanokernel + 68k emulator) to the classic gray desktop with the flashing "no bootable disk" icon at 640×480×8 on the emulated ATI Rage Pro, in about 20 s (≈30 MIPS on Apple M4). Run `swift run -c release BeigeBox --rom PATH --steps 2000000000 --display` for a live window, or `--screenshot out.png` for a headless capture. Attach a CD image with `--cdrom PATH` (IDE) or `--scsi-cdrom PATH` (SCSI), and a hard-disk image with `--disk PATH`. The live window plays the guest's sound output (startup chime, Mac OS alert sounds) on the Mac's default output device, and holds emulation to real time while a sound plays; sound input is not emulated. The sections below were written at earlier milestones and lag behind this status.
+**Status: not stable yet.** Expect bugs, missing hardware and breaking changes. What has been seen running so far:
 
-## Rhapsody DR2 quick start
+| System | What runs | Notes |
+| --- | --- | --- |
+| **Mac OS 8.5** | Installer CD and installed disk to the Finder | Sound, Ethernet, Monitors & Sound up to 1920×1200 |
+| **Mac OS 9.2.1** | Installer CD, installed disk, apps and web browsing | Usually run with `BEIGEBOX_DISPLAY=xhd` |
+| **Rhapsody Developer Release 2** | Boots from CD into the installer; Mac-side install; root login reaches Workspace Manager | Needs the `79D68D63` (OF 2.0f1) ROM for its installed NVRAM script |
+| **Mac OS X Server 1.2** | Installed from CD; boots from disk to the login panel and Workspace Manager; Blue Box (Mac OS 8.6) runs | Use `--cpu-speed 4.5` |
+
+The screenshots below were taken from the live BeigeBox window. The repository has Mac OS **9.2.1** media (`cds/MacOS921.iso`, `disks/MacOS921.img`); 9.2.2 has not been tested separately.
+
+### Mac OS 8.5
+
+![Mac OS 8.5 with About This Computer](Docs/screenshots/macos85-about.png)
+![Mac OS 8.5 Monitors & Sound](Docs/screenshots/macos85-monitors.png)
+
+### Mac OS 9.2.1
+
+![Mac OS 9.2.1 About This Computer, 256 MB](Docs/screenshots/macos921-about.png)
+![MacSurf browsing on Mac OS 9.2.1](Docs/screenshots/macos921-macsurf.png)
+
+### Rhapsody Developer Release 2
+
+![Rhapsody DR2 Welcome](Docs/screenshots/rhapsody-dr2-welcome.png)
+![Rhapsody DR2 installer](Docs/screenshots/rhapsody-dr2-installer.png)
+
+### Mac OS X Server 1.2
+
+![Mac OS X Server 1.2 verbose kernel boot](Docs/screenshots/server12-verbose-boot.png)
+![Mac OS X Server 1.2 Workspace Manager](Docs/screenshots/server12-workspace.png)
+![Mac OS X Server 1.2 Blue Box running Mac OS](Docs/screenshots/server12-bluebox.png)
+
+## What is emulated
+
+* **CPU**: an original PowerPC 750 interpreter with FPU, MMU (BATs and page tables), exceptions, decrementer and time base (`Sources/BeigeBoxCore/PowerPC750*.swift`). An optional **PowerPC → ARM64 JIT** is described below.
+* **Chipset**: MPC106 Grackle host bridge and PCI, Heathrow mac-io with interrupt controller, DBDMA and NVRAM, VIA 6522, Cuda with ADB keyboard and mouse, Z85C30 serial.
+* **Storage**: IDE/ATA hard disks and ATAPI CD-ROM (`ATA.swift`), MESH SCSI with CD-ROM (`MESH.swift`), physical CD/DVD drives read-only, blank disk creation.
+* **Video**: ATI 3D Rage Pro with a Mach64 2D drawing engine, 16 MiB VRAM, EDID displays up to 1920×1200 in millions of colours, drawn by a Metal shader.
+* **Sound**: Screamer/AWACS codec out through the Mac's default output device (startup chime, alerts). No sound input.
+* **Network**: BMAC Ethernet with shared NAT networking through libslirp (DHCP), or a BPF bridge.
+* **Firmware**: the ROM's own Open Firmware and Mac OS ROM, plus a host Open Firmware client interface and Forth subset for `--direct-boot` of Rhapsody / Mac OS X Server loaders.
+
+## JIT: PowerPC to ARM64
+
+`--jit on` (default **off**) compiles straight-line PowerPC code into AArch64 machine code (`Sources/BeigeBoxCore/PowerPC750+JIT.swift`, arm64 hosts only; elsewhere it prints `JIT: not available on this host; interpreting`).
+
+* A block is the instructions at consecutive addresses in one page, up to and including the first branch. Its words are compared with memory before every run, so code the guest rewrites is compiled again.
+* The commonest instructions get their own ARM64 code; other register-only instructions call the interpreter for that one instruction. Anything that can change how code is fetched or interrupts are taken ends the block and is interpreted. Loads and stores go through the interpreter's own address translation and bus.
+* The compiled code is held to exactly what the interpreter does, instruction for instruction. `Tests/BeigeBoxCoreTests/JITDifferentialTests.swift` compares the two on random programs and a boot.
+* At the end of a run it prints how many blocks were compiled and what share of instructions ran compiled.
+* `--direct-boot` always runs interpreted.
+
+It compiles blocks as they run; it is not a static translator. Separately, `--host-routines all|NAME` runs specific known guest loops (recognised by their exact instruction words) as host code; see `Docs/GuestRoutines.md`.
+
+## Build
+
+Requires Swift 6 on macOS 13 or later, plus the **libslirp** system library and `pkg-config` (tested with libslirp 4.9.4):
+
+```sh
+brew install libslirp pkgconf
+swift build -c release
+swift test -c release
+```
+
+Open `Package.swift` in Xcode to browse the package; there is no Xcode application project. ROMs and OS media are not included; supply your own legally obtained copies. The examples below use paths under `roms/`, `cds/` and `disks/` (all ignored by git).
+
+## Running each system
+
+Click the live window to capture mouse and keyboard; **Escape** releases the pointer. Shut Down in the guest ends emulation.
+
+**Mac OS 8.5** installer CD with a new 2 GiB disk:
+
+```sh
+./.build/release/BeigeBox --rom "roms/1997-11 - 78F57389 - Power Mac G3 (v3).ROM" \
+  --ram-mib 256 --cdrom PATH/MacOS85.iso --disk disks/MacOS85.img --new-disk-mib 2048 \
+  --steps 100000000000000 --display
+```
+
+**Mac OS 9.2.1** installed disk, with the wide display modes:
+
+```sh
+BEIGEBOX_DISPLAY=xhd ./.build/release/BeigeBox --rom "roms/1997-11 - 78F57389 - Power Mac G3 (v3).ROM" \
+  --ram-mib 256 --disk disks/MacOS921.img --jit on --steps 100000000000000 --display
+```
+
+**Rhapsody DR2**, CD plus the installed disk (the command line of the current live session):
+
+```sh
+BEIGEBOX_NVRAM=disks/RhapsodyDR2-macside-1GiB.nvram ./.build/release/BeigeBox \
+  --rom "roms/1997-11 - 79D68D63 - Power Mac G3 desktop.ROM" --ram-mib 256 --jit on --cpu-speed 4.5 \
+  --cdrom cds/rhapsody_dr2_ppc-desktop-fixed.iso --disk disks/RhapsodyDR2-macside-1GiB.img \
+  --display --ethernet off --steps 100000000000000
+```
+
+DR2's installer writes an `nvramrc` with hard-coded Open Firmware 2.0f1 addresses, so the installed system needs the `79D68D63` ROM (the `78F57389` ROM is Open Firmware 2.4). The CD-only installer boot through `--direct-boot` is in **Rhapsody DR2 quick start** below and in `Docs/RhapsodyDR2Boot.md`.
+
+**Mac OS X Server 1.2** installed disk:
+
+```sh
+BEIGEBOX_NVRAM=disks/MacOSXServer12-installed.nvram ./.build/release/BeigeBox \
+  --rom "roms/1997-11 - 78F57389 - Power Mac G3 (v3).ROM" --ram-mib 256 --jit on --cpu-speed 4.5 \
+  --disk disks/MacOSXServer12-installed.img --steps 100000000000000 --display
+```
+
+Its kernel calibrates the CPU clock with a timing loop; below 134.5 million instructions per guest second it reads wrong clock speeds and keeps time 15× slow, hence `--cpu-speed 4.5`. Install routes, and what does not work, are in `Docs/MacOSXServer12Boot.md`.
+
+## Command line
+
+`BeigeBox --help` prints the full list. Main options:
+
+| Option | Meaning |
+| --- | --- |
+| `--rom PATH` | Beige G3 ROM (required); read-only |
+| `--steps N` | instruction budget, default 1,000,000 (up to 100,000,000,000,000) |
+| `--ram-mib N` | RAM, default 64 (1…768) |
+| `--display` | live Metal window with sound and input |
+| `--screenshot PATH` | headless PNG of the guest screen at the end of the run |
+| `--jit on\|off` | PowerPC → ARM64 block compiler, default off |
+| `--host-routines all\|none\|NAME[,NAME]` | run known guest loops as host code, default none |
+| `--cpu-speed 1\|1.5\|2\|4.5\|8` | guest instructions per guest second (1 = 33.41 M); devices keep real time |
+| `--cdrom PATH` / `--cdrom-channel N` | CD image on IDE (default channel 1 master) |
+| `--scsi-cdrom PATH` | CD image as SCSI ID 3 on the MESH bus |
+| `--physical-cdrom DEVICE` / `--list-optical` | real data CD/DVD, read-only |
+| `--disk PATH` / `--disk-unit 0\|1` | writable IDE hard-disk image, master or slave |
+| `--new-disk-mib N` | create a blank image at `--disk PATH` if missing (16…8192) |
+| `--boot-device`, `--boot-file`, `--boot-command` | set Open Firmware boot variables |
+| `--direct-boot flat\|macho` / `--boot-args TEXT` | load a Rhapsody/Server secondary loader directly, firmware answered by the host |
+| `--graphics direct\|standard\|mach` | drawing mode, default mach (Mach64 engine) |
+| `--ethernet shared\|off\|IF` | network, default shared NAT |
+| `--survey` | log unmapped accesses instead of stopping (bring-up aid) |
+| `--trace N` | print the first N instructions |
+| `--video-test`, `--video-self-test`, `--video-smoke-test` | standalone host Metal diagnostics |
+
+Environment variables: `BEIGEBOX_NVRAM=PATH` keeps the 8 KiB NVRAM between runs (written back at restart, shutdown and exit); `BEIGEBOX_DISPLAY=hd|xhd` attaches a wide display; `BEIGEBOX_EDID=PATH|none` and `BEIGEBOX_SENSE=code` choose the monitor; `BEIGEBOX_MAC=xx:xx:xx:xx:xx:xx` sets the Ethernet address; `BEIGEBOX_SERIAL=PATH` saves serial output.
+
+Exit codes: 0 = budget exhausted (not boot success) or guest shut down, 1 = input error, 2 = emulation stopped.
+
+## Rhapsody DR2 quick start (CD installer through `--direct-boot`)
 
 Verified on December 10, 2026: DR2 boots from its CD into the visible installer
 in a live macOS window, with a writable 2 GiB installation disk attached.
@@ -37,11 +172,7 @@ at disk selection without starting formatting or installation. To reuse that
 image, do not generate another timestamped path. See **Quick start** in
 `Docs/RhapsodyDR2Boot.md` for the relaunch command and verification details.
 
-## Build and run
-
-, plus the **libslirp** system library and `pkg-config` (tested with libslirp 4.9.4). Install them with `brew install libslirp pkgconf` before building. Homebrew libraries must support the macOS version where the executable runs; the locally installed bottles target newer systems, so this build does not establish macOS 13 runtime compatibility.
-
-### Ethernet
+## Ethernet
 
 Ethernet is connected by default using shared IPv4 networking (`--ethernet shared`). In the guest's TCP/IP control panel choose **Ethernet → Using DHCP Server**. The shared network supplies an address starting at **10.0.2.15**, subnet mask **255.255.255.0**, router **10.0.2.2** and DNS server **10.0.2.3**. No BPF permissions or host interface selection are needed. Restart BeigeBox itself after updating an older executable; restarting only the guest does not load the new host backend.
 
@@ -49,29 +180,9 @@ Ethernet is connected by default using shared IPv4 networking (`--ethernet share
 
 Headless tests complete DHCP Discover/Offer/Request/Ack through BMAC, verify the assigned address/router/DNS, resolve the virtual router by ARP, and exchange UDP data with a real host socket (`Tests/BeigeBoxCoreTests/SharedEthernetTests.swift:61–122`). These tests do not establish Mac OS application-level Internet connectivity; that still needs a guest session check.
 
-Requires Swift 6 and macOS 13 or later. No third-party package dependencies.
+## Display and graphics details
 
-```sh
-swift build -c release
-swift test
-swift test -c release
-
-swift run -c release BeigeBox \
-  --rom '/path/to/1997-11 - 78F57389 - Power Mac G3 (v3).ROM' \
-  --steps 100000 --trace 20
-
-swift run -c release BeigeBox \
-  --rom '/path/to/1997-11 - 79D68D63 - Power Mac G3 desktop.ROM' \
-  --steps 100000
-```
-
-Open `Package.swift` in Xcode to browse the package. The command-line build and test routes above were exercised; an Xcode application project is not included.
-
-Options: `--rom PATH` (required), `--steps N` (default 1,000,000), `--ram-mib N` (default 64), `--trace N` (default 0). Run with `--help` for bounds. Exit 0 means the instruction budget expired, **not** that an OS booted. Exit 1 is an input error; exit 2 is an explicit emulation stop.
-
-## Implemented foundation
-
-### Early Metal host display
+### Host Metal diagnostics
 
 ```sh
 swift run -c release BeigeBox --video-test
@@ -143,49 +254,18 @@ updated code; restarting only the guest keeps the old executable running.
 
 The mach64 draw engine (`Sources/BeigeBoxCore/ATIRage+Engine.swift`) carries out rectangle fills and blits, Bresenham lines (`DST_BRES_LNTH`/`ERR`/`INC`/`DEC` with the major axis, direction and last-pixel bits of `DST_CNTL`), monochrome expansion from the pattern registers, from host data and from a bitmap in video memory, the sixteen logical mixes, the write mask, the scissors and colour compare (`CLR_CMP_CLR`/`MSK`/`CNTL`), at 8, 15/16 and 32 bits per pixel. Operations still missing — polygons, colour patterns, the averaging mix, 1/4/24-bit destinations, a blit or host source for a line — draw nothing and are counted per kind in the `DIAG ATI engine:` line, so a drawing fault names itself instead of appearing as corruption.
 
-Registers are reachable three ways, as on the chip: the last 1 KiB of each half of the 16 MiB frame-buffer aperture (BAR0), the 256-byte block I/O range (BAR1), and the 4 KiB auxiliary register aperture (BAR2) that holds block 1 at offset 0 and block 0 at offset `0x400` and maps no frame buffer. The card's FCode publishes BAR2 in its `reg` property; Open Firmware assigned it `0x80800000` in a boot of the `78F57389` ROM, and a boot to the Mac OS 8.5 desktop afterwards still drew 3047 engine rectangles at 1280×1024. BAR2 exists for a driver that maps the register block alone — the way a DriverKit display driver under Rhapsody/Mac OS X Server 1.0 would. **No Rhapsody or Mac OS X Server 1.0 system has been booted here**: the engine and apertures are modelled from the ATI documents and from Mac OS 8.5 traces, and nothing about those systems' own drivers has been measured.
+Registers are reachable three ways, as on the chip: the last 1 KiB of each half of the 16 MiB frame-buffer aperture (BAR0), the 256-byte block I/O range (BAR1), and the 4 KiB auxiliary register aperture (BAR2) that holds block 1 at offset 0 and block 0 at offset `0x400` and maps no frame buffer. The card's FCode publishes BAR2 in its `reg` property; Open Firmware assigned it `0x80800000` in a boot of the `78F57389` ROM, and a boot to the Mac OS 8.5 desktop afterwards still drew 3047 engine rectangles at 1280×1024. BAR2 exists for a driver that maps the register block alone — the way a DriverKit display driver under Rhapsody/Mac OS X Server 1.0 would. The engine and apertures are modelled from the ATI documents and from Mac OS 8.5 traces. Rhapsody DR2 and Mac OS X Server 1.2 now boot, but how their own display drivers use the engine has not been measured.
 
 
-### CPU and chipset
+## ROMs
 
-- Original instruction-at-a-time 32-bit PowerPC interpreter: integer arithmetic, carry/overflow, comparisons, condition registers, branches, rotates/masks, shifts, scalar and multiple loads/stores, byte-reversed accesses, reservations, selected SPRs, and segment/BAT register storage (`Sources/BeigeBoxCore/PowerPC750.swift:6`).
-- Separate instruction/data BAT translation, validity and protection checks. Translation misses stop; there is no silent identity-map fallback (`Sources/BeigeBoxCore/PowerPC750.swift:340`).
-- Checked big-endian RAM, read-only 4 MiB ROM at `0xFFC00000`, and non-overlapping MMIO mappings (`Sources/BeigeBoxCore/MemoryBus.swift:29`). Reset execution begins at `0xFFF00100` (`Sources/BeigeBoxCore/PowerPC750.swift:8`).
-- MPC106/Grackle map-B PCI configuration transport, host identification, PICR1/PICR2 and PMCR1/PMCR2/ODCR subsets: byte-lane access, read-only straps, sticky flash lockout and disabled-L2 flush requests. PMCR1 PM is accepted and retained (`powerManagementEnabled`); arming power management keeps the bridge in full-power mode and no doze/nap/sleep transition is modeled. Reserved memory-driver encodings are still rejected atomically (`Sources/BeigeBoxCore/Grackle.swift:13`, `:55`). Timing and electrical settings are retained, not simulated.
-- Local PCI configuration routing with per-function endpoints, byte-lane preservation and decoded unsupported-target diagnostics (`Sources/BeigeBoxCore/Grackle.swift:21`). The CLI now attaches a Heathrow identity/BAR0 subset at device 16 (`Sources/BeigeBox/BeigeBoxCommand.swift:80–82`).
-- Heathrow read-only identity, 512 KiB BAR0 assignment/sizing and a guarded command-register subset (`Sources/BeigeBoxCore/Heathrow.swift:1–80`). Command bits `0x16` are retained as permissions; other command bits and nonzero status writes are rejected atomically. Status reads remain unsupported. Initial disabled command/unassigned BAR values are model choices. MMIO, interrupts and DMA remain unimplemented; setting permissions does not fabricate transfers or memory mappings.
-- Standalone VIA port direction, timer, IFR/IER and IRQ model. **Not connected to the machine**; timers use abstract decrement ticks, not accurate PHI2 timing (`Sources/BeigeBoxCore/VIA6522.swift:1`).
-- ROM size checking, SHA-256 reporting, bounded execution, recent-instruction history, register dumps (`Sources/BeigeBox/BeigeBoxCommand.swift:69`).
-
-The interpreter is cacheless: ordering instructions are synchronous and cache maintenance does not simulate cache lines. L1 flash/L2 invalidation complete immediately. Time base increments once per retired instruction, **not at real hardware frequency**. The decrementer does not run and guest exceptions/interrupts are not delivered. Processor version `0x00080000` and Grackle revision `0x40` are selected initial model identities, not measurements of a particular physical machine. RAM is zero-filled independently of Grackle memory-controller programming. Those shortcuts are bring-up limitations, not claims of hardware fidelity.
-
-## Verified milestone — December 6, 2026
-
-On Apple Silicon with Apple Swift 6.4.2:
-
-- Debug and release builds succeeded.
-- 55 XCTest cases passed in both debug and release: 19 CPU/bus, 19 chip/MMIO, 7 PCI transport and 10 Heathrow tests. Five new tests cover command lanes, all 65,536 command encodings, inert zero status writes, atomic rejection and CPU/bus integration without fabricated MMIO. Tests are an initial regression suite, not architectural certification.
-- Both supplied ROMs executed **286 instructions** from reset with a 1,000,000-instruction budget in both debug and release, up from 277.
-- Both stop at **PC `0xFFF040E8`**, instruction **`0xA0840000`**, attempting an unmapped **16-bit read at `0xFF000004`**. The Heathrow command write now succeeds. The new address's board-level meaning remains to be verified; this is not a boot screen or OS boot.
-- Both ROMs were SHA-256 checked before and after execution and remained unchanged. Neither ROM is copied into the repository.
-- CLI help, missing file, invalid/unknown options, and a one-instruction budget were exercised.
-
-| Supplied ROM header | Size | SHA-256 |
-| --- | --- | --- |
-| `78F57389` | 4,194,304 bytes | `6e389f7f2621d0a8e0302a68946cb49eef4fe17a650a0b5da1c0314e53b5c55c` |
-| `79D68D63` | 4,194,304 bytes | `024a58cbd78d2f019b36cf7c043e4e0c9a493935fed5b8b835279d8496b4aedb` |
+| Supplied ROM header | Open Firmware | Size | SHA-256 |
+| --- | --- | --- | --- |
+| `78F57389` | 2.4 | 4,194,304 bytes | `6e389f7f2621d0a8e0302a68946cb49eef4fe17a650a0b5da1c0314e53b5c55c` |
+| `79D68D63` | 2.0f1 | 4,194,304 bytes | `024a58cbd78d2f019b36cf7c043e4e0c9a493935fed5b8b835279d8496b4aedb` |
 
 These are observed file hashes, not an authenticity certification. Supply your own legally obtained ROM and OS media; neither is distributed here.
 
-## Roadmap toward the requested operating systems
-
-1. Verify the board-level mapping behind the observed read at `0xFF000004` and implement its documented behavior. Continue Heathrow status/memory decoding and Grackle memory-controller programming one documented interaction at a time. Do not substitute writable fixtures for real device behavior.
-2. Finish PowerPC privileged/exception behavior, page-table MMU, protection, interrupt delivery, decrementer/time-base scheduling, remaining integer/string instructions and FPU/FPSCR. Add independent instruction conformance vectors.
-3. Implement Heathrow PCI configuration and BARs, interrupt controller and DBDMA; establish documented reset mappings. Wire VIA to CUDA/ADB/RTC with real clock domains and protocol state machines.
-4. Connect the Metal presenter to an implemented onboard video adapter rather than the host diagnostic pattern. Implement input devices and boot storage controllers with read-only disk-image support first. Add serial/debug output and firmware diagnostics.
-5. Reach ROM/Open Firmware operation, then validate separately with user-supplied Mac OS 8, 9 and X 10.0 install media. Record exact release compatibility, boot evidence and failures rather than assuming one OS validates another.
-
-No emulator source was copied or consulted in this implementation. See `Docs/References.md` for primary hardware manuals and explicit modeling boundaries.
 
 ## License
 

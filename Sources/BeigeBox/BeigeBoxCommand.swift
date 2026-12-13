@@ -658,7 +658,11 @@ struct BeigeBoxCommand {
                         deadline = max(deadline, started - 0.03) + Double(elapsedGuest - min(heldCycles, elapsedGuest)) / rate
                         let wait = deadline - now
                         if wait > 0 {
-                            Thread.sleep(forTimeInterval: wait)
+                            if sounding {
+                                Thread.sleep(forTimeInterval: wait)
+                            } else {
+                                shared.rest(upTo: wait, unlessInputChangedSince: inputs)
+                            }
                         }
                     }
                     if m.poweredOff {

@@ -104,14 +104,10 @@ extension Heathrow: PCIMemoryTarget {
             let bank = offset < 0x20 ? 1 : 0
             switch offset & 0xC {
             case 0x0:
-                // Latched edges plus the sources still asserted: Rhapsody's handler reads
-                // only this register to find the cause, so a level source has to appear
-                // here while it is active or its device is never serviced. Only enabled
-                // sources: Mac OS X Server 1.2's handler (0x227FC4) calls or reports
-                // ("{HEATHROW INT 14}") every bit it reads here, and the display's
-                // interrupt, which its driver turns on at the chip and nothing enables
-                // here, was reported on every other device's interrupt.
-                return ((interruptEvents[bank] | interruptLevels[bank]) & interruptEnables[bank]).byteSwapped
+                // Report pending events, not an acknowledged source that remains high.
+                // Puma drains this register before returning to the device's work loop.
+                // Keep disabled sources out, as required by Server 1.2's handler.
+                return (interruptEvents[bank] & interruptEnables[bank]).byteSwapped
             case 0x4: return interruptEnables[bank].byteSwapped
             case 0x8: return 0
             default: return (interruptLevels[bank] | interruptEvents[bank]).byteSwapped

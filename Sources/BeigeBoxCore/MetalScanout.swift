@@ -110,10 +110,14 @@ public final class MetalScanout: @unchecked Sendable {
     /// letterboxed rather than stretched).
     private func encode(_ state: DisplayState, from memory: MTLBuffer, pass: MTLRenderPassDescriptor,
                         command: MTLCommandBuffer, width: Int, height: Int) {
-        guard state.width > 0, state.height > 0, width > 0, height > 0,
-              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+        guard state.width > 0, state.height > 0, width > 0, height > 0 else { return }
         let scale = min(Double(width) / Double(state.width), Double(height) / Double(state.height))
         let shown = (width: (Double(state.width) * scale).rounded(), height: (Double(state.height) * scale).rounded())
+        // Every target pixel is overwritten when there are no letterbox bars.
+        if shown.width == Double(width) && shown.height == Double(height) {
+            pass.colorAttachments[0].loadAction = .dontCare
+        }
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
         encoder.setViewport(MTLViewport(originX: ((Double(width) - shown.width) / 2).rounded(.down),
                                         originY: ((Double(height) - shown.height) / 2).rounded(.down),
                                         width: shown.width, height: shown.height, znear: 0, zfar: 1))

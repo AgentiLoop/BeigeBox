@@ -980,8 +980,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         // Long file names are shortened in the middle, so the toolbar keeps its buttons in view.
         func short(_ text: String) -> String { text.count <= 16 ? text : "\(text.prefix(7))…\(text.suffix(8))" }
         func name(_ path: String?) -> String? { path.map { short(URL(fileURLWithPath: $0).lastPathComponent) } }
-        // The ROM's long file name is in its tooltip and the idle window, to leave the toolbar room.
-        toolbarItems[.rom]?.title = settings.rom == nil ? "ROM…" : "ROM"
+        toolbarItems[.rom]?.title = name(settings.rom) ?? "ROM…"
         toolbarItems[.rom]?.toolTip = settings.rom.map { "ROM: " + URL(fileURLWithPath: $0).lastPathComponent } ?? "The Beige G3 ROM that Start runs"
         toolbarItems[.disk]?.title = name(settings.disk) ?? "Hard Disk…"
         toolbarItems[.cd]?.title = settings.cdName.map(short) ?? "CD-ROM…"

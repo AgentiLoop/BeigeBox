@@ -451,15 +451,38 @@ public final class ATAChannel {
             if blocks == 0 { atapiComplete(); return }
             guard start + UInt64(blocks) <= d.sectorCount else { check(0x05, 0x21); return }
             atapiData(d.image.read(start * 2048, blocks * 2048), allocation: blocks * 2048)
-        case 0x43: // READ TOC (format 0, LBA or MSF)
+        case 0x43: // READ TOC: formatted, session, or full TOC
             let msf = p[1] & 0x02 != 0
+            let format = p[2] & 0x0F == 0 ? p[9] >> 6 : p[2] & 0x0F
+            func msfAddress(_ lba: UInt64) -> [UInt8] {
+                let f = lba + 150
+                return [UInt8(f / 4500), UInt8((f / 75) % 60), UInt8(f % 75)]
+            }
             func address(_ lba: UInt64) -> [UInt8] {
-                if msf { let f = lba + 150; return [0, UInt8(f / 4500), UInt8((f / 75) % 60), UInt8(f % 75)] }
+                if msf { return [0] + msfAddress(lba) }
                 return [UInt8(lba >> 24), UInt8((lba >> 16) & 0xFF), UInt8((lba >> 8) & 0xFF), UInt8(lba & 0xFF)]
             }
-            var toc: [UInt8] = [0, 18, 1, 1]
-            toc += [0, 0x14, 1, 0] + address(0)
-            toc += [0, 0x14, 0xAA, 0] + address(d.sectorCount)
+            var toc: [UInt8] = [0, 0, 1, 1]
+            switch format {
+            case 0:
+                guard p[6] <= 1 || p[6] == 0xAA else { check(0x05, 0x24); return }
+                if p[6] <= 1 { toc += [0, 0x14, 1, 0] + address(0) }
+                toc += [0, 0x14, 0xAA, 0] + address(d.sectorCount)
+            case 1:
+                toc += [0, 0x14, 1, 0] + address(0)
+            case 2:
+                guard p[6] <= 1 else { check(0x05, 0x24); return }
+                // Full TOC uses 11-byte Q-subchannel descriptors in MSF.
+                let points: [(UInt8, [UInt8])] = [
+                    (0xA0, [1, 0, 0]), (0xA1, [1, 0, 0]),
+                    (0xA2, msfAddress(d.sectorCount)), (1, msfAddress(0))
+                ]
+                for (point, location) in points {
+                    toc += [1, 0x14, 0, point, 0, 0, 0, 0] + location
+                }
+            default: check(0x05, 0x24); return
+            }
+            toc[1] = UInt8(toc.count - 2)
             atapiData(toc, allocation: be16(7))
         case 0x5A, 0x1A: // MODE SENSE: header only plus CD capabilities page when asked
             let page = p[2] & 0x3F

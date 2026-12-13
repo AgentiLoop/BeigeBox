@@ -391,18 +391,12 @@ struct BeigeBoxCommand {
                 let turbo = turboLevel == 2
                 let deepest = max(1, min(60, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE"] ?? "") ?? 48))
                 let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
-                // The window's picture is taken when the guest has finished drawing: when it
-                // has not written video memory for a quarter of a frame (FrameHold; the rule is
-                // ../MacXT's). The figure is measured: Mac OS 8.5 repainting a 1600x1200 screen
-                // in millions pauses for 3,000 to 24,000 cycles all the time and for up to
-                // 127,000 between the parts of one repaint, where NeXTSTEP's 10,000 took four
-                // pictures of it; whatever is drawn once a tick leaves more than that between
-                // steps. BEIGEBOX_HOLD=milliseconds of guest time: how long a redraw that does
-                // not finish may keep the last picture on screen; after that it is shown
-                // every 100 ms. 0 shows everything as it is drawn.
-                let holdMilliseconds = max(0, min(5000, Int(ProcessInfo.processInfo.environment["BEIGEBOX_HOLD"] ?? "") ?? 1000))
+                // Default to progressive scanout: publish changed video at up to 60 Hz of
+                // host time, without waiting for Puma to stop writing the framebuffer.
+                // BEIGEBOX_HOLD optionally restores redraw settling, in guest milliseconds.
+                let holdMilliseconds = max(0, min(5000, Int(ProcessInfo.processInfo.environment["BEIGEBOX_HOLD"] ?? "") ?? 0))
                 var redraw = FrameHold(settled: UInt64(frame) / 4, longest: UInt64(holdMilliseconds) * UInt64(m.cuda.instructionsPerSecond) / 1000,
-                                       interval: holdMilliseconds == 0 ? 0 : UInt64(m.cuda.instructionsPerSecond) / 10)
+                                       interval: holdMilliseconds == 0 ? 0 : UInt64(frame))
                 // What the guest had drawn when it was last looked at, when the last picture
                 // was taken (host time), and whether one is owed that was not taken then.
                 var drawn = m.video.drawCount &+ UInt64(m.video.rectangleCount)
@@ -554,15 +548,14 @@ struct BeigeBoxCommand {
                                 let finished = redraw.ran(from: from, to: to, wrote: seen != drawn)
                                 drawn = seen
                                 if wasHolding || redraw.isHolding { heldCycles += to - from }
-                                if finished {
-                                    // A picture is a copy of the whole screen: 120 a second at most.
-                                    // One left out here is taken at the end of the pass.
-                                    let host = ProcessInfo.processInfo.systemUptime
-                                    pictureDue = host - pictureAt < 1.0 / 120
-                                    if !pictureDue {
-                                        pictureAt = host
-                                        shared.publish(m.video.displayState(), drew: true)
-                                    }
+                                pictureDue = pictureDue || finished
+                                let host = ProcessInfo.processInfo.systemUptime
+                                if !redraw.isDrawing && host >= pictureAt {
+                                    // Use fixed host-time slots, so execution chunk duration
+                                    // does not accumulate into a lower refresh rate.
+                                    pictureAt = (floor(host * 60) + 1) / 60
+                                    shared.publish(m.video.displayState(), drew: pictureDue)
+                                    pictureDue = false
                                 }
                             }
                             narrowest = min(narrowest, m.bus.writtenPages.nonzeroBitCount)
@@ -635,8 +628,9 @@ struct BeigeBoxCommand {
                     }
                     // Between redraws the picture follows the pointer and the colour table. In
                     // the middle of one the window keeps what it has.
-                    if !redraw.isDrawing {
-                        if pictureDue { pictureAt = ProcessInfo.processInfo.systemUptime }
+                    let pictureHost = ProcessInfo.processInfo.systemUptime
+                    if !redraw.isDrawing && pictureHost >= pictureAt {
+                        pictureAt = (floor(pictureHost * 60) + 1) / 60
                         shared.publish(m.video.displayState(), drew: pictureDue)
                         pictureDue = false
                     }

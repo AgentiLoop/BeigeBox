@@ -391,12 +391,12 @@ struct BeigeBoxCommand {
                 let turbo = turboLevel == 2
                 let deepest = max(1, min(60, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE"] ?? "") ?? 48))
                 let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
-                // Default to progressive scanout: publish changed video at up to 60 Hz of
-                // host time, without waiting for Puma to stop writing the framebuffer.
-                // BEIGEBOX_HOLD optionally restores redraw settling, in guest milliseconds.
-                let holdMilliseconds = max(0, min(5000, Int(ProcessInfo.processInfo.environment["BEIGEBOX_HOLD"] ?? "") ?? 0))
+                // Hold unfinished redraws until framebuffer writes settle. Bound the wait
+                // for continuous animation, then publish at 100 ms guest-time intervals.
+                // BEIGEBOX_HOLD=0 explicitly enables progressive scanout.
+                let holdMilliseconds = max(0, min(5000, Int(ProcessInfo.processInfo.environment["BEIGEBOX_HOLD"] ?? "") ?? 1000))
                 var redraw = FrameHold(settled: UInt64(frame) / 4, longest: UInt64(holdMilliseconds) * UInt64(m.cuda.instructionsPerSecond) / 1000,
-                                       interval: holdMilliseconds == 0 ? 0 : UInt64(frame))
+                                       interval: holdMilliseconds == 0 ? 0 : UInt64(m.cuda.instructionsPerSecond) / 10)
                 // What the guest had drawn when it was last looked at, when the last picture
                 // was taken (host time), and whether one is owed that was not taken then.
                 var drawn = m.video.drawCount &+ UInt64(m.video.rectangleCount)

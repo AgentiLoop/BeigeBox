@@ -20,6 +20,7 @@ final class AudioOutput: @unchecked Sendable {
     private var lastHostTime: UInt64?
     private var lastGuestCycles: UInt64 = 0
     private var playbackRate = 1.0
+    private var blockFrames = 0
     /// Largest sample magnitude seen at the mixer's output (nil unless `measureMixer` was called).
     private let mixerPeak = OSAllocatedUnfairLock(initialState: Float?.none)
     var log: (String) -> Void = { print($0) }
@@ -92,6 +93,7 @@ final class AudioOutput: @unchecked Sendable {
         if failed { return }
         // The engine stops by itself when the output device changes; start it again then.
         if (rate != self.rate || !engine.isRunning) && !start(rate) { return }
+        blockFrames = samples.count / 2
         queue.withLock { $0.push(samples) }
     }
 
@@ -109,10 +111,11 @@ final class AudioOutput: @unchecked Sendable {
         let speed = Double(cycles - lastGuestCycles) / Double(cyclesPerSecond) / elapsed
         lastHostTime = now
         lastGuestCycles = cycles
-        // Smooth scheduling jitter; steer buffered audio back toward its configured lead.
+        // Whole DMA blocks make occupancy swing by one block between arrivals.
+        // Target its midpoint rather than treating the newest block as excess latency.
         playbackRate += 0.25 * (max(0.25, min(2, speed)) - playbackRate)
         let correction = queue.withLock { q in
-            q.playing ? max(-0.1, min(0.1, Double(q.frames - q.lead) / Double(q.rate))) : 0
+            q.playing ? max(-0.1, min(0.1, Double(q.frames - q.lead - blockFrames / 2) / Double(q.rate))) : 0
         }
         tempo.rate = Float(max(0.25, min(2, playbackRate + correction)))
     }

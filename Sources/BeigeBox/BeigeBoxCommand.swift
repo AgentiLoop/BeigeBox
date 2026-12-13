@@ -205,11 +205,11 @@ struct BeigeBoxCommand {
             throw EmulationError.configuration("--cpu-speed requires 1|1.5|2|4.5|8")
         }
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024, instructionsPerTimeBaseTick: perTick)
-        // --nvram PATH or BEIGEBOX_NVRAM=PATH: the 8 KiB of NVRAM, read from the file at the start when it is
-        // there and written back at a guest restart, a shutdown and the end of the run. Without
-        // it every run starts with empty NVRAM, and the Open Firmware settings an installer
-        // made (boot-device, nvramrc) last only until the emulator quits.
+        // Keep firmware settings beside the hard disk by default, so an installer's
+        // boot-device and nvramrc survive GUI relaunches and removal of the install CD.
+        // An explicit file still overrides the disk-associated NVRAM.
         let nvramPath = options["--nvram"] ?? ProcessInfo.processInfo.environment["BEIGEBOX_NVRAM"]
+            ?? options["--disk"].map { ( ($0 as NSString).expandingTildeInPath as NSString).deletingPathExtension + ".nvram" }
         if let nvramPath, let kept = try? Data(contentsOf: URL(fileURLWithPath: nvramPath)) {
             machine.heathrow.restoreNVRAM(Array(kept))
             print("NVRAM: \(kept.count == 8192 ? "restored from" : "wrong size, ignored") \(nvramPath)")

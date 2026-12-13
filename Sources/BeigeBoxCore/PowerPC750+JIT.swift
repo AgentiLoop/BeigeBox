@@ -619,10 +619,28 @@ final class JITEngine {
                 a.blr(16)
                 a.str(0, 19, d * 4)
                 return true
-            case 444 where i & 1 == 0: // or
+            case 28, 60, 124, 284, 316, 412, 444, 476: // logical register operations
                 a.ldr(8, 19, d * 4)
-                if rb != d { a.ldr(9, 19, rb * 4); a.orrReg(8, 8, 9) }
+                a.ldr(9, 19, rb * 4)
+                switch xo {
+                case 28, 476: a.andReg(8, 8, 9)
+                case 60: a.bicReg(8, 8, 9)
+                case 124, 444: a.orrReg(8, 8, 9)
+                case 284, 316: a.eorReg(8, 8, 9)
+                default: // orc
+                    a.movImm(10, .max)
+                    a.eorReg(9, 9, 10)
+                    a.orrReg(8, 8, 9)
+                }
+                if xo == 124 || xo == 284 || xo == 476 {
+                    a.movImm(10, .max)
+                    a.eorReg(8, 8, 10)
+                }
                 a.str(8, 19, ra * 4)
+                if i & 1 != 0 {
+                    a.cmpImm(8, 0)
+                    setField(&a, 0, signed: true)
+                }
                 return true
             case 266 where i & 1 == 0: // add
                 a.ldr(8, 19, ra * 4)

@@ -4,26 +4,22 @@ import os
 
 /// Host playback of the guest's sound output through the default output device.
 ///
-/// Three threads have a part in it and none waits for another. The emulation thread hands
-/// over each block of frames as the guest's DMA channel finishes it (`play`) and goes on.
-/// The host's sound thread takes frames out of the queue between them as its device asks
-/// (`SoundQueue.render`). And the sound chip's sample clock is the host's (`clock`,
-/// `SoundClock`), not the guest's: the channel finishes its blocks at the rate the listener
-/// hears them, whether the processor is emulated faster than real time or at half of it.
-///
-/// Until 2026-12-11 the emulation thread was the clock: blocks were finished in guest time,
-/// and `play` held that thread while more than a block was waiting. A guest slower than real
-/// time then left a gap after every block (Mac OS X Server at `--cpu-speed 4.5`, live log of
-/// that day: 55,849 frames of gaps in 281,304 played).
+/// DMA and the guest mixer share guest time. Advancing DMA on host time instead can
+/// consume buffers before the guest fills them, even with no host queue underruns.
+/// The host stretches playback to follow measured guest progress, keeping pitch intact.
+/// The emulation thread queues samples without waiting for the audio thread.
 final class AudioOutput: @unchecked Sendable {
     private let queue = OSAllocatedUnfairLock(initialState: SoundQueue(rate: 44100))
     private let engine = AVAudioEngine()
     private var node: AVAudioSourceNode?
     private var rate = 0
     private var failed = false
-    /// Emulation thread only: the chip's one sample clock as each of its two DMA channels,
-    /// output and input, has read it.
-    private var sampleClocks = [SoundClock(), SoundClock()]
+    /// Keep DMA in guest time so the guest mixer and its playback cursor agree.
+    /// Adapt host playback tempo instead of consuming buffers ahead of the guest.
+    private let tempo = AVAudioUnitTimePitch()
+    private var lastHostTime: UInt64?
+    private var lastGuestCycles: UInt64 = 0
+    private var playbackRate = 1.0
     /// Largest sample magnitude seen at the mixer's output (nil unless `measureMixer` was called).
     private let mixerPeak = OSAllocatedUnfairLock(initialState: Float?.none)
     var log: (String) -> Void = { print($0) }
@@ -38,6 +34,10 @@ final class AudioOutput: @unchecked Sendable {
     }
     /// The same counts from the queues of earlier sample rates.
     private var played = 0, gaps = 0, lost = 0
+
+    init() {
+        engine.attach(tempo)
+    }
 
     /// Diagnostic: watch what leaves the engine's mixer.
     func measureMixer() {
@@ -72,7 +72,9 @@ final class AudioOutput: @unchecked Sendable {
             return noErr
         }
         engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: format)
+        engine.disconnectNodeOutput(tempo)
+        engine.connect(node, to: tempo, format: format)
+        engine.connect(tempo, to: engine.mainMixerNode, format: format)
         self.node = node
         do { try engine.start() } catch {
             failed = true
@@ -93,21 +95,34 @@ final class AudioOutput: @unchecked Sendable {
         queue.withLock { $0.push(samples) }
     }
 
-    /// Emulation thread: bytes of sound the chip has moved through one of its channels (0
-    /// output, 1 input), at `rate` frames per second, since that channel last asked; nil when
-    /// there is no host device to keep its clock.
-    func clock(rate: Int, channel: Int) -> Int? {
-        if failed { return nil }
-        let trim = queue.withLock { $0.trim }
-        return sampleClocks[channel].bytes(now: DispatchTime.now().uptimeNanoseconds, rate: rate, trim: trim)
+    /// Observe guest progress at DMA service points without replacing its sample clock.
+    private func follow(cycles: UInt64, cyclesPerSecond: Int) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard let previous = lastHostTime, cycles >= lastGuestCycles,
+              now > previous, now - previous < 250_000_000 else {
+            lastHostTime = now
+            lastGuestCycles = cycles
+            return
+        }
+        let elapsed = Double(now - previous) / 1e9
+        guard elapsed >= 0.05 else { return }
+        let speed = Double(cycles - lastGuestCycles) / Double(cyclesPerSecond) / elapsed
+        lastHostTime = now
+        lastGuestCycles = cycles
+        // Smooth scheduling jitter; steer buffered audio back toward its configured lead.
+        playbackRate += 0.25 * (max(0.25, min(2, speed)) - playbackRate)
+        let correction = queue.withLock { q in
+            q.playing ? max(-0.1, min(0.1, Double(q.frames - q.lead) / Double(q.rate))) : 0
+        }
+        tempo.rate = Float(max(0.25, min(2, playbackRate + correction)))
     }
 
-    /// Lets this device's clock pace the machine's sound channels: output, and input with it
-    /// (which records silence), since the chip has one sample clock for both.
+    /// Returning nil leaves both DMA channels on their deterministic guest-time clock.
     func keepClock(of machine: Machine) {
-        let sound = machine.heathrow.sound
-        for channel in 0...1 {
-            machine.heathrow.dbdma[8 + channel].hostCredit = { [unowned sound] in self.clock(rate: sound.sampleRate, channel: channel) }
+        machine.heathrow.dbdma[8].hostCredit = { [unowned machine] in
+            self.follow(cycles: machine.cpu.elapsedCycles, cyclesPerSecond: machine.cuda.instructionsPerSecond)
+            return nil
         }
+        machine.heathrow.dbdma[9].hostCredit = nil
     }
 }

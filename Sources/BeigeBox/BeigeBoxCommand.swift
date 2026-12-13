@@ -437,7 +437,7 @@ struct BeigeBoxCommand {
                     + (turbo ? "UNTHROTTLED: no real-time target (BEIGEBOX_TURBO)"
                              : "variable speed: active work uncapped, idle guest-time pacing at \(Int(rate)) cycles/sec")
                     + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)")
-                    + (turboLevel == 1 ? ", half idle wait, 5-second disk/network boost (BEIGEBOX_TURBO=1)" : "")
+                    + (turboLevel == 1 ? ", full idle wait, 5-second disk/network boost (BEIGEBOX_TURBO=1)" : "")
                     + (holdMilliseconds == 0 ? ", drawing shown as it happens" : ", picture taken when the guest stops drawing, or after \(holdMilliseconds) ms"))
                 while done < budget && !shared.stop {
                     // Pause and Reset from the window's Machine menu and toolbar.
@@ -658,10 +658,7 @@ struct BeigeBoxCommand {
                         deadline = max(deadline, started - 0.03) + Double(elapsedGuest - min(heldCycles, elapsedGuest)) / rate
                         let wait = deadline - now
                         if wait > 0 {
-                            let sleep = turboLevel == 1 && !sounding ? wait / 2 : wait
-                            // Discard the omitted half so it cannot accumulate as sleep debt.
-                            deadline -= wait - sleep
-                            Thread.sleep(forTimeInterval: sleep)
+                            Thread.sleep(forTimeInterval: wait)
                         }
                     }
                     if m.poweredOff {

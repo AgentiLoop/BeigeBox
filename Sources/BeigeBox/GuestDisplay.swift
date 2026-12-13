@@ -34,7 +34,7 @@ final class GuestFrame: @unchecked Sendable {
     var resetWanted = false
     /// Set by the emulation thread when it has stopped and written back the disk and NVRAM.
     var finished = false
-    /// Set by the emulation thread when the guest switched the machine off; the window then quits.
+    /// Set by the emulation thread when the guest switched the machine off; the window stays blank.
     var poweredOff = false
     /// Counts keys and mouse movements handed to the guest. The emulation thread watches it:
     /// a guest whose user is doing something is never throttled as idle.
@@ -195,15 +195,19 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         app.run()
     }
 
-    /// Off the drawing path: quit when the guest switched the machine off, and keep the
-    /// window's title up to date with what the emulation thread reports.
+    /// Off the drawing path: keep the powered-off window blank and its controls available.
     private func tick() {
         if shared.poweredOff {
             view?.releaseInput()
-            NSApplication.shared.terminate(nil)
-            return
-        }
-        if idle {
+            input = nil
+            if view?.onMouse != nil {
+                view?.onMouse = nil
+                view?.onKey = nil
+                view?.needsDisplay = true
+            }
+            diagnostic?.isHidden = true
+            window?.title = "BeigeBox — Powered Off"
+        } else if idle {
             diagnostic?.isHidden = false
             diagnostic?.stringValue = "BeigeBox — Beige Power Macintosh G3\n\n"
                 + (settings.rom == nil ? "Choose a ROM" : "ROM: \(URL(fileURLWithPath: settings.rom!).lastPathComponent)")
@@ -219,22 +223,23 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
                 catch { statusLabel?.stringValue = "Could not start BeigeBox: \(error)" }
             }
             return
+        } else {
+            let status = shared.status
+            let stopped = status.hasPrefix("STOP:")
+            let hasVideo = shared.hasVideo
+            diagnostic?.isHidden = hasVideo && !stopped
+            if !hasVideo || stopped {
+                diagnostic?.stringValue = "BeigeBox — host diagnostics (not guest video)\n\n"
+                    + (hasVideo ? "Emulation halted.\n\n" : "Guest video is unavailable.\n\n")
+                    + status
+                    + (stopped ? "\n\nEmulation has stopped; this is not a successful reboot."
+                               : "\n\nWaiting for the guest to enable its display.")
+                if stopped, view?.captured == true { view?.releaseInput() }
+            }
+            let hint = view?.captured == true ? "Esc releases the mouse" : "click to capture mouse"
+            let title = "BeigeBox — Power Macintosh G3 — \(status.components(separatedBy: "\n").first ?? status) — \(hint)"
+            if title != self.title { self.title = title; window?.title = title }
         }
-        let status = shared.status
-        let stopped = status.hasPrefix("STOP:")
-        let hasVideo = shared.hasVideo
-        diagnostic?.isHidden = hasVideo && !stopped
-        if !hasVideo || stopped {
-            diagnostic?.stringValue = "BeigeBox — host diagnostics (not guest video)\n\n"
-                + (hasVideo ? "Emulation halted.\n\n" : "Guest video is unavailable.\n\n")
-                + status
-                + (stopped ? "\n\nEmulation has stopped; this is not a successful reboot."
-                           : "\n\nWaiting for the guest to enable its display.")
-            if stopped, view?.captured == true { view?.releaseInput() }
-        }
-        let hint = view?.captured == true ? "Esc releases the mouse" : "click to capture mouse"
-        let title = "BeigeBox — Power Macintosh G3 — \(status.components(separatedBy: "\n").first ?? status) — \(hint)"
-        if title != self.title { self.title = title; window?.title = title }
         refreshToolbar()
         if starting, !launched, shared.finished {
             launched = true
@@ -259,7 +264,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     /// Draw one host frame: hand the GPU the frame last captured, with the CRTC registers
     /// and the colour table it was captured with. The processor touches no pixels here.
     func draw(in view: MTKView) {
-        let enabled = shared.take().state != nil
+        let enabled = shared.take().state != nil && !shared.poweredOff
         guard let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
               let command = scanout.queue.makeCommandBuffer() else { return }
         if enabled, let state = scanout.encodeCaptured(pass: pass, command: command,
@@ -369,7 +374,7 @@ final class GuestView: MTKView {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // Command-Q quits the host only after capture has been released.
-        guard event.modifierFlags.contains(.command), captured || event.keyCode != 12,
+        guard onKey != nil, event.modifierFlags.contains(.command), captured || event.keyCode != 12,
               window?.firstResponder === self else { return false }
         keyDown(with: event)
         return true
@@ -400,7 +405,7 @@ final class GuestView: MTKView {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         if !captured {
-            guard window?.isKeyWindow == true, CGAssociateMouseAndMouseCursorPosition(0) == .success else { return }
+            guard onMouse != nil, window?.isKeyWindow == true, CGAssociateMouseAndMouseCursorPosition(0) == .success else { return }
             captured = true
             remainder = .zero
             NSCursor.hide()
@@ -597,8 +602,8 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         let value = menuItem.representedObject as? String
         func check(_ on: Bool) { menuItem.state = on ? .on : .off }
         switch menuItem.action {
-        case #selector(togglePause): menuItem.title = shared.paused ? "Resume" : "Pause"; return !starting && !idle
-        case #selector(reset): return !starting && !idle
+        case #selector(togglePause): menuItem.title = shared.paused ? "Resume" : "Pause"; return !starting && !idle && !shared.poweredOff
+        case #selector(reset): return !starting && !idle && !shared.poweredOff
         case #selector(start): return !starting
         case #selector(setMemory(_:)): check(menuItem.tag == settings.ramMiB)
         case #selector(setSpeed(_:)): check(value == settings.cpuSpeed)
@@ -991,8 +996,9 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         toolbarItems[.pause]?.title = shared.paused ? "Resume" : "Pause"
         toolbarItems[.reset]?.title = "Reset"
         toolbarItems[.start]?.isEnabled = !starting
-        for id in [NSToolbarItem.Identifier.pause, .reset] { toolbarItems[id]?.isEnabled = !starting && !idle }
+        for id in [NSToolbarItem.Identifier.pause, .reset] { toolbarItems[id]?.isEnabled = !starting && !idle && !shared.poweredOff }
         let notice = starting ? "Starting…"
+            : shared.poweredOff ? "Powered Off"
             : idle ? ""
             : shared.paused ? "Paused"
             : settings != startedWith ? "Changes apply on next Start" : ""

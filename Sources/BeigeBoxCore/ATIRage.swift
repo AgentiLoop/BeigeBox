@@ -107,6 +107,21 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         string("reg"); token(property)
         // EDID of the attached display, as a card's FCode publishes what it read over DDC.
         if !edid.isEmpty { bytes(edid); token(encodeBytes); string("EDID"); token(property) }
+        // BootX opens the display through firmware before loading a native driver.
+        // Publish an 8-bit console and program the same aperture the guest will draw into.
+        let console = [
+            "base @ hex 0 value bb-fb",
+            ": bb-reg! bb-fb 7ffc00 + + >r 4 0 do dup ff and r@ i + c! 8 rshift loop drop r> drop ;",
+            ": bb-map my-space 10 + \" config-l@\" $call-parent fffffff0 and 0 my-space 02000010 or 1000000 \" map-in\" $call-parent to bb-fb ;",
+            ": bb-enable my-space 4 + \" config-w@\" $call-parent 2 or my-space 4 + \" config-w!\" $call-parent ;",
+            ": bb-mode 004f0063 0 bb-reg! 01df020c 8 bb-reg! 14000000 14 bb-reg! 02000200 1c bb-reg! 100 c4 bb-reg! ;",
+            ": bb-props 280 encode-int \" width\" property 1e0 encode-int \" height\" property 8 encode-int \" depth\" property 280 encode-int \" linebytes\" property frame-buffer-adr encode-int \" address\" property ;",
+            ": bb-install bb-map bb-enable bb-mode bb-fb 800000 + to frame-buffer-adr default-font set-font 280 1e0 50 1e fb8-install bb-props ;",
+            ": bb-remove bb-fb 1000000 \" map-out\" $call-parent 0 to bb-fb ;",
+            ": set-colors swap bb-fb 7ffcc0 + c! 3 * 0 do dup i + c@ bb-fb 7ffcc1 + c! loop drop ;",
+            "' bb-install is-install ' bb-remove is-remove base !"
+        ]
+        for line in console { string(line); token(0xCD) }
         token(0x00) // end0
         let length = UInt32(f.count + 8)
         let sum = f.reduce(0) { ($0 + Int($1)) & 0xFFFF }

@@ -204,16 +204,21 @@ public final class Machine {
             let startCycles = cpu.elapsedCycles
             var executed = 0
             while executed < slice {
-                if routines, let host = cpu.codeAtPC(),
-                   guestRoutines.mayStart(with: UInt32(bigEndian: UnsafeRawPointer(host).load(as: UInt32.self))) {
-                    // Almost every instruction is turned away by that one test of its word.
-                    let count = guestRoutines.run(self, host: host, budget: slice - executed)
-                    if count > 0 { executed += count; continue }
-                }
-                if compiled {
-                    let count = cpu.runCompiled(limit: slice - executed)
-                    if let fault = cpu.jitFault { cpu.jitFault = nil; throw fault }
-                    if count > 0 { executed += count; continue }
+                if (routines || compiled), let host = cpu.codeAtPC() {
+                    if routines,
+                       guestRoutines.mayStart(with: UInt32(bigEndian: UnsafeRawPointer(host).load(as: UInt32.self))) {
+                        let count = guestRoutines.run(self, host: host, budget: slice - executed)
+                        if count > 0 { executed += count; continue }
+                    }
+                    #if arch(arm64)
+                    if compiled, let jit = cpu.jitReference {
+                        let count = jit._withUnsafeGuaranteedRef {
+                            $0.run(cpu, host: host, pc: cpu.pc, limit: slice - executed)
+                        }
+                        if let fault = cpu.jitFault { cpu.jitFault = nil; throw fault }
+                        if count > 0 { executed += count; continue }
+                    }
+                    #endif
                 }
                 perInstruction?(cpu)
                 try cpu.step()

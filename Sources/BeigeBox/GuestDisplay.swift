@@ -982,13 +982,11 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     /// Titles that follow the settings and the machine: the drives' names, Pause or Resume,
     /// what is waiting for the next Start, and the capture hint.
     func refreshToolbar() {
-        // Long file names are shortened in the middle, so the toolbar keeps its buttons in view.
-        func short(_ text: String) -> String { text.count <= 16 ? text : "\(text.prefix(7))…\(text.suffix(8))" }
-        func name(_ path: String?) -> String? { path.map { short(URL(fileURLWithPath: $0).lastPathComponent) } }
+        func name(_ path: String?) -> String? { path.map { URL(fileURLWithPath: $0).lastPathComponent } }
         toolbarItems[.rom]?.title = name(settings.rom) ?? "ROM…"
         toolbarItems[.rom]?.toolTip = settings.rom.map { "ROM: " + URL(fileURLWithPath: $0).lastPathComponent } ?? "The Beige G3 ROM that Start runs"
         toolbarItems[.disk]?.title = name(settings.disk) ?? "Hard Disk…"
-        toolbarItems[.cd]?.title = settings.cdName.map(short) ?? "CD-ROM…"
+        toolbarItems[.cd]?.title = settings.cdName ?? "CD-ROM…"
         toolbarItems[.speed]?.title = "\(settings.cpuSpeed)×"
         toolbarItems[.jit]?.title = settings.jit ? "JIT" : "Interpreter"
         toolbarItems[.display]?.title = ["hd": "HD", "xhd": "XHD"][settings.display] ?? "21\""

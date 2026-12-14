@@ -28,6 +28,10 @@ extension PowerPC750 {
     @inline(__always)
     func load(_ ea: UInt32, _ width: Int) throws -> UInt32 {
         if width > 1 && (ea & 0xFFF) > UInt32(0x1000 - width) {
+            // With translation off, a page boundary does not split plain RAM.
+            if msr & Self.msrDR == 0, UInt64(ea) + UInt64(width) <= UInt64(bus.ramSize) {
+                return MemoryBus.load(bus.ramPointer + Int(ea), width)
+            }
             var value: UInt32 = 0
             for k in 0..<width { value = value << 8 | (try bus.read(translate(ea &+ UInt32(k), kind: .read), width: 1)) }
             return value

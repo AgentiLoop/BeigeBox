@@ -34,6 +34,10 @@ The screenshots below were taken from the live BeigeBox window. The repository h
 ![Mac OS X Server 1.2 Workspace Manager](Docs/screenshots/server12-workspace.png)
 ![Mac OS X Server 1.2 Blue Box running Mac OS](Docs/screenshots/server12-bluebox.png)
 
+## Apple downloads
+
+[Mac OS X (early) manuals and downloads — Apple Support](https://support.apple.com/en-us/docs/mac/pl120)
+
 ## What is emulated
 
 * **CPU**: an original PowerPC 750 interpreter with FPU, MMU (BATs and page tables), exceptions, decrementer and time base (`Sources/BeigeBoxCore/PowerPC750*.swift`). An optional **PowerPC → ARM64 JIT** is described below.

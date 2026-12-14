@@ -168,7 +168,8 @@ public final class MetalScanout: @unchecked Sendable {
         if let error = command.error { throw error }
         var pixels = [UInt8](repeating: 0, count: w * h * 4)
         pixels.withUnsafeMutableBytes { bytes in
-            texture.getBytes(bytes.baseAddress!, bytesPerRow: w * 4,
+            guard let base = bytes.baseAddress else { return }
+            texture.getBytes(base, bytesPerRow: w * 4,
                              from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
         }
         return (w, h, pixels)

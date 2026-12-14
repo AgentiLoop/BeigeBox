@@ -264,14 +264,7 @@ extension ATIRage {
             }
         }
         let color = op.foregroundSource == 0 ? op.backgroundColor : op.foregroundColor
-        let rows = lastRow - firstRow + 1
-        if !copying, count * rows >= 65536, let metalRectangles {
-            let y = op.y + firstRow * op.yStep
-            let destination = op.destination + (y * op.destinationPitch + x) * op.bytes
-            if metalRectangles.draw(destination: destination, destinationStride: op.yStep * op.destinationPitch * op.bytes,
-                                    source: nil, sourceStride: 0,
-                                    rowBytes: count, rows: rows, color: color, pixelBytes: op.bytes) { return true }
-        }
+        var pattern = (op.bytes == 2 ? (color & 0xFFFF) * 0x00010001 : color).littleEndian
         for row in firstRow...lastRow {
             let y = op.y + row * op.yStep
             let destination = op.destination + (y * op.destinationPitch + x) * op.bytes
@@ -283,13 +276,7 @@ extension ATIRage {
             } else if op.bytes == 1 {
                 pointer.update(repeating: UInt8(truncatingIfNeeded: color), count: count)
             } else {
-                for offset in stride(from: 0, to: count, by: op.bytes) {
-                    if op.bytes == 2 {
-                        UnsafeMutableRawPointer(pointer + offset).storeBytes(of: UInt16(truncatingIfNeeded: color).littleEndian, as: UInt16.self)
-                    } else {
-                        UnsafeMutableRawPointer(pointer + offset).storeBytes(of: color.littleEndian, as: UInt32.self)
-                    }
-                }
+                memset_pattern4(pointer, &pattern, count)
             }
         }
         return true

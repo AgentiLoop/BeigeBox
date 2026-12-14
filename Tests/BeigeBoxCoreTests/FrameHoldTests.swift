@@ -36,6 +36,34 @@ final class FrameHoldTests: XCTestCase {
         XCTAssertTrue(presentation.due(at: 1.2, wrote: false, settled: false))
     }
 
+    func testPendingPictureCanBeCapturedBeforePacingSleepEnds() throws {
+        var presentation = FramePresentation(interval: 1)
+        var pacing = HostClockPacing(hostTime: 0)
+        XCTAssertTrue(presentation.due(at: 0, wrote: false, settled: true))
+        XCTAssertFalse(presentation.due(at: 0.9, wrote: true, settled: false))
+        let wait = pacing.wait(cycles: 2, rate: 1, started: 0, now: 0.9)
+        let delay = try XCTUnwrap(presentation.pendingDelay(at: 0.9))
+        XCTAssertEqual(delay, 0.1, accuracy: 0.000001)
+        XCTAssertLessThan(delay, wait)
+        XCTAssertTrue(presentation.due(at: 0.9 + delay, wrote: true, settled: false))
+        XCTAssertNil(presentation.pendingDelay(at: 1))
+        XCTAssertEqual(wait - delay, 1, accuracy: 0.000001)
+        XCTAssertEqual(pacing.wait(cycles: 1, rate: 1, started: 2, now: 2), 1)
+    }
+
+    func testPendingDeadlineHandlesInitialHoldOverdueAndReset() throws {
+        var presentation = FramePresentation(interval: 1)
+        XCTAssertNil(presentation.pendingDelay(at: 0))
+        XCTAssertFalse(presentation.due(at: 0.25, wrote: true, settled: false))
+        XCTAssertEqual(try XCTUnwrap(presentation.pendingDelay(at: 0.5)), 0.75)
+        XCTAssertEqual(presentation.pendingDelay(at: 2), 0)
+        XCTAssertTrue(presentation.due(at: 2, wrote: true, settled: false))
+        XCTAssertNil(presentation.pendingDelay(at: 2))
+        XCTAssertFalse(presentation.due(at: 2.1, wrote: true, settled: false))
+        presentation.reset()
+        XCTAssertNil(presentation.pendingDelay(at: 2.1))
+    }
+
     /// Runs the guest for `pieces` pieces, writing video memory in those `writes` selects,
     /// and returns the pieces after which a picture was taken.
     private func run(_ hold: inout FrameHold, pieces: Int, from first: Int = 0, writes: (Int) -> Bool) -> [Int] {

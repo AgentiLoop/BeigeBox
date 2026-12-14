@@ -147,6 +147,9 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     /// since; the second take effect at Start.
     private var startedWith: LaunchSettings
     private var changingCD = false
+    private lazy var mediaPatches = MediaPatchesMenu(
+        releaseInput: { [weak self] in self?.view?.releaseInput() },
+        attach: { [weak self] url in self?.changeCD(image: url.path, physical: nil) })
     private var settings: LaunchSettings
     private var toolbarItems: [NSToolbarItem.Identifier: NSToolbarItem] = [:]
     private var statusLabel: NSTextField?
@@ -615,6 +618,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
                                                          item("IDE Channel 0 Master", #selector(setCDBus(_:)), value: "0"),
                                                          item("SCSI ID 3 (MESH)", #selector(setCDBus(_:)), value: "scsi")]),
                            .separator()] + usbItems())
+        main.addItem(mediaPatches.makeMenu())
         _ = top("Boot", [item(Self.nextStart, nil),
                          item("Boot as NVRAM Says", #selector(bootDefault)),
                          item("Open Firmware Boot Device…", #selector(chooseBootDevice)),

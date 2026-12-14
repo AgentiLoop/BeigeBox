@@ -26,6 +26,8 @@ exe="$app/Contents/MacOS/BeigeBox"
 cp "$bin" "$exe"
 cp Bundle/Info.plist "$app/Contents/Info.plist"
 cp LICENSE "$app/Contents/Resources/LICENSE"
+mkdir -p "$app/Contents/Resources/patches"
+cp patches/*.json patches/*.zlib patches/README.md "$app/Contents/Resources/patches/"
 
 # Copy every Homebrew library the executable needs (recursively) and point it at the copies.
 typeset -A seen

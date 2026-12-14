@@ -345,7 +345,7 @@ public final class Cuda {
                 data = (index..<(index + 32)).map { $0 < contents.count ? contents[$0] : 0xFF }
             } else if device != 0x8A, args.count > 2 {
                 for (k, byte) in args.dropFirst(2).enumerated() where Int(args[1]) + k < 256 {
-                    i2c[device]![Int(args[1]) + k] = byte
+                    i2c[device]?[Int(args[1]) + k] = byte
                 }
             }
         default: break // Accepted without side effects (rates, IPL, power messages, tickle, etc.).

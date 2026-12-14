@@ -120,14 +120,20 @@ private func processor<Result>(_ raw: UnsafeMutableRawPointer, _ body: (PowerPC7
 }
 private let jitLoadEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> UInt64 = { raw, ea, info in
     processor(raw) { cpu in
-        if info & 7 == 4 { return cpu.jitLoad(ea, info, width: 4) }
-        return cpu.jitLoad(ea, info, width: Int(info & 7))
+        switch info & 7 {
+        case 4: return cpu.jitLoad(ea, info, width: 4)
+        case 2: return cpu.jitLoad(ea, info, width: 2)
+        default: return cpu.jitLoad(ea, info, width: 1)
+        }
     }
 }
 private let jitStoreEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32, UInt32) -> UInt32 = { raw, ea, value, info in
     processor(raw) { cpu in
-        if info & 7 == 4 { return cpu.jitStore(ea, value, info, width: 4) }
-        return cpu.jitStore(ea, value, info, width: Int(info & 7))
+        switch info & 7 {
+        case 4: return cpu.jitStore(ea, value, info, width: 4)
+        case 2: return cpu.jitStore(ea, value, info, width: 2)
+        default: return cpu.jitStore(ea, value, info, width: 1)
+        }
     }
 }
 private let jitExecuteEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> Void = { raw, instruction, pc in

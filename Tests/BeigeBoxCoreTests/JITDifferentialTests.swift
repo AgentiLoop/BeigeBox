@@ -326,6 +326,36 @@ final class JITDifferentialTests: XCTestCase {
         }
     }
 
+    func testFusedImmediateChainsPreserveEverySlice() throws {
+        let programs: [[UInt32]] = [
+            [UInt32](repeating: d(14, 5, 5, 1), count: 19),
+            [d(15, 5, 0, 0xFFFF), d(14, 5, 5, -32768), d(15, 5, 5, 0x8000), d(14, 5, 5, 32767)],
+            [d(14, 5, 6, -1), d(14, 5, 5, 1), d(15, 5, 5, 0x8000), d(15, 5, 5, 0x8000)],
+            [d(14, 0, 5, 7), d(14, 0, 0, 3), d(15, 0, 0, 0x8000), d(14, 5, 0, -1), d(14, 5, 5, 1)],
+            [d(14, 5, 5, 1), d(14, 5, 6, 2), d(14, 5, 5, 3), d(14, 6, 5, 4), d(14, 6, 6, 5)],
+            [d(14, 5, 5, 1), d(14, 5, 5, 2), d(36, 5, 1, 0), d(32, 6, 1, 0),
+             d(15, 6, 6, 0xFFFF), d(14, 6, 6, -1), d(12, 6, 6, 1), d(14, 6, 6, 2)]
+        ]
+        for translated in [false, true] {
+            for (index, program) in programs.enumerated() {
+                for firstSlice in 1...program.count {
+                    let code = program + [0x4800_0000]
+                    let interpreted = try machine(code, seed: 42, translated: translated, compiled: false)
+                    let compiled = try machine(code, seed: 42, translated: translated, compiled: true)
+                    guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+                    for count in [firstSlice, code.count - firstSlice] {
+                        try interpreted.run(count)
+                        try compiled.run(count)
+                        XCTAssertEqual(differences(interpreted, compiled), [],
+                                       "program \(index), slice \(firstSlice), translated \(translated)")
+                    }
+                    XCTAssertEqual(compiled.cpu.jitCounts.instructions, UInt64(code.count))
+                }
+            }
+        }
+    }
+
+
     func testCachedBlocksObserveEveryRewrittenByte() throws {
         for translated in [false, true] {
             for length in 1...16 {

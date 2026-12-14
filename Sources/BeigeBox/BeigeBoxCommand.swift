@@ -1000,6 +1000,11 @@ struct BeigeBoxCommand {
         }
         let breakpoints = Set((ProcessInfo.processInfo.environment["BEIGEBOX_BREAK"] ?? "")
             .split(separator: ",").compactMap { UInt32($0.replacingOccurrences(of: "0x", with: ""), radix: 16) })
+        // BEIGEBOX_WATCH=hexPC,...: log up to 256 exact guest-PC hits without stopping.
+        // Unlike breakpoints, watches use the normal run loop and report callback arguments.
+        let watchpoints = Set((ProcessInfo.processInfo.environment["BEIGEBOX_WATCH"] ?? "")
+            .split(separator: ",").compactMap { UInt32($0.replacingOccurrences(of: "0x", with: ""), radix: 16) })
+        var watchHits = 0
         var recent = [(UInt32, UInt32)](repeating: (0, 0), count: 32)
         var cursor = 0, executed = 0
         let started = Date()
@@ -1012,8 +1017,14 @@ struct BeigeBoxCommand {
             let snapEvery = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SNAP_EVERY"] ?? "0") ?? 0
             // BEIGEBOX_FAST=1: run in 400,000-instruction chunks and call the per-instruction hooks only once
             // per chunk (scripts and snapshots keep working; traces, samples and the ring see one in 400,000).
-            let fast = ProcessInfo.processInfo.environment["BEIGEBOX_FAST"] != nil
+            let fast = ProcessInfo.processInfo.environment["BEIGEBOX_FAST"] != nil && watchpoints.isEmpty
             let body: (PowerPC750) -> Void = { cpu in
+                if watchHits < 256 && watchpoints.contains(cpu.pc) {
+                    watchHits += 1
+                    print("WATCH[\(cpu.retired)] pc=\(hex(cpu.pc)) lr=\(hex(cpu.lr)) " +
+                          (3...10).map { "r\($0)=\(hex(cpu.gpr[$0]))" }.joined(separator: " "))
+                    fflush(stdout)
+                }
                 if snapEvery > 0 && cpu.retired % snapEvery == 0 && cpu.retired > 0 {
                     screenshot(machine, "/tmp/snap-\(cpu.retired / 1_000_000_000)B.png")
                     print("MESH CDBs so far: \(machine.heathrow.mesh.log.count)"); fflush(stdout)
@@ -1071,7 +1082,7 @@ struct BeigeBoxCommand {
                 if cpu.retired >= traceFrom && executed < trace { executed += 1; print("\(hex(cpu.pc)): \(hex((try? cpu.fetchInstruction()) ?? 0))") }
             }
             let instrumented = slow || snapEvery > 0 || diagEvery > 0 || sampleFrom != .max ||
-                ringSize > 0 || exceptionLog != nil || (!script.isEmpty && scriptAt != .max)
+                ringSize > 0 || !watchpoints.isEmpty || exceptionLog != nil || (!script.isEmpty && scriptAt != .max)
             // BEIGEBOX_PACE=<1...60>: after BEIGEBOX_PACE_FROM steps, run the rest of the budget
             // the way the live window does — one frame of guest time per pass, executing
             // 1/<share> of it and letting the rest pass as skipped time — and sleep to a

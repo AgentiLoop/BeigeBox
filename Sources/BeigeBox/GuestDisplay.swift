@@ -613,7 +613,12 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
                            .separator()] + cdItems() + [
                            submenu("CD/DVD Connection (Next Start)", [item("IDE Channel 1 Master", #selector(setCDBus(_:)), value: "1"),
                                                          item("IDE Channel 0 Master", #selector(setCDBus(_:)), value: "0"),
-                                                         item("SCSI ID 3 (MESH)", #selector(setCDBus(_:)), value: "scsi")])])
+                                                         item("SCSI ID 3 (MESH)", #selector(setCDBus(_:)), value: "scsi")]),
+                           .separator(),
+                           item("USB Storage (Applies on Next Start)", nil),
+                           item("USB Disk Image…", #selector(chooseUSBImage)),
+                           submenu("Use USB Stick", [], delegate: true),
+                           item("No USB Storage", #selector(removeUSB))])
         _ = top("Boot", [item(Self.nextStart, nil),
                          item("Boot as NVRAM Says", #selector(bootDefault)),
                          item("Open Firmware Boot Device…", #selector(chooseBootDevice)),
@@ -670,6 +675,14 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             for name in names { menu.addItem(item(name, #selector(setNetwork(_:)), value: name)) }
             return
         }
+        if menu.title == "Use USB Stick" {
+            let sticks = USBPhysicalMedium.availableSticks()
+            if sticks.isEmpty { menu.addItem(item("No USB Stick in This Mac", nil)) }
+            for stick in sticks {
+                menu.addItem(item("\(stick.name) — \(stick.path) (\(stick.size / 1_000_000) MB)", #selector(useUSBStick(_:)), value: stick.path))
+            }
+            return
+        }
         let discs = (try? PhysicalOpticalMedia.availableDiscs()) ?? []
         if discs.isEmpty { menu.addItem(item("No Disc in a Drive of This Mac", nil)) }
         for disc in discs { menu.addItem(item("\(disc.path) (\(disc.size / 1_048_576) MB)", #selector(useDrive(_:)), value: disc.path)) }
@@ -710,6 +723,9 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         case #selector(chooseCD): return !starting && !changingCD
         case #selector(useDrive(_:)): check(value == settings.physicalCD); return !starting && !changingCD
         case #selector(removeDisk): return settings.disk != nil
+        case #selector(chooseUSBImage): check(settings.other["--usb-storage"].map { !$0.hasPrefix("/dev/") } ?? false)
+        case #selector(useUSBStick(_:)): check(value == settings.other["--usb-storage"])
+        case #selector(removeUSB): return settings.other["--usb-storage"] != nil
         case #selector(ejectCD): return !starting && !changingCD && (settings.cdrom != nil || settings.physicalCD != nil)
         case #selector(scaleWindow(_:)):
             check(window.map { abs($0.contentLayoutRect.width - guestSize.width * CGFloat(menuItem.tag) / 100) < 1 } ?? false)
@@ -781,6 +797,22 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         }
     }
     @objc private func removeDisk() { change { $0.disk = nil; $0.other["--new-disk-mib"] = nil } }
+    @objc private func chooseUSBImage() {
+        if let image = choose("Choose a disk image for USB storage (it will be written to)") {
+            change { $0.other["--usb-storage"] = image }
+        }
+    }
+    @objc private func useUSBStick(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        view?.releaseInput()
+        let alert = NSAlert()
+        alert.messageText = "Give \(path) to the guest?"
+        alert.informativeText = "At the next Start its volumes are unmounted from this Mac and the guest reads and writes the whole stick until BeigeBox quits. Anything on it can be lost; back it up first. macOS will ask for an administrator to open it."
+        alert.addButton(withTitle: "Use USB Stick")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { change { $0.other["--usb-storage"] = path } }
+    }
+    @objc private func removeUSB() { change { $0.other["--usb-storage"] = nil } }
     @objc private func chooseCD() {
         if let cd = choose("Choose a CD-ROM image, such as an .iso file (read only)") { changeCD(image: cd, physical: nil) }
     }

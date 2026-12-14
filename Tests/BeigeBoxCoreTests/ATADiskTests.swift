@@ -2,11 +2,7 @@ import XCTest
 @testable import BeigeBoxCore
 
 final class ATADiskTests: XCTestCase {
-    private var url: URL!
-
-    override func setUpWithError() throws {
-        url = FileManager.default.temporaryDirectory.appendingPathComponent("beigebox-\(UUID().uuidString).img")
-    }
+    private let url = FileManager.default.temporaryDirectory.appendingPathComponent("beigebox-\(UUID().uuidString).img")
 
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: url) }
 

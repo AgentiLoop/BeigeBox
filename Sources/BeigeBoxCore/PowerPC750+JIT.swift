@@ -513,9 +513,7 @@ final class JITEngine {
         a.ldr(11, 19, Self.xerOffset)
         a.orrLsr(10, 10, 11, 31)
         a.ldr(11, 19, Self.crOffset)
-        a.movImm(12, ~(UInt32(15) << shift))
-        a.andReg(11, 11, 12)
-        a.orrLsl(11, 11, 10, shift)
+        a.emit(0x3300_0D4B | ((32 - shift) & 31) << 16) // bfm w11, w10, #(-shift mod 32), #3
         a.str(11, 19, Self.crOffset)
     }
 

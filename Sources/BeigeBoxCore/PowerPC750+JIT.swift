@@ -301,7 +301,14 @@ final class JITEngine {
         let count = Int(found.pointee.count)
         guard count > 0 else { return 0 }
         let stored = UnsafeRawPointer(bitPattern: found.pointee.code - UInt(count * 4))!
-        if memcmp(stored, host, count * 4) != 0 {
+        // The first word was checked above; one-word blocks need no second comparison.
+        let unchanged: Bool
+        if count == 1 { unchanged = true }
+        else if count == 2 {
+            unchanged = stored.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
+                == UnsafeRawPointer(host).loadUnaligned(fromByteOffset: 4, as: UInt32.self)
+        } else { unchanged = memcmp(stored, host, count * 4) == 0 }
+        if !unchanged {
             found.pointee.key = 0
             return 0 // rewritten: compile again next time
         }

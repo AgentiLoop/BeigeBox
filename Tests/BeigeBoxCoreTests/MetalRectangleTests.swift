@@ -33,6 +33,46 @@ final class MetalRectangleTests: XCTestCase {
         }
     }
 
+    func testRasterMatchesReferenceForOddSizesAndUnalignedPixels() throws {
+        let video = ATIRage(), gpu = try backend(video)
+        let width = 257, height = 259, pitch = 263
+        for bytes in [1, 2, 4] {
+            for offset in 0..<4 {
+                for direction in [-1, 1] {
+                    let length = offset + pitch * height * bytes + 16
+                    var expected = (0..<length).map { UInt8(truncatingIfNeeded: $0 &* 17 ^ ($0 >> 8)) }
+                    expected.withUnsafeBufferPointer { video.vram.update(from: $0.baseAddress!, count: length) }
+                    var op = ATIRage.Rectangle()
+                    op.width = width; op.height = height; op.destinationPitch = pitch
+                    op.destination = offset; op.bytes = bytes
+                    op.xStep = direction; op.yStep = direction
+                    op.x = direction > 0 ? 0 : width - 1
+                    op.y = direction > 0 ? 0 : height - 1
+                    op.right = width - 1; op.bottom = height - 1
+                    op.foregroundSource = 1; op.backgroundSource = 0
+                    op.foregroundColor = 0x12345678; op.backgroundColor = 0xABCDEF01
+                    op.foregroundMix = 5; op.backgroundMix = 5; op.writeMask = 0xA55AC33C
+                    let pattern: UInt64 = 0xA731895EE1693C87
+                    op.monoPattern = pattern
+                    for y in 0..<height {
+                        for x in 0..<width {
+                            let foreground = (pattern >> ((y & 7) * 8 + 7 - (x & 7))) & 1 != 0
+                            let color = foreground ? op.foregroundColor : op.backgroundColor
+                            for byte in 0..<bytes {
+                                expected[offset + (y * pitch + x) * bytes + byte] ^=
+                                    UInt8(truncatingIfNeeded: (color & op.writeMask) >> (byte * 8))
+                            }
+                        }
+                    }
+                    XCTAssertTrue(gpu.draw(op))
+                    XCTAssertEqual(Array(UnsafeBufferPointer(start: video.vram, count: length)), expected,
+                                   "bytes \(bytes), offset \(offset), direction \(direction)")
+                }
+            }
+        }
+        XCTAssertEqual(gpu.operations, 24)
+    }
+
     func testFillsMatchCPUForEveryPixelWidthAndRowDirection() throws {
         let video = ATIRage(), length = 16384
         let gpu = try backend(video)

@@ -107,6 +107,9 @@ public final class OpenFirmwareClient {
     public static let displayBase: UInt32 = 0x8100_0000
     public static let displayFramebufferBase: UInt32 = displayBase + 0x0080_0000
     public static let displayRegisterBase: UInt32 = 0x8080_0000
+    public static let rage128Base: UInt32 = 0x9000_0000
+    public static let rage128RegisterBase: UInt32 = 0x9400_0000
+    public static let rage128FramebufferBase: UInt32 = rage128Base + UInt32(ATIRage128Pro.vramSize)
     public static let displayWidth = 1024, displayHeight = 768, displayDepth = 32
     private var properties: [UInt32: [String: [UInt8]]] = [:]
     private var propertyAddresses: [UInt32: [String: UInt32]] = [:]
@@ -274,11 +277,33 @@ public final class OpenFirmwareClient {
             20: ["name": text("nvram"), "device_type": text("nvram"),
                  "reg": cell(0x6_0000) + cell(0x2_0000)]
         ]
+        if machine.displayCard == .rage128Pro {
+            let path = "/pci/pci1002,5046@E"
+            packagePaths.removeValue(forKey: "/ATY,mach64_3DUPro")
+            packagePaths[path] = 6
+            properties[19]?["screen"] = text(path)
+            properties[6]?["name"] = text("pci1002,5046")
+            properties[6]?["vendor-id"] = cell(0x1002)
+            properties[6]?["device-id"] = cell(UInt32(ATIRage128Pro.deviceID))
+            properties[6]?["class-code"] = cell(0x038000)
+            properties[6]?["revision-id"] = cell(0)
+            let slot = UInt32(Machine.rage128ProSlot << 11)
+            properties[6]?["reg"] = cell(slot) + cell(0) + cell(0) + cell(0) + cell(0)
+            properties[6]?["assigned-addresses"] = cell(0x8200_0010 | slot) + cell(0)
+                + cell(Self.rage128Base) + cell(0) + cell(ATIRage128Pro.apertureSize)
+                + cell(0x8200_0018 | slot) + cell(0) + cell(Self.rage128RegisterBase)
+                + cell(0) + cell(ATIRage128Pro.registerApertureSize)
+            properties[6]?["address"] = cell(Self.rage128FramebufferBase)
+            properties[6]?["AAPL,address"] = cell(Self.rage128FramebufferBase)
+            properties[6]?.removeValue(forKey: "interrupts")
+            properties[6]?.removeValue(forKey: "AAPL,interrupts")
+        }
         chosenMemory = openDevice("/memory")
         properties[2]?["memory"] = cell(chosenMemory)
         // IEEE 1275-1994 3.5: /chosen's stdout is the console's open instance. It is how
         // an OS finds the display the firmware was using, so it points at /display.
-        properties[2]?["stdout"] = cell(openDevice("/ATY,mach64_3DUPro"))
+        let stdout = openDevice("screen")
+        properties[2]?["stdout"] = cell(stdout)
         // IEEE 1275-1994 3.5: /chosen's mmu is the open instance of the memory-management
         // package. Mac OS X Server 1.2's loader asks for it before it maps anything.
         properties[2]?["mmu"] = cell(openDevice("/mmu"))
@@ -323,11 +348,17 @@ public final class OpenFirmwareClient {
                   UInt64(address) + UInt64(count) * 3 <= UInt64(machine.bus.ramSize) else {
                 throw Forth.Fault(code: -9, description: "invalid display palette")
             }
-            for index in 0..<Int(count) * 3 {
-                machine.video.palette[Int(start) * 3 + index] = UInt8(try machine.cpu.load(address + UInt32(index), 1))
+            if machine.displayCard == .rage128Pro, let card = machine.rage128Pro {
+                let colors = try (0..<Int(count) * 3).map { UInt8(try machine.cpu.load(address + UInt32($0), 1)) }
+                try card.setFirmwarePalette(start: Int(start), colors: colors)
+            } else {
+                for index in 0..<Int(count) * 3 {
+                    machine.video.palette[Int(start) * 3 + index] = UInt8(try machine.cpu.load(address + UInt32(index), 1))
+                }
             }
         }
-        forth.frameBufferAddress = { Self.displayFramebufferBase }
+        let framebuffer = machine.displayCard == .rage128Pro ? Self.rage128FramebufferBase : Self.displayFramebufferBase
+        forth.frameBufferAddress = { framebuffer }
         forth.setPackageProperty = { [unowned self] package, name, bytes in
             guard self.properties[package] != nil else {
                 throw Forth.Fault(code: -9, description: "invalid property package")
@@ -510,10 +541,17 @@ public final class OpenFirmwareClient {
         // The display the firmware leaves running: aperture and register BARs, memory
         // decode, and a CRTC mode matching the /display node's own properties. A real
         // Open Firmware hands its client a display already showing something.
-        try machine.video.write(offset: 0x10, width: 4, value: displayBase.byteSwapped)
-        try machine.video.write(offset: 0x18, width: 4, value: displayRegisterBase.byteSwapped)
-        try machine.video.write(offset: 4, width: 2, value: 0x0200)
-        machine.video.setFirmwareMode(width: displayWidth, height: displayHeight, depth: displayDepth)
+        if machine.displayCard == .rage128Pro, let card = machine.rage128Pro {
+            try card.write(offset: 0x10, width: 4, value: rage128Base.byteSwapped)
+            try card.write(offset: 0x18, width: 4, value: rage128RegisterBase.byteSwapped)
+            try card.write(offset: 4, width: 2, value: 0x0200)
+            try card.setFirmwareMode(width: displayWidth, height: displayHeight, depth: displayDepth)
+        } else {
+            try machine.video.write(offset: 0x10, width: 4, value: displayBase.byteSwapped)
+            try machine.video.write(offset: 0x18, width: 4, value: displayRegisterBase.byteSwapped)
+            try machine.video.write(offset: 4, width: 2, value: 0x0200)
+            machine.video.setFirmwareMode(width: displayWidth, height: displayHeight, depth: displayDepth)
+        }
         let cpu = machine.cpu
         // The mapping Open Firmware leaves behind for its client: BAT0 identity-maps the
         // first 256 MiB of RAM, BAT1 the guarded 0xF0000000 I/O window. The client is still
@@ -558,6 +596,8 @@ public final class OpenFirmwareClient {
     /// so the firmware reads them from the boot medium and picks the driver whose own
     /// code names this display.
     private func attachDisplayDriver(medium: BlockImage, partitions: [ApplePartitionMap.Entry]) {
+        // No verified Rage 128 NDRV is supplied; never attach the onboard driver's code.
+        guard machine.displayCard == .mach64 else { return }
         guard let nameBytes = properties[6]?["name"],
               let name = String(bytes: nameBytes.prefix(while: { $0 != 0 }), encoding: .utf8) else { return }
         for partition in partitions where partition.type == "Apple_Rhapsody_UFS" {
@@ -649,7 +689,7 @@ public final class OpenFirmwareClient {
         guard instances.count < 256, nextInstance < UInt32.max else { return 0 }
         let package: UInt32
         var stream: Stream?
-        if path == "/ATY,mach64_3DUPro" || (!path.hasPrefix("/") && devicePackage(path) == 6) {
+        if devicePackage(path) == 6 {
             package = 6
         } else if path == "/memory" {
             package = 3

@@ -342,6 +342,79 @@ final class JITDifferentialTests: XCTestCase {
 
 
 
+    func testNativeRotateMasksAcrossEveryMaskAndShift() throws {
+        #if arch(arm64)
+        let interpreted = try machine([0, 0, 0], seed: 1, translated: false, compiled: false)
+        let compiled = try machine([0, 0, 0], seed: 1, translated: false, compiled: true)
+        guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+        let fallback: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> Void = { raw, instruction, pc in
+            let cpu = Unmanaged<PowerPC750>.fromOpaque(raw).takeUnretainedValue()
+            cpu.state[48] &+= 1
+            cpu.pc = pc
+            try? cpu.execute(instruction)
+        }
+        let values: [UInt32] = [0, 0xFFFF_FFFF, 0x8000_0000, 0x1234_5678]
+        for op: UInt32 in [20, 21, 23] {
+            for begin: UInt32 in 0..<32 {
+                // Bound generated code so cache exhaustion cannot force an interpreter step.
+                compiled.cpu.disableJIT()
+                guard compiled.cpu.enableJIT() else { return XCTFail("could not re-enable JIT") }
+                UnsafeMutableRawPointer(compiled.cpu.state + JITEngine.helperSlot)
+                    .storeBytes(of: unsafeBitCast(fallback, to: UInt.self), toByteOffset: 16, as: UInt.self)
+                for end: UInt32 in 0..<32 {
+                    for shift: UInt32 in 0..<32 {
+                        // Distinct, r0, destination/source, destination/shift, source/shift, all aliased.
+                        for (source, destination, shiftRegister): (UInt32, UInt32, UInt32) in [
+                            (5, 4, 6), (5, 0, 6), (5, 5, 6), (5, 6, 6), (5, 4, 5), (5, 5, 5)
+                        ] {
+                            for rc: UInt32 in [0, 1] {
+                                let rb = op == 23 ? shiftRegister : shift
+                                let instruction = op << 26 | source << 21 | destination << 16
+                                    | rb << 11 | begin << 6 | end << 1 | rc
+                                for machine in [interpreted, compiled] {
+                                    try machine.bus.write(Self.programAt, value: instruction)
+                                    try machine.bus.write(Self.programAt + 4, value: instruction)
+                                }
+                                for (index, value) in values.enumerated() {
+                                    for count in [1, 2] { // Partial budget and full block; second operation sees aliases.
+                                        for machine in [interpreted, compiled] {
+                                            for r in 0..<32 { machine.cpu.gpr[r] = UInt32(r) }
+                                            machine.cpu.gpr[Int(destination)] = 0xA5A5_5A5A
+                                            machine.cpu.gpr[Int(source)] = value
+                                            if op == 23 {
+                                                machine.cpu.gpr[Int(shiftRegister)] = (value & ~31) | shift
+                                            }
+                                            machine.cpu.cr = 0xA596_3C78
+                                            machine.cpu.xer = index & 1 == 0 ? 0x6000_007F : 0xE000_007F
+                                            machine.cpu.pc = Self.programAt
+                                        }
+                                        let before = compiled.cpu.jitCounts.instructions
+                                        try interpreted.run(count)
+                                        try compiled.run(count)
+                                        let p = interpreted.cpu, q = compiled.cpu
+                                        let same = (0..<32).allSatisfy { p.gpr[$0] == q.gpr[$0] }
+                                            && p.cr == q.cr && p.xer == q.xer && p.pc == q.pc
+                                            && p.retired == q.retired && p.attemptedSteps == q.attemptedSteps
+                                            && p.elapsedCycles == q.elapsedCycles && p.timeBase == q.timeBase
+                                            && q.jitCounts.instructions == before + UInt64(count) && q.state[48] == 0
+                                        if !same {
+                                            return XCTFail("rotate opcode \(hex(instruction)), shift \(shift), value \(hex(value)), slice \(count), compiled \(q.jitCounts.instructions - before), helpers \(q.state[48]): "
+                                                + differences(interpreted, compiled).joined(separator: "; "))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(differences(interpreted, compiled), [])
+        #else
+        throw XCTSkip("no ARM64 compiler on this host")
+        #endif
+    }
+
     func testRegisterForwardingEncodingAndInvalidation() throws {
         #if arch(arm64)
         for source: UInt32 in [0, 8, 21] {

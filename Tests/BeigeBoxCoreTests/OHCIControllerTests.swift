@@ -19,15 +19,17 @@ final class OHCIControllerTests: XCTestCase {
     private let base: UInt32 = 0x8000_0000
     private let hcca: UInt32 = 0x10000, controlED: UInt32 = 0x11000
     private let inED: UInt32 = 0x11010, outED: UInt32 = 0x11020
-    private var bus: MemoryBus!
-    private var hc: OHCIController!
-    private var medium: Medium!
+    private var bus: MemoryBus?
+    private var hc: OHCIController?
+    private var medium = Medium()
     private var interrupts: [Bool] = []
     private var nextTD: UInt32 = 0x12000
 
     override func setUpWithError() throws {
-        bus = try MemoryBus(ramSize: 1 << 20, rom: [UInt8](repeating: 0, count: MemoryBus.romSize))
-        hc = OHCIController(bus: bus, cyclesPerSecond: 1_000_000)
+        let bus = try MemoryBus(ramSize: 1 << 20, rom: [UInt8](repeating: 0, count: MemoryBus.romSize))
+        let hc = OHCIController(bus: bus, cyclesPerSecond: 1_000_000)
+        self.bus = bus
+        self.hc = hc
         hc.onInterrupt = { [unowned self] in interrupts.append($0) }
         medium = Medium()
         hc.connect(USBStorageDevice(storage: try USBMassStorage(medium: medium)), port: 0)
@@ -35,15 +37,20 @@ final class OHCIControllerTests: XCTestCase {
         try hc.write(offset: 0x04, width: 4, value: UInt32(0x0006).byteSwapped)
     }
 
-    private func reg(_ offset: UInt32) throws -> UInt32 { try hc.memoryRead(base + offset, width: 4).byteSwapped }
-    private func set(_ offset: UInt32, _ value: UInt32) throws { try hc.memoryWrite(base + offset, width: 4, value: value.byteSwapped) }
+    private func reg(_ offset: UInt32) throws -> UInt32 { try XCTUnwrap(hc).memoryRead(base + offset, width: 4).byteSwapped }
+    private func set(_ offset: UInt32, _ value: UInt32) throws { try XCTUnwrap(hc).memoryWrite(base + offset, width: 4, value: value.byteSwapped) }
     private func put(_ address: UInt32, _ value: UInt32) {
+        guard let bus else { XCTFail("Missing memory bus"); return }
         bus.writeDMA(address, bytes: ArraySlice((0..<4).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }))
     }
     private func get(_ address: UInt32) -> UInt32 {
-        bus.readDMA(address, count: 4).enumerated().reduce(0) { $0 | UInt32($1.element) << ($1.offset * 8) }
+        guard let bus else { XCTFail("Missing memory bus"); return 0 }
+        return bus.readDMA(address, count: 4).enumerated().reduce(0) { $0 | UInt32($1.element) << ($1.offset * 8) }
     }
-    private func frames(_ count: Int) { hc.tick(1000 * count) }
+    private func frames(_ count: Int) {
+        guard let hc else { XCTFail("Missing host controller"); return }
+        hc.tick(1000 * count)
+    }
 
     /// Reset, run the root hub port reset and go operational with both lists enabled.
     private func start() throws {
@@ -104,6 +111,7 @@ final class OHCIControllerTests: XCTestCase {
 
     @discardableResult
     private func control(address: UInt32, _ setup: [UInt8], input: Int = 0) throws -> [UInt8] {
+        let bus = try XCTUnwrap(bus)
         let first = nextTD
         bus.writeDMA(0x20000, bytes: setup[...])
         var tds = [td(0, toggle: 0, buffer: 0x20000, length: 8)]
@@ -129,6 +137,7 @@ final class OHCIControllerTests: XCTestCase {
     /// One Bulk-Only command: CBW out, data, CSW in. Returns the data read and the CSW.
     private func command(_ cdb: [UInt8], input: Int = 0, output: [UInt8] = [], inBuffer: UInt32 = 0x23000,
                          inEnd: UInt32? = nil) throws -> (data: [UInt8], csw: [UInt8]) {
+        let bus = try XCTUnwrap(bus)
         bus.writeDMA(0x22000, bytes: cbw(cdb, length: UInt32(max(input, output.count)), input: input > 0)[...])
         let outFirst = nextTD
         var outTDs = [td(3, toggle: nil, buffer: 0x22000, length: 31)]
@@ -209,6 +218,7 @@ final class OHCIControllerTests: XCTestCase {
     }
 
     func testUnknownAddressIsDeviceNotRespondingAndHaltsED() throws {
+        let bus = try XCTUnwrap(bus)
         try start()
         let first = nextTD
         bus.writeDMA(0x20000, bytes: [0x80, 6, 0, 1, 0, 0, 18, 0][...])
@@ -233,6 +243,7 @@ final class OHCIControllerTests: XCTestCase {
     }
 
     func testConfigurationIdentityAndBARSizing() throws {
+        let hc = try XCTUnwrap(hc)
         XCTAssertEqual(try hc.read(offset: 0, width: 4).byteSwapped, 0x0035_1033)
         XCTAssertEqual(try hc.read(offset: 8, width: 4).byteSwapped, 0x0C03_1043)
         try hc.write(offset: 0x10, width: 4, value: 0xFFFF_FFFF)

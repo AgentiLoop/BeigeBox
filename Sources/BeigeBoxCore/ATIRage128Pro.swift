@@ -756,6 +756,38 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         }
     }
 
+    /// Host direct-boot setup, not a board ROM or PLL timing implementation.
+    public func setFirmwareMode(width: Int, height: Int, depth: Int) throws {
+        guard width > 0, width <= 2048, width % 8 == 0, height > 0, height <= 2048,
+              [8, 15, 16, 24, 32].contains(depth) else {
+            throw EmulationError.configuration("Rage 128 Pro: unsupported firmware display mode")
+        }
+        let code: UInt32 = depth == 8 ? 2 : depth == 15 ? 3 : depth == 16 ? 4 : depth == 24 ? 5 : 6
+        let bytes = depth == 15 ? 2 : depth / 8
+        guard width * height * bytes <= Self.vramSize else {
+            throw EmulationError.configuration("Rage 128 Pro: firmware display exceeds VRAM")
+        }
+        put(0x50, 0x0300_0000 | code << 8)
+        put(0x54, 0); put(0x58, 0x100)
+        put(0x200, UInt32(width / 8 - 1) << 16)
+        put(0x208, UInt32(height - 1) << 16)
+        put(0x224, 0); put(0x228, 0); put(0x22C, UInt32(width / 8))
+        // The second aperture accepts CPU big-endian pixel words.
+        put(0xE0, (reg(0xE0) & 3) | (bytes == 4 ? 2 : bytes == 2 ? 1 : 0) << 2)
+        for index in 0..<256 {
+            for component in 0..<3 { palette[index * 3 + component] = UInt8(index) }
+        }
+        drawCount &+= 1
+    }
+
+    public func setFirmwarePalette(start: Int, colors: [UInt8]) throws {
+        guard (0...256).contains(start), colors.count % 3 == 0, colors.count / 3 <= 256 - start else {
+            throw EmulationError.configuration("Rage 128 Pro: invalid firmware palette")
+        }
+        palette.replaceSubrange(start * 3..<start * 3 + colors.count, with: colors)
+        drawCount &+= 1
+    }
+
     /// Linear, noninterlaced scanout only. No cursor, tiling, offset-lock timing,
     /// gamma correction, or VGA emulation is represented by this initial state.
     public func displayState() -> DisplayState? {

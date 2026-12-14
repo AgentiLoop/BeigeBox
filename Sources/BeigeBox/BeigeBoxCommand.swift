@@ -549,7 +549,7 @@ struct BeigeBoxCommand {
                     // never ran a timer again (the black screen after its installer's restart).
                     if turbo || started < ioActiveUntil || deepest == 1 || commands == commandsAtStart || diskActive || started < audioActiveUntil || typed || spread > localityLimit || interruptsOff {
                         idleFrames = 0
-                    } else if drew {
+                    } else if drew || !spinning {
                         idleFrames = 0
                     } else {
                         idleFrames = max(idleFrames + 1, spinning ? 61 : 0)
@@ -642,7 +642,7 @@ struct BeigeBoxCommand {
                     }
                     // Recheck activity after execution: a transfer or drawing that started
                     // in a quiet slice must not have its CPU work skipped.
-                    let resting = share > 1 && !diskWorking
+                    let resting = share > 1 && spinning && !diskWorking
                         && ProcessInfo.processInfo.systemUptime >= ioActiveUntil
                         && m.video.drawCount &+ UInt64(m.video.rectangleCount) == work
                         && shared.inputCount == inputs && spread <= localityLimit

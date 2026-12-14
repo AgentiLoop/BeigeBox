@@ -1,0 +1,245 @@
+import XCTest
+@testable import BeigeBoxCore
+
+final class ATIRage128ProTests: XCTestCase {
+    private let framebuffer: UInt32 = 0x8000_0000
+    private let mmio: UInt32 = 0x9000_0000
+    private let io: UInt32 = 0x1000
+
+    private func configured() throws -> ATIRage128Pro {
+        let card = ATIRage128Pro()
+        try card.write(offset: 0x10, width: 4, value: framebuffer.byteSwapped)
+        try card.write(offset: 0x14, width: 4, value: io.byteSwapped)
+        try card.write(offset: 0x18, width: 4, value: mmio.byteSwapped)
+        try card.write(offset: 4, width: 1, value: 3)
+        return card
+    }
+
+    private func set(_ card: ATIRage128Pro, _ offset: UInt32, _ value: UInt32) throws {
+        try card.memoryWrite(mmio + offset, width: 4, value: value.byteSwapped)
+    }
+
+    private func get(_ card: ATIRage128Pro, _ offset: UInt32) throws -> UInt32 {
+        try card.memoryRead(mmio + offset, width: 4).byteSwapped
+    }
+
+    private func mode(_ card: ATIRage128Pro, depth: UInt32 = 6, pitch: UInt32 = 80) throws {
+        try set(card, 0x200, 79 << 16 | 99)
+        try set(card, 0x208, 479 << 16 | 524)
+        try set(card, 0x22C, pitch)
+        try set(card, 0x50, 0x0300_0000 | depth << 8)
+    }
+
+    func testIdentityAndReadOnlyConfigurationLanes() throws {
+        let card = ATIRage128Pro()
+        XCTAssertEqual(try card.read(offset: 0, width: 4), 0x0210_4650)
+        for (lane, byte) in [0x02, 0x10, 0x46, 0x50].enumerated() {
+            XCTAssertEqual(try card.read(offset: UInt32(lane), width: 1), UInt32(byte))
+        }
+        XCTAssertEqual(try card.read(offset: 2, width: 2), 0x4650)
+        XCTAssertEqual(try card.read(offset: 8, width: 4).byteSwapped, 0x0380_0000)
+        try card.write(offset: 0, width: 4, value: .max)
+        try card.write(offset: 8, width: 4, value: .max)
+        XCTAssertEqual(try card.read(offset: 0, width: 4), 0x0210_4650)
+        XCTAssertEqual(try card.read(offset: 8, width: 4).byteSwapped, 0x0380_0000)
+        try card.write(offset: 4, width: 4, value: .max)
+        XCTAssertEqual(card.command, 0x2A7)
+        XCTAssertEqual(try card.read(offset: 4, width: 4).byteSwapped, 0x0280_02A7)
+        try card.write(offset: 5, width: 1, value: 0)
+        XCTAssertEqual(card.command, 0xA7)
+        for offset: UInt32 in [0x30, 0x34, 0x3D, 0x50] {
+            XCTAssertEqual(try card.read(offset: offset, width: 1), 0)
+        }
+    }
+
+    func testBARProbeAssignmentAndDecodeGates() throws {
+        let card = ATIRage128Pro()
+        for (offset, mask): (UInt32, UInt32) in [(0x10, 0xFC00_0008), (0x14, 0xFFFF_FF01), (0x18, 0xFFFF_C000)] {
+            try card.write(offset: offset, width: 4, value: .max)
+            XCTAssertEqual(try card.read(offset: offset, width: 4).byteSwapped, mask)
+        }
+        try card.write(offset: 0x10, width: 4, value: framebuffer.byteSwapped)
+        try card.write(offset: 0x18, width: 4, value: mmio.byteSwapped)
+        try card.write(offset: 0x14, width: 4, value: io.byteSwapped)
+        XCTAssertFalse(card.decodes(framebuffer))
+        XCTAssertThrowsError(try card.memoryRead(framebuffer, width: 1))
+        XCTAssertFalse(card.decodesIO(io))
+        try card.write(offset: 4, width: 1, value: 2)
+        XCTAssertTrue(card.decodes(framebuffer))
+        XCTAssertTrue(card.decodes(framebuffer + 0x03FF_FFFF))
+        XCTAssertFalse(card.decodes(framebuffer + 0x0400_0000))
+        XCTAssertTrue(card.decodes(mmio + 0x3FFF))
+        XCTAssertFalse(card.decodes(mmio + 0x4000))
+        XCTAssertFalse(card.decodesIO(io))
+        try card.write(offset: 4, width: 1, value: 1)
+        XCTAssertFalse(card.decodes(mmio))
+        XCTAssertTrue(card.decodesIO(io + 255))
+        XCTAssertFalse(card.decodesIO(io + 256))
+        try card.write(offset: 0x14, width: 4, value: 0)
+        XCTAssertFalse(card.decodesIO(0))
+        XCTAssertThrowsError(try card.ioWrite(0, width: 1, value: 0))
+    }
+
+    func testRegisterMirrorsIndirectAccessAndConfigurationView() throws {
+        let card = try configured()
+        try set(card, 0x10, 0x1234_5678)
+        XCTAssertEqual(try get(card, 0x2010), 0x1234_5678)
+        try card.memoryWrite(mmio + 0x2011, width: 2, value: 0xAABB)
+        XCTAssertEqual(try get(card, 0x10), 0x12BB_AA78)
+        try card.ioWrite(io, width: 4, value: UInt32(0x200).byteSwapped)
+        try card.ioWrite(io + 4, width: 4, value: UInt32(0x004F_0063).byteSwapped)
+        XCTAssertEqual(try get(card, 0x200), 0x004F_0063)
+        XCTAssertEqual(try card.ioRead(io + 5, width: 2), 0x004F)
+        XCTAssertEqual(try get(card, 0xF00), 0x5046_1002)
+        try set(card, 0x2F10, 0)
+        XCTAssertEqual(card.memoryBase, framebuffer)
+        XCTAssertEqual(try get(card, 0x100), framebuffer)
+        XCTAssertEqual(try get(card, 0x104), framebuffer + 0x0200_0000)
+        XCTAssertEqual(try get(card, 0x108), 0x0200_0000)
+        XCTAssertEqual(try get(card, 0x10C), mmio + 0x2000)
+        XCTAssertEqual(try get(card, 0x110), 0x2000)
+        XCTAssertEqual(try get(card, 0xF8), UInt32(ATIRage128Pro.vramSize))
+        try set(card, 0xF8, .max)
+        XCTAssertEqual(try get(card, 0xF8), 0x03E0_0000)
+    }
+
+    func testLinearFramebufferEndiannessAndFullCapacity() throws {
+        let card = try configured()
+        let second = framebuffer + 0x0200_0000
+        for endian: UInt32 in 0...2 {
+            try set(card, 0xE0, endian << 2)
+            try card.memoryWrite(second + 12, width: 4, value: 0x1122_3344)
+            let expected: [UInt8] = endian == 0 ? [0x11, 0x22, 0x33, 0x44]
+                : endian == 1 ? [0x22, 0x11, 0x44, 0x33] : [0x44, 0x33, 0x22, 0x11]
+            XCTAssertEqual(Array(UnsafeBufferPointer(start: card.vram + 12, count: 4)), expected)
+            XCTAssertEqual(try card.memoryRead(second + 12, width: 4), 0x1122_3344)
+            XCTAssertEqual(try card.memoryRead(framebuffer + 12, width: 4),
+                           expected.reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
+        }
+        try set(card, 0xE0, 0)
+        // There is no mach64 register overlay at the end of the first eight MiB.
+        for offset: UInt32 in [0x7F_FC00, 0xFF_FC00, 0x1FF_FFFC] {
+            try card.memoryWrite(framebuffer + offset, width: 4, value: 0xAABB_CCDD)
+            XCTAssertEqual(try card.memoryRead(second + offset, width: 4), 0xAABB_CCDD)
+        }
+        // Both aperture controls work independently; unaligned pixels retain byte-lane order.
+        try set(card, 0xE0, 2)
+        try card.memoryWrite(framebuffer + 1, width: 2, value: 0x1234)
+        XCTAssertEqual(card.vram[2], 0x12)
+        XCTAssertEqual(card.vram[1], 0x34)
+        XCTAssertEqual(try card.memoryRead(second + 1, width: 2), 0x3412)
+        XCTAssertEqual(card.drawCount, 7)
+    }
+
+    func testCRTCFormatOffsetPitchAndDisplayGuards() throws {
+        let card = try configured()
+        XCTAssertNil(card.displayState())
+        for depth: UInt32 in 2...6 {
+            try mode(card, depth: depth, pitch: 84)
+            try set(card, 0x224, 0x123F)
+            let state = try XCTUnwrap(card.displayState())
+            XCTAssertEqual(state.width, 640)
+            XCTAssertEqual(state.height, 480)
+            XCTAssertEqual(state.depth, Int(depth))
+            XCTAssertEqual(state.start, 0x1238)
+            XCTAssertEqual(state.pitch, 672 * [0, 0, 1, 2, 2, 3, 4][Int(depth)])
+            XCTAssertFalse(state.cursorVisible)
+        }
+        for control: UInt32 in [0, 0x0200_0600, 0x0700_0600, 0x0300_0601, 0x0300_0602, 0x0301_0600, 0x0300_0100] {
+            try set(card, 0x50, control)
+            XCTAssertNil(card.displayState())
+        }
+        try mode(card)
+        try set(card, 0x54, 0x400)
+        XCTAssertNil(card.displayState())
+        try set(card, 0x54, 0)
+        try set(card, 0x228, 0x8000)
+        XCTAssertNil(card.displayState())
+        try set(card, 0x228, 0)
+        try set(card, 0x22C, 79)
+        XCTAssertNil(card.displayState())
+        try set(card, 0x22C, 80)
+        try set(card, 0x224, 0x01FF_FFF8)
+        XCTAssertNil(card.displayState())
+        try set(card, 0x224, 0x8000_0000)
+        XCTAssertNil(card.displayState())
+        try set(card, 0x224, 0)
+        XCTAssertNotNil(card.displayState())
+    }
+
+    func testPaletteReadWriteIndicesAndSixBitAccess() throws {
+        let card = try configured()
+        try mode(card, depth: 2)
+        try set(card, 0x58, 0x100)
+        try set(card, 0xB0, 0x00FF_00FF)
+        try set(card, 0xB4, 0x0012_3456)
+        XCTAssertEqual(try get(card, 0xB0), 0x00FF_0000)
+        XCTAssertEqual(try get(card, 0xB4), 0x0012_3456)
+        XCTAssertEqual(try get(card, 0xB0), 0)
+        XCTAssertEqual(Array(try XCTUnwrap(card.displayState()).palette.suffix(3)), [0x12, 0x34, 0x56])
+        try set(card, 0x58, 0)
+        try set(card, 0xB0, 0x0002_0002)
+        try set(card, 0xB4, 0x003F_2010)
+        XCTAssertEqual(try get(card, 0xB4), 0x003F_2010)
+        let state = try XCTUnwrap(card.displayState())
+        XCTAssertTrue(state.eightBitDAC)
+        XCTAssertEqual(Array(state.palette[6..<9]), [252, 128, 64])
+        XCTAssertThrowsError(try card.memoryRead(mmio + 0xB4, width: 1))
+    }
+
+    func testInvalidTransactionsDoNotMutateOrWrap() throws {
+        let card = try configured()
+        for width in [-1, 0, 3, 8] {
+            XCTAssertThrowsError(try card.write(offset: 0x10, width: width, value: .max))
+            XCTAssertThrowsError(try card.memoryWrite(framebuffer, width: width, value: .max))
+        }
+        for offset: UInt32 in [3, 255, 256, .max] {
+            XCTAssertThrowsError(try card.read(offset: offset, width: 4))
+            XCTAssertThrowsError(try card.write(offset: offset, width: 4, value: .max))
+        }
+        XCTAssertThrowsError(try card.memoryWrite(mmio + 0x11, width: 4, value: .max))
+        XCTAssertEqual(try get(card, 0x10), 0)
+        let end = framebuffer + ATIRage128Pro.apertureSize
+        XCTAssertThrowsError(try card.memoryWrite(end - 1, width: 4, value: .max))
+        XCTAssertThrowsError(try card.memoryRead(end - 1, width: 4))
+        XCTAssertEqual(card.vram[ATIRage128Pro.vramSize - 1], 0)
+        XCTAssertEqual(card.vram[0], 0)
+        XCTAssertEqual(card.drawCount, 0)
+        XCTAssertEqual(card.memoryBase, framebuffer)
+    }
+
+    func testUnsupportedEnginesAndIndirectRecursionStopExplicitly() throws {
+        let card = try configured()
+        for offset: UInt32 in [0x1740, 0x1838, 0x0700, 0x08, 0x34] {
+            XCTAssertThrowsError(try set(card, offset, 1))
+            XCTAssertThrowsError(try get(card, offset))
+        }
+        for config: UInt32 in [3, 12, 16, 0x100] {
+            XCTAssertThrowsError(try set(card, 0xE0, config))
+            XCTAssertEqual(try get(card, 0xE0), 0)
+        }
+        try set(card, 0, 4)
+        XCTAssertThrowsError(try get(card, 4))
+        XCTAssertThrowsError(try set(card, 4, 0))
+        try set(card, 0, 0x8000_0000)
+        XCTAssertThrowsError(try get(card, 4))
+        XCTAssertThrowsError(try set(card, 4, .max))
+        XCTAssertEqual(card.vram[0], 0)
+        XCTAssertEqual(card.drawCount, 0)
+    }
+
+    func testResetKeepsVRAMButClearsConfigurationAndScanout() throws {
+        let card = try configured()
+        try mode(card)
+        try card.memoryWrite(framebuffer, width: 4, value: 0x1234_5678)
+        card.reset()
+        XCTAssertEqual(card.memoryBase, 0)
+        XCTAssertEqual(card.registerBase, 0)
+        XCTAssertEqual(card.ioBase, 0)
+        XCTAssertEqual(card.command, 0x80)
+        XCTAssertFalse(card.decodes(framebuffer))
+        XCTAssertNil(card.displayState())
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: card.vram, count: 4)), [0x12, 0x34, 0x56, 0x78])
+        XCTAssertEqual(card.drawCount, 0)
+    }
+}

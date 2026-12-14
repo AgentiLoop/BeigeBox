@@ -856,7 +856,7 @@ public final class OpenFirmwareClient {
                 guard count == 0 || UInt64(args[2]) + UInt64(count) <= UInt64(machine.bus.ramSize) else {
                     cpu.gpr[3] = .max; return
                 }
-                do { try writeClientBytes(args[2], bytes: Array(bytes.prefix(count))) }
+                do { if count > 0 { try writeClientBytes(args[2], bytes: Array(bytes.prefix(count))) } }
                 catch { cpu.gpr[3] = .max; return }
             }
             results = [UInt32(bytes.count)]

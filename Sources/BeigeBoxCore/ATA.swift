@@ -512,12 +512,16 @@ public final class ATAChannel {
     }
 
     private func sendATAPIChunk() {
-        let chunk = Array(atapiRemaining.prefix(max(2, atapiChunk)))
-        atapiRemaining.removeFirst(chunk.count)
+        let length = min(atapiRemaining.count, max(2, atapiChunk))
+        buffer.removeAll(keepingCapacity: true)
+        buffer.append(contentsOf: atapiRemaining.prefix(length))
+        bufferIndex = 0
+        atapiRemaining.removeFirst(length)
         if atapiRemaining.isEmpty { atapiRemaining = [] }
-        cylinderLow = UInt8(chunk.count & 0xFF); cylinderHigh = UInt8(chunk.count >> 8)
+        cylinderLow = UInt8(length & 0xFF); cylinderHigh = UInt8(length >> 8)
         count = 0x02 // I/O=1, C/D=0: data to host
-        provide(chunk)
+        status[selected] = 0x58
+        raise()
     }
 
     private func check(_ key: UInt8, _ code: UInt8) {

@@ -394,16 +394,15 @@ struct BeigeBoxCommand {
                 let turbo = turboLevel == 2
                 let deepest = max(1, min(60, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE"] ?? "") ?? 48))
                 let localityLimit = max(1, min(64, Int(ProcessInfo.processInfo.environment["BEIGEBOX_IDLE_PAGES"] ?? "") ?? 24))
-                // Hold unfinished redraws until framebuffer writes settle. Bound the wait
-                // for continuous animation, then publish at 100 ms guest-time intervals.
+                // Prefer settled redraws, with a host-time deadline for continuous animation.
                 // BEIGEBOX_HOLD=0 explicitly enables progressive scanout.
-                let holdMilliseconds = max(0, min(5000, Int(ProcessInfo.processInfo.environment["BEIGEBOX_HOLD"] ?? "") ?? 1000))
+                let holdMilliseconds = max(0, min(5000, Int(ProcessInfo.processInfo.environment["BEIGEBOX_HOLD"] ?? "") ?? 17))
                 var redraw = FrameHold(settled: UInt64(frame) / 4, longest: UInt64(holdMilliseconds) * UInt64(m.cuda.instructionsPerSecond) / 1000,
-                                       interval: holdMilliseconds == 0 ? 0 : UInt64(m.cuda.instructionsPerSecond) / 10)
+                                       interval: holdMilliseconds == 0 ? 0 : UInt64(frame))
                 // What the guest had drawn when it was last looked at, when the last picture
                 // was taken (host time), and whether one is owed that was not taken then.
                 var drawn = m.video.drawCount &+ UInt64(m.video.rectangleCount)
-                var pictureAt = 0.0, pictureDue = false
+                var presentation = FramePresentation(), pictureDue = false
                 var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0)
                 var audioFrames = 0, audioActiveUntil = 0.0
                 var diskCommands = UInt64(0), diskActiveUntil = 0.0
@@ -441,7 +440,7 @@ struct BeigeBoxCommand {
                              : "variable speed: active work uncapped, idle guest-time pacing at \(Int(rate)) cycles/sec")
                     + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)")
                     + (turboLevel == 1 ? ", full idle wait, 5-second disk/network boost (BEIGEBOX_TURBO=1)" : "")
-                    + (holdMilliseconds == 0 ? ", drawing shown as it happens" : ", picture taken when the guest stops drawing, or after \(holdMilliseconds) ms"))
+                    + ", display: 60 Hz host-time capture deadlines, settled redraws preferred")
                 while done < budget && !shared.stop {
                     // Pause and Reset from the window's Machine menu and toolbar.
                     if shared.paused {
@@ -538,6 +537,7 @@ struct BeigeBoxCommand {
                                         &+ UInt64(m.heathrow.mesh.cdbCount)
                                     deadline = ProcessInfo.processInfo.systemUptime
                                     redraw.reset()
+                                    presentation.reset()
                                     heldCycles = 0
                                     pictureDue = false
                                     drawn = m.video.drawCount &+ UInt64(m.video.rectangleCount)
@@ -548,15 +548,13 @@ struct BeigeBoxCommand {
                                 }
                                 let to = m.cpu.elapsedCycles
                                 let seen = m.video.drawCount &+ UInt64(m.video.rectangleCount)
-                                let finished = redraw.ran(from: from, to: to, wrote: seen != drawn)
+                                let wroteVideo = seen != drawn
+                                let finished = redraw.ran(from: from, to: to, wrote: wroteVideo)
                                 drawn = seen
                                 if wasHolding || redraw.isHolding { heldCycles += to - from }
-                                pictureDue = pictureDue || finished
+                                pictureDue = pictureDue || wroteVideo || finished
                                 let host = ProcessInfo.processInfo.systemUptime
-                                if !redraw.isDrawing && host >= pictureAt {
-                                    // Use fixed host-time slots, so execution chunk duration
-                                    // does not accumulate into a lower refresh rate.
-                                    pictureAt = (floor(host * 60) + 1) / 60
+                                if presentation.due(at: host, wrote: pictureDue, settled: !redraw.isDrawing) {
                                     shared.publish(m.video.displayState(), drew: pictureDue)
                                     pictureDue = false
                                 }
@@ -629,11 +627,9 @@ struct BeigeBoxCommand {
                             burst = (0, 0, 0, 0, 0, 0, 0, 0, 0)
                         }
                     }
-                    // Between redraws the picture follows the pointer and the colour table. In
-                    // the middle of one the window keeps what it has.
+                    // Publish pointer/palette changes too, using the same host-time gate.
                     let pictureHost = ProcessInfo.processInfo.systemUptime
-                    if !redraw.isDrawing && pictureHost >= pictureAt {
-                        pictureAt = (floor(pictureHost * 60) + 1) / 60
+                    if presentation.due(at: pictureHost, wrote: pictureDue, settled: !redraw.isDrawing) {
                         shared.publish(m.video.displayState(), drew: pictureDue)
                         pictureDue = false
                     }

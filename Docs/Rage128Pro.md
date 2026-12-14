@@ -124,6 +124,36 @@ Implementation: `Sources/BeigeBoxCore/ATIRage128Pro.swift`, particularly
 `textureState`, `textureColor`, and `drawPrimitive`.
 It produces VRAM pixels and `DisplayState`, not a timed display.
 
+### Indexed pixel-clock registers
+
+`CLOCK_CNTL_INDEX` (0x08) and `CLOCK_CNTL_DATA` (0x0C) expose a bounded
+primary pixel-PLL register bank. MMIO, its mirror, I/O and MM_INDEX/MM_DATA
+share this state. Byte, halfword and word transfers preserve little-endian
+register lanes on the big-endian CPU bus. Index bits 0–5 select the register;
+bit 7 enables data writes; bits 8–9 retain the divider selection independently.
+Writes to supported data registers are ignored when write-enable is clear.
+
+Supported indices and accepted masks:
+
+| Index | Register | Accepted bits |
+| --- | --- | --- |
+| 2 | PPLL_CNTL | 0x00030003: reset, sleep, atomic/VGA atomic enable |
+| 3 | PPLL_REF_DIV | 0x000083FF: reference divider and update request |
+| 4–7 | PPLL_DIV_0 through PPLL_DIV_3 | 0x000707FF: feedback/post divider |
+| 8 | VCLK_ECP_CNTL | 0x00000303: source and ECP divider |
+| 9 | HTOTAL_CNTL | Zero only |
+
+Post-divider encoding 5 and VCLK source selections other than 0/3 are rejected.
+Unsupported indices and enabled writes with unsupported bits throw without
+changing the bank. Reset clears the index and bank while preserving VRAM.
+
+This is register programming, not a clock simulation. Writes take effect
+immediately; reference-divider update bit 15 clears synchronously. There is no
+pending/active latch, oscillator frequency, lock delay, raster synchronization,
+or clock-based scanout gating. Reset/sleep/source controls are retained but do
+not change DisplayState. Zero bank reset values are model defaults, not verified
+board power-on values. These policies do not establish native-driver compatibility.
+
 ## Deliberate limitations
 
 This is a PCI-only, non-legacy-VGA model (display class 0380), not a complete
@@ -131,9 +161,10 @@ physical board replica. MEMSIZE starts at the model's fixed allocation; most
 unimplemented register reset values and hardware strap behavior are absent.
 Supported scratch/control registers do not enforce every reserved-bit mask.
 The PCI command bus-master bit can be retained, but no DMA engine executes.
-There are no AGP/PM capabilities, interrupt source, expansion ROM, NDRV, PLL,
+There are no AGP/PM capabilities, interrupt source, expansion ROM, NDRV, timed PLL,
 DDC/EDID transport, VGA ports, hardware cursor, overlay, gamma correction,
-interlace, tiled scanout, or raster timing.
+interlace, tiled scanout, or raster timing. Memory/system and secondary pixel
+PLLs remain unsupported.
 
 Drawing does not support mipmaps, multitexturing, border colors, paletted or
 compressed textures, stencil, fog, dithering, antialiasing, points/lines,
@@ -150,8 +181,8 @@ driver run.
 Remaining hardware and guest-validation work:
 
 1. Implement and validate native-driver setup and a Mac expansion-ROM display
-   path. The host direct-boot framebuffer does not provide PLL, monitor discovery,
-   cursor, interrupts, or a card NDRV.
+   path. The host direct-boot framebuffer does not provide timed PLL behavior,
+   monitor discovery, cursor, interrupts, or a card NDRV.
 2. Extend submission/rendering against traces and references, including tiled
    depth, DMA, mipmaps, and additional texture stages.
 3. Boot and exercise the intended guest before claiming compatibility.
@@ -186,6 +217,13 @@ NetBSD xsrc `r128_reg.h`: operation values 4 and 5 in independent RGB/alpha
 fields. Scaling before nearest rounding and saturation is a model policy;
 hardware-exact arithmetic remains unverified.
 
+The indexed PLL increment uses the NetBSD xsrc copy of X.Org `r128_reg.h`
+(`OUTPLL`, `CLOCK_CNTL_INDEX`, `PPLL_*`, and `VCLK_ECP_CNTL`) and
+`r128_crtc.c` (`R128InitPLLRegisters`, `R128RestorePLLRegisters`, and the
+update polling helpers). These define the accepted fields, reserved post-divider
+selector 5, and the reset/program/update/source-switch sequence. Synchronous
+completion and zero reset defaults are emulator policies, not hardware timing.
+
 These references support register encodings and selected driver patterns, not
 exact sampling precision, hardware rasterization, or Mac-driver compatibility.
 
@@ -195,11 +233,19 @@ https://raw.githubusercontent.com/notaz/mesa/mesa-7.11/src/mesa/drivers/dri/r128
 https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_reg.h
 https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_exa_render.c
 https://raw.githubusercontent.com/notaz/mesa/mesa-7.11/src/mesa/drivers/dri/r128/r128_texstate.c
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_crtc.c
 ```
 
 This is an original Swift implementation, not an imported emulator backend.
 
 ## Verification
+
+`Tests/BeigeBoxCoreTests/Rage128PLLTests.swift` adds six tests for independent
+dividers, write-enable gating, byte/halfword lanes, mirrored MMIO/I/O/indirect
+routing, synchronous update policy, unsupported-state rejection, and reset.
+On December 14, 2026, the focused Rage suites executed 55 tests with zero
+failures. The full `swift test` run executed 640 tests, with 37 skipped and zero
+failures; log: `/tmp/rage128-pll-full-suite.log`.
 
 `Tests/BeigeBoxCoreTests/ATIRage128ProTests.swift` has 39 tests: PCI/aperture/
 scanout, rectangles, untextured triangles, and fifteen texture tests covering

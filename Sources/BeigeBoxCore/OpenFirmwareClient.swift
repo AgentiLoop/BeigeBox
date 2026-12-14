@@ -125,7 +125,10 @@ public final class OpenFirmwareClient {
         // its own reader adds the APM start. Do not offset the firmware stream as well.
         // An empty filename takes DR2's raw-partition path rather than UFS lookup.
         let bootFile = partitions.first(where: { $0.type == "Apple_Rhapsody_UFS" })
-            .map { "/boot-disk:" + String($0.index, radix: 16) + ",mach_kernel" } ?? "/boot-disk,"
+            .map { "/boot-disk:" + String($0.index, radix: 16) + ",mach_kernel" }
+            ?? partitions.first(where: { $0.type == "Apple_HFS" })
+                .map { "/boot-disk:\($0.index),\\mach_kernel" }
+            ?? "/boot-disk,"
         forth = Forth(bootFile: bootFile)
         self.handlerAddress = handlerAddress
         self.stackPointer = stackPointer
@@ -703,7 +706,7 @@ public final class OpenFirmwareClient {
 
     private func readStream(_ handle: UInt32, address: UInt32, count: UInt32) -> UInt32 {
         // Bound each host operation, and validate the full requested guest buffer first.
-        guard let stream = streams[handle], count <= 0x10_0000,
+        guard let stream = streams[handle],
               UInt64(address) + UInt64(count) <= UInt64(machine.bus.ramSize) else {
             log?("boot-disk read rejected handle=\(hex(handle)) address=\(hex(address)) requested=\(count)")
             return .max
@@ -721,7 +724,13 @@ public final class OpenFirmwareClient {
                 bytes = Array(file[Int(stream.position)..<(Int(stream.position) + length)])
             } else {
                 try bootMedium.seek(toOffset: absolute)
-                bytes = Array(try bootMedium.read(upToCount: length) ?? Data())
+                var data = Data()
+                while data.count < length {
+                    let chunk = try bootMedium.read(upToCount: min(0x10_0000, length - data.count)) ?? Data()
+                    if chunk.isEmpty { break }
+                    data.append(chunk)
+                }
+                bytes = Array(data)
             }
             try writeClientBytes(address, bytes: bytes)
             streams[handle]?.position = stream.position + UInt64(bytes.count)

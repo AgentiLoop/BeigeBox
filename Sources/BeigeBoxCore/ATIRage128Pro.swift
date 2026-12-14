@@ -177,7 +177,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     // Synchronous linear 2D engine. Coordinates and pitch are independent of scanout.
     private static let engineRegisters: Set<Int> = [
         0x1404, 0x1408, 0x140C, 0x1410, 0x1414, 0x1418, 0x141C, 0x1420,
-        0x1428, 0x142C, 0x1434, 0x1438, 0x143C, 0x146C, 0x1478, 0x147C,
+        0x1428, 0x142C, 0x1434, 0x1438, 0x143C, 0x146C, 0x1474, 0x1478, 0x147C, 0x1480, 0x1484,
         0x1590, 0x1594, 0x1598, 0x15AC, 0x15B0, 0x15C0, 0x15C4, 0x15C8,
         0x15CC, 0x15D8, 0x15DC, 0x1640, 0x1644, 0x1648, 0x164C, 0x1654,
         0x165C, 0x1660, 0x16C0, 0x16C4, 0x16C8, 0x16CC, 0x16D0,
@@ -299,9 +299,11 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         }
         let usesSource = (rop ^ (rop >> 2)) & 0x33 != 0 || comparison != 0
         let usesBrush = (rop ^ (rop >> 4)) & 15 != 0
+        let monoBrush = brush <= 1 && (usesBrush || brush == 1)
         guard reg(0x16C0) & ~3 == 0, reg(0x1A00) & 0xC0 == 0,
               reg(0x1660) == 0,
-              !usesBrush || brush == 13,
+              !usesBrush || brush == 13 || monoBrush,
+              !monoBrush || reg(0x1474) & ~0x0707 == 0,
               !usesSource || (datatype >> 16 & 3 == 3 && mix >> 8 & 7 == 2) else { throw unsupported(0x146C) }
         let width = Int(reg(0x140C)), height = Int(reg(0x1410))
         if width == 0 || height == 0 { return }
@@ -320,11 +322,22 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             (sourceBase, sourceStride) = try surface(0x15AC, 0x15B0, bytes: bytes, left: sx + left - x,
                 top: sy + top - y, right: sx + right - x, bottom: sy + bottom - y)
         }
-        let mask = reg(0x16CC), pattern = reg(0x147C)
+        let mask = reg(0x16CC), foreground = reg(0x147C), background = reg(0x1478)
+        let brushX = Int(reg(0x1474) & 7), brushY = Int(reg(0x1474) >> 8 & 7)
         for row in 0...(bottom - top) {
             let py = dy > 0 ? top + row : bottom - row
             for column in 0...(right - left) {
                 let px = dx > 0 ? left + column : right - column
+                var pattern = foreground
+                if monoBrush {
+                    // Screen-relative phase does not restart after clipping or reverse traversal.
+                    let bx = (px + brushX) & 7, by = (py + brushY) & 7
+                    let bits = reg(by < 4 ? 0x1480 : 0x1484)
+                    let shift = (by & 3) * 8 + (datatype & 0x4000_0000 != 0 ? bx : 7 - bx)
+                    let foregroundPixel = bits & (1 << shift) != 0
+                    if !foregroundPixel && brush == 1 { continue }
+                    pattern = foregroundPixel ? foreground : background
+                }
                 let address = base + py * stride + px * bytes
                 let d = pixel(address, bytes)
                 let s = usesSource ? pixel(sourceBase + (sy + py - y) * sourceStride + (sx + px - x) * bytes, bytes) : 0

@@ -54,8 +54,12 @@ struct BeigeBoxCommand {
               --list-optical list inserted data CD/DVD media (standalone; no ROM needed)
               --disk PATH  hard-disk image on IDE channel 0 master (writable)
               --disk-unit 0|1  IDE disk unit: 0 master (default), 1 slave; requires --disk
-              --usb-storage PATH  disk image as a USB mass-storage device (writable) on an
-                           OHCI USB card in PCI slot device 13; ADB keyboard/mouse unchanged
+              --usb-storage PATH|/dev/diskN  a disk image, or a USB stick of this Mac (see
+                           --list-usb), as a USB mass-storage device, read/write, on an OHCI
+                           USB card in PCI slot device 13; ADB keyboard/mouse unchanged. A stick
+                           is unmounted and held from macOS until BeigeBox quits; opening it
+                           asks for an administrator. Its contents can be lost: back it up.
+              --list-usb   list USB sticks that can be given to the guest (standalone)
               --boot-device PATH  explicit Open Firmware device/partition/file; no disk changes
               --boot-file TEXT    Open Firmware boot-file (requires --boot-device)
               --boot-command TEXT Open Firmware boot-command, default boot (requires --boot-device)
@@ -130,6 +134,15 @@ struct BeigeBoxCommand {
             let discs = try PhysicalOpticalMedia.availableDiscs()
             if discs.isEmpty { print("No readable data CD/DVD media found. Insert a disc and try again.") }
             for disc in discs { print("\(disc.path)\t\(disc.size / 2048) sectors\tread-only data CD/DVD") }
+            return
+        }
+        if args.contains("--list-usb") {
+            guard args == ["--list-usb"] else {
+                throw EmulationError.configuration("--list-usb is a standalone option")
+            }
+            let sticks = USBPhysicalMedium.availableSticks()
+            if sticks.isEmpty { print("No USB sticks found. Insert one and try again.") }
+            for stick in sticks { print("\(stick.path)\t\(stick.size / 1_000_000) MB\t\(stick.name)") }
             return
         }
         let videoModes = ["--video-test", "--video-self-test", "--video-smoke-test"]
@@ -260,8 +273,12 @@ struct BeigeBoxCommand {
             throw EmulationError.configuration("--new-disk-mib requires --disk PATH")
         }
         if let usbImage = options["--usb-storage"] {
-            let url = URL(fileURLWithPath: (usbImage as NSString).expandingTildeInPath)
-            try machine.attachUSBStorage(USBStorageImage(url: url))
+            if usbImage.hasPrefix("/dev/") {
+                try machine.attachUSBStorage(USBPhysicalMedium(path: usbImage))
+            } else {
+                let url = URL(fileURLWithPath: (usbImage as NSString).expandingTildeInPath)
+                try machine.attachUSBStorage(USBStorageImage(url: url))
+            }
             print("USB: OHCI card in PCI slot \(Machine.usbSlot), port 1: storage \(usbImage)")
         }
         if physicalSCSI, let physicalCD {

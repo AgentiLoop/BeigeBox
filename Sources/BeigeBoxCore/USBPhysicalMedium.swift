@@ -184,14 +184,16 @@ public final class USBPhysicalMedium: USBStorageMedium {
     }
 
     private static let refuseMount: DADiskMountApprovalCallback = { candidate, context in
-        let medium = Unmanaged<USBPhysicalMedium>.fromOpaque(context!).takeUnretainedValue()
+        guard let context else { return nil }
+        let medium = Unmanaged<USBPhysicalMedium>.fromOpaque(context).takeUnretainedValue()
         guard same(candidate, as: medium.disk) else { return nil }
         return Unmanaged.passRetained(DADissenterCreate(kCFAllocatorDefault, DAReturn(truncatingIfNeeded: kDAReturnExclusiveAccess),
                                                         "In use by BeigeBox" as CFString))
     }
 
     private static let disappeared: DADiskDisappearedCallback = { candidate, context in
-        let medium = Unmanaged<USBPhysicalMedium>.fromOpaque(context!).takeUnretainedValue()
+        guard let context else { return }
+        let medium = Unmanaged<USBPhysicalMedium>.fromOpaque(context).takeUnretainedValue()
         guard let a = DADiskGetBSDName(candidate), let b = DADiskGetBSDName(medium.disk), strcmp(a, b) == 0 else { return }
         medium.markGone()
     }
@@ -213,7 +215,8 @@ public final class USBPhysicalMedium: USBStorageMedium {
     }
 
     private static func finish(_ context: UnsafeMutableRawPointer?, _ dissenter: DADissenter?) {
-        let outcome = Unmanaged<Outcome>.fromOpaque(context!).takeUnretainedValue()
+        guard let context else { return }
+        let outcome = Unmanaged<Outcome>.fromOpaque(context).takeUnretainedValue()
         if let dissenter {
             let status = DADissenterGetStatus(dissenter)
             let text = DADissenterGetStatusString(dissenter) as String?
@@ -294,7 +297,10 @@ public final class USBPhysicalMedium: USBStorageMedium {
         guard !bytes.isEmpty else { return }
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: max(bytes.count, 1), alignment: 4096)
         defer { buffer.deallocate() }
-        bytes.withUnsafeBytes { buffer.copyMemory(from: $0.baseAddress!, byteCount: bytes.count) }
+        try bytes.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { throw USBStorageError.io }
+            buffer.copyMemory(from: base, byteCount: bytes.count)
+        }
         var done = 0
         while done < bytes.count {
             let n = pwrite(descriptor, buffer + done, bytes.count - done, off_t(offset) + off_t(done))

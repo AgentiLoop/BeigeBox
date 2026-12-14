@@ -5,8 +5,8 @@ import BeigeBoxCore
 /// shift register only). The model host is test scaffolding, not Mac OS.
 final class CudaTests: XCTestCase {
     private struct Timeout: Error { let waitingFor: String }
-    private var via: VIA6522!
-    private var cuda: Cuda!
+    private var via = VIA6522()
+    private lazy var cuda = Cuda(via: via)
 
     override func setUpWithError() throws {
         via = VIA6522()

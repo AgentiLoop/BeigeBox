@@ -530,7 +530,7 @@ final class GuestView: MTKView {
 private extension NSToolbarItem.Identifier {
     static let rom = Self("rom"), disk = Self("disk"), cd = Self("cd"), start = Self("start")
     static let pause = Self("pause"), reset = Self("reset"), status = Self("status"), hint = Self("hint")
-    static let speed = Self("speed"), jit = Self("jit"), display = Self("display")
+    static let speed = Self("speed"), jit = Self("jit"), display = Self("display"), usb = Self("usb")
 }
 
 extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate {
@@ -614,11 +614,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
                            submenu("CD/DVD Connection (Next Start)", [item("IDE Channel 1 Master", #selector(setCDBus(_:)), value: "1"),
                                                          item("IDE Channel 0 Master", #selector(setCDBus(_:)), value: "0"),
                                                          item("SCSI ID 3 (MESH)", #selector(setCDBus(_:)), value: "scsi")]),
-                           .separator(),
-                           item("USB Storage (Applies on Next Start)", nil),
-                           item("USB Disk Image…", #selector(chooseUSBImage)),
-                           submenu("Use USB Stick", [], delegate: true),
-                           item("No USB Storage", #selector(removeUSB))])
+                           .separator()] + usbItems())
         _ = top("Boot", [item(Self.nextStart, nil),
                          item("Boot as NVRAM Says", #selector(bootDefault)),
                          item("Open Firmware Boot Device…", #selector(chooseBootDevice)),
@@ -650,6 +646,13 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
          item("Insert CD-ROM Image…", #selector(chooseCD)),
          submenu("Use CD/DVD Drive", [], delegate: true),
          item("Eject CD/DVD from Guest", #selector(ejectCD))]
+    }
+
+    private func usbItems() -> [NSMenuItem] {
+        [item("USB Storage (Applies on Next Start)", nil),
+         item("USB Disk Image…", #selector(chooseUSBImage)),
+         submenu("Use USB Stick", [], delegate: true),
+         item("No USB Storage", #selector(removeUSB))]
     }
 
     private func speedMenu() -> NSMenuItem {
@@ -1048,7 +1051,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     // MARK: Toolbar
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.start, .pause, .reset, .rom, .disk, .cd, .speed, .jit, .display, .flexibleSpace, .status, .hint]
+        [.start, .pause, .reset, .rom, .disk, .cd, .usb, .speed, .jit, .display, .flexibleSpace, .status, .hint]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -1059,10 +1062,13 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         let made: NSToolbarItem
         switch id {
-        case .cd, .speed, .jit, .display:
+        case .cd, .usb, .speed, .jit, .display:
             let menuItem = NSMenuToolbarItem(itemIdentifier: id)
             let menu = NSMenu()
             switch id {
+            case .usb:
+                usbItems().forEach(menu.addItem)
+                menuItem.toolTip = "USB storage: choose a USB stick or disk image (applies on next Start)"
             case .cd:
                 cdItems().forEach(menu.addItem)
                 menuItem.toolTip = "CD-ROM drive: an image file or a disc in one of this Mac's drives"
@@ -1114,6 +1120,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         toolbarItems[.rom]?.toolTip = settings.rom.map { "ROM: " + URL(fileURLWithPath: $0).lastPathComponent } ?? "The Beige G3 ROM that Start runs"
         toolbarItems[.disk]?.title = name(settings.disk) ?? "Hard Disk…"
         toolbarItems[.cd]?.title = settings.cdName ?? "CD-ROM…"
+        toolbarItems[.usb]?.title = name(settings.other["--usb-storage"]).map { "USB: " + $0 } ?? "USB…"
         toolbarItems[.speed]?.title = "\(settings.cpuSpeed)×"
         toolbarItems[.jit]?.title = settings.jit ? "JIT" : "Interpreter"
         toolbarItems[.display]?.title = ["hd": "HD", "xhd": "XHD"][settings.display] ?? "21\""

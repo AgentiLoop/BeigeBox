@@ -168,8 +168,153 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         }
         return result
     }
+    // Synchronous linear 2D engine. Coordinates and pitch are independent of scanout.
+    private static let engineRegisters: Set<Int> = [
+        0x1404, 0x1408, 0x140C, 0x1410, 0x1414, 0x1418, 0x141C, 0x1420,
+        0x1428, 0x142C, 0x1434, 0x1438, 0x143C, 0x146C, 0x1478, 0x147C,
+        0x1590, 0x1594, 0x1598, 0x15AC, 0x15B0, 0x15C0, 0x15C4, 0x15C8,
+        0x15CC, 0x15D8, 0x15DC, 0x1640, 0x1644, 0x1648, 0x164C, 0x1654,
+        0x165C, 0x1660, 0x16C0, 0x16C4, 0x16C8, 0x16CC, 0x16D0,
+        0x16E0, 0x16E4, 0x16E8, 0x16EC, 0x16F0, 0x16F4
+    ]
+
+    private func reg(_ offset: Int) -> UInt32 { registers[offset / 4] }
+    private func put(_ offset: Int, _ value: UInt32) { registers[offset / 4] = value }
+    private func signed14(_ value: UInt32) -> Int { Int(Int32(bitPattern: value << 18) >> 18) }
+
+    private func engineValue(_ offset: Int) -> UInt32 {
+        switch offset {
+        case 0x1428: return reg(0x15AC) >> 5 | (reg(0x15B0) & 0x3FF) << 21 | (reg(0x15B0) & 0x10000) << 15
+        case 0x142C: return reg(0x1404) >> 5 | (reg(0x1408) & 0x3FF) << 21 | (reg(0x1408) & 0x10000) << 15
+        case 0x1434: return reg(0x1418) << 16 | reg(0x1414)
+        case 0x1438: return reg(0x1420) << 16 | reg(0x141C)
+        case 0x1590: return reg(0x1414) << 16 | reg(0x1418)
+        case 0x1594: return reg(0x141C) << 16 | reg(0x1420)
+        case 0x143C: return reg(0x1410) << 16 | reg(0x140C)
+        case 0x1598: return reg(0x140C) << 16 | reg(0x1410)
+        case 0x16EC: return reg(0x1648) << 16 | reg(0x1640)
+        case 0x16F0: return reg(0x164C) << 16 | reg(0x1644)
+        case 0x16F4: return reg(0x165C) << 16 | reg(0x1654)
+        case 0x16D0: return (reg(0x16C0) & 1) << 31 | (reg(0x16C0) & 2) << 14 | (reg(0x16C0) & 4)
+        default: return reg(offset)
+        }
+    }
+
+    private func engineWrite(_ offset: Int, _ value: UInt32) throws {
+        switch offset {
+        case 0x1404, 0x15AC, 0x16E0: put(offset, value & 0x03FF_FFF0)
+        case 0x1428, 0x142C:
+            let dst = offset == 0x142C
+            put(dst ? 0x1404 : 0x15AC, (value & 0x1FFFFF) << 5)
+            put(dst ? 0x1408 : 0x15B0, (value >> 21 & 0x3FF) | (value >> 15 & 0x10000))
+        case 0x1434, 0x1438, 0x1590, 0x1594:
+            let dst = offset == 0x1438 || offset == 0x1594
+            let xy = offset == 0x1590 || offset == 0x1594
+            put(dst ? 0x141C : 0x1414, (xy ? value >> 16 : value) & 0x3FFF)
+            put(dst ? 0x1420 : 0x1418, (xy ? value : value >> 16) & 0x3FFF)
+        case 0x16EC, 0x16F0, 0x16F4:
+            let x = offset == 0x16EC ? 0x1640 : offset == 0x16F0 ? 0x1644 : 0x1654
+            put(x, value & 0x3FFF); put(x + 8, value >> 16 & 0x3FFF)
+        case 0x16D0: put(0x16C0, (reg(0x16C0) & ~7) | value >> 31 | (value >> 14 & 2) | (value & 4))
+        case 0x146C:
+            put(offset, value)
+            if value & 1 == 0 { put(0x15AC, reg(0x16E0)); put(0x15B0, reg(0x16E4)) }
+            if value & 2 == 0 { put(0x1404, reg(0x16E0)); put(0x1408, reg(0x16E4)) }
+            if value & 4 == 0 { try engineWrite(0x16F4, reg(0x16E8)) }
+            if value & 8 == 0 { try engineWrite(0x16EC, 0); try engineWrite(0x16F0, reg(0x16E8)) }
+            put(0x16C4, (value >> 8 & 15) | (value & 0xF0) << 4 | (value & 0x3000) << 4 | (value & 0x4000) << 16)
+            put(0x16C8, (value & 0xFF0000) | (value >> 16 & 0x700))
+            put(0x16C0, 3)
+            if value & 0x08000000 == 0 { put(0x1A00, reg(0x1A00) & ~0xC0); put(0x1C9C, reg(0x1C9C) & ~9) }
+            if value & 0x10000000 != 0 { put(0x15C0, 0) }
+            if value & 0x20000000 != 0 { put(0x1660, 0) }
+            if value & 0x40000000 != 0 { put(0x16CC, .max); put(0x15CC, .max) }
+        case 0x140C, 0x143C, 0x1598:
+            let oldWidth = reg(0x140C), oldHeight = reg(0x1410)
+            put(0x140C, (offset == 0x1598 ? value >> 16 : value) & 0x3FFF)
+            if offset != 0x140C { put(0x1410, (offset == 0x1598 ? value : value >> 16) & 0x3FFF) }
+            do { try drawRectangle() } catch {
+                put(0x140C, oldWidth); put(0x1410, oldHeight); throw error
+            }
+        default: put(offset, value)
+        }
+    }
+
+    private func pixelBytes() throws -> Int {
+        switch reg(0x16C4) & 15 {
+        case 2: return 1
+        case 3, 4: return 2
+        case 6: return 4
+        default: throw unsupported(0x16C4)
+        }
+    }
+
+    private func pixel(_ address: Int, _ bytes: Int) -> UInt32 {
+        var value: UInt32 = 0
+        for lane in 0..<bytes { value |= UInt32(vram[address + lane]) << (lane * 8) }
+        return value
+    }
+
+    private func pixel(_ address: Int, _ bytes: Int, _ value: UInt32) {
+        for lane in 0..<bytes { vram[address + lane] = UInt8(truncatingIfNeeded: value >> (lane * 8)) }
+    }
+
+    private func surface(_ offset: Int, _ pitch: Int, bytes: Int, left: Int, top: Int, right: Int, bottom: Int) throws -> (Int, Int) {
+        let base = Int(reg(offset)), stride = Int(reg(pitch) & 0x3FF) * 8 * bytes
+        guard reg(pitch) & ~0x3FF == 0, stride > 0, left >= 0, top >= 0,
+              base < Self.vramSize, base + bottom * stride + (right + 1) * bytes <= Self.vramSize else {
+            throw EmulationError.configuration("Rage 128 Pro: unsupported tiled/AGP or out-of-bounds drawing surface")
+        }
+        return (base, stride)
+    }
+
+    private func drawRectangle() throws {
+        let bytes = try pixelBytes(), datatype = reg(0x16C4), mix = reg(0x16C8)
+        let rop = mix >> 16 & 255, brush = datatype >> 8 & 15
+        let usesSource = (rop ^ (rop >> 2)) & 0x33 != 0
+        let usesBrush = (rop ^ (rop >> 4)) & 15 != 0
+        guard reg(0x16C0) & ~3 == 0, reg(0x1A00) & 0xC0 == 0,
+              reg(0x15C0) == 0, reg(0x1660) == 0,
+              !usesBrush || brush == 13,
+              !usesSource || (datatype >> 16 & 3 == 3 && mix >> 8 & 7 == 2) else { throw unsupported(0x146C) }
+        let width = Int(reg(0x140C)), height = Int(reg(0x1410))
+        if width == 0 || height == 0 { return }
+        let dx = reg(0x16C0) & 1 == 0 ? -1 : 1, dy = reg(0x16C0) & 2 == 0 ? -1 : 1
+        let x = signed14(reg(0x141C)), y = signed14(reg(0x1420))
+        let sx = signed14(reg(0x1414)), sy = signed14(reg(0x1418))
+        let left = max(min(x, x + (width - 1) * dx), signed14(reg(0x1640)))
+        let right = min(max(x, x + (width - 1) * dx), signed14(reg(0x1644)))
+        let top = max(min(y, y + (height - 1) * dy), signed14(reg(0x1648)))
+        let bottom = min(max(y, y + (height - 1) * dy), signed14(reg(0x164C)))
+        guard left <= right, top <= bottom else { return }
+        let (base, stride) = try surface(0x1404, 0x1408, bytes: bytes, left: left, top: top, right: right, bottom: bottom)
+        var sourceBase = 0, sourceStride = 0
+        if usesSource {
+            guard sx + right - x <= signed14(reg(0x1654)), sy + bottom - y <= signed14(reg(0x165C)) else { throw unsupported(0x16F4) }
+            (sourceBase, sourceStride) = try surface(0x15AC, 0x15B0, bytes: bytes, left: sx + left - x,
+                top: sy + top - y, right: sx + right - x, bottom: sy + bottom - y)
+        }
+        let mask = reg(0x16CC), pattern = reg(0x147C)
+        for row in 0...(bottom - top) {
+            let py = dy > 0 ? top + row : bottom - row
+            for column in 0...(right - left) {
+                let px = dx > 0 ? left + column : right - column
+                let address = base + py * stride + px * bytes
+                let d = pixel(address, bytes)
+                let s = usesSource ? pixel(sourceBase + (sy + py - y) * sourceStride + (sx + px - x) * bytes, bytes) : 0
+                var result: UInt32 = 0
+                for bit in 0..<8 where rop & (1 << bit) != 0 {
+                    result |= (bit & 4 != 0 ? pattern : ~pattern) & (bit & 2 != 0 ? s : ~s) & (bit & 1 != 0 ? d : ~d)
+                }
+                pixel(address, bytes, (d & ~mask) | (result & mask))
+            }
+        }
+        drawCount &+= 1
+    }
 
     private func registerWord(_ offset: Int) throws -> UInt32 {
+        if Self.engineRegisters.contains(offset) { return engineValue(offset) }
+        if offset == 0x1740 { return 64 } // All accepted commands complete synchronously.
         if (0xF00..<0x1000).contains(offset) { return configWord(UInt32(offset - 0xF00)) }
         switch offset {
         case 0x00, 0x10, 0x14, 0x18, 0x1C, 0x50, 0x54, 0x58, 0xE0, 0xF8,
@@ -205,6 +350,12 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
 
     private func writeRegister(_ offset: Int, width: Int, value: UInt32, indirect: Bool = false) throws {
         let base = offset & ~3
+        if Self.engineRegisters.contains(base) {
+            guard width == 4 else { throw unsupported(offset) }
+            try engineWrite(base, value.byteSwapped)
+            return
+        }
+        if base == 0x1740 { throw unsupported(base) }
         if base == 4 {
             guard !indirect, registers[0] & 0x8000_0000 == 0 else { throw unsupported(offset) }
             try writeRegister(Int(registers[0] & 0x1FFC) + (offset & 3), width: width, value: value, indirect: true)

@@ -110,9 +110,52 @@ public final class PhysicalOpticalMedia: OpticalMedia {
 
     public var isPresent: Bool { Self.present(registryID) }
 
+    private var readCache = ReadCache()
+
     public func readBytes(_ offset: UInt64, count: Int) throws -> [UInt8] {
-        guard isPresent else { throw OpticalMediaError.notReady }
-        return try Self.readData(descriptor: descriptor, size: size, offset: offset, count: count, deviceBlock: deviceBlock)
+        try readCache.read(size: size, offset: offset, count: count, present: isPresent) { offset, count in
+            try Self.readData(descriptor: descriptor, size: size, offset: offset, count: count, deviceBlock: deviceBlock)
+        }
+    }
+
+    /// Emulation-thread-only, bounded FIFO of successful sector reads. No speculative I/O:
+    /// cache misses read only the sectors the guest actually requested.
+    struct ReadCache {
+        private var entries: [(offset: UInt64, bytes: [UInt8])] = []
+        private var byteCount = 0
+        private let capacity = 4 * 1024 * 1024
+
+        mutating func read(size: UInt64, offset: UInt64, count: Int, present: Bool,
+                           backing: (UInt64, Int) throws -> [UInt8]) throws -> [UInt8] {
+            guard present else {
+                entries.removeAll(); byteCount = 0
+                throw OpticalMediaError.notReady
+            }
+            guard count >= 0, count <= 32 * 1024 * 1024, offset <= size,
+                  UInt64(count) <= size - offset else { throw OpticalMediaError.readFailure }
+            if count == 0 { return [] }
+            let start = offset / 2048 * 2048
+            let skip = Int(offset - start)
+            let length = (skip + count + 2047) / 2048 * 2048
+            guard UInt64(length) <= size - start else { throw OpticalMediaError.readFailure }
+            for entry in entries.reversed() where offset >= entry.offset {
+                let relative = offset - entry.offset
+                if relative <= UInt64(entry.bytes.count), UInt64(count) <= UInt64(entry.bytes.count) - relative {
+                    return Array(entry.bytes[Int(relative)..<(Int(relative) + count)])
+                }
+            }
+            // Oversized requests keep the original read limit and do not evict useful data.
+            if length > capacity {
+                return try backing(offset, count)
+            }
+            let bytes = try backing(start, length)
+            guard bytes.count == length else { throw OpticalMediaError.readFailure }
+            while entries.count >= 32 || byteCount + length > capacity {
+                byteCount -= entries.removeFirst().bytes.count
+            }
+            entries.append((start, bytes)); byteCount += length
+            return Array(bytes[skip..<(skip + count)])
+        }
     }
 
     /// Align host reads and strip Mode 1 headers/trailers, including for 512-byte guest reads.

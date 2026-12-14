@@ -42,16 +42,31 @@ struct ARM64Assembler {
     // Condition codes.
     static let eq: UInt32 = 0, lo: UInt32 = 3, hi: UInt32 = 8, lt: UInt32 = 11, gt: UInt32 = 12
 
+    private var forwardedStore: (register: UInt32, offset: Int)?
+
     mutating func label() -> Int { labels.append(-1); return labels.count - 1 }
-    mutating func bind(_ label: Int) { labels[label] = code.count }
-    mutating func emit(_ word: UInt32) { code.append(word) }
+    mutating func bind(_ label: Int) { forwardedStore = nil; labels[label] = code.count }
+    mutating func emit(_ word: UInt32) { forwardedStore = nil; code.append(word) }
 
     mutating func movImm(_ rd: UInt32, _ value: UInt32) {
         emit(0x5280_0000 | (value & 0xFFFF) << 5 | rd)
         if value >> 16 != 0 { emit(0x72A0_0000 | (value >> 16) << 5 | rd) }
     }
-    mutating func ldr(_ rt: UInt32, _ base: UInt32, _ offset: Int) { emit(0xB940_0000 | UInt32(offset / 4) << 10 | base << 5 | rt) }
-    mutating func str(_ rt: UInt32, _ base: UInt32, _ offset: Int) { emit(0xB900_0000 | UInt32(offset / 4) << 10 | base << 5 | rt) }
+    mutating func ldr(_ rt: UInt32, _ base: UInt32, _ offset: Int) {
+        // Write-through reuse: memory stays current for every exit and helper.
+        // Any intervening emitted instruction or branch target discards the value.
+        if base == 19, rt != 31, let stored = forwardedStore, stored.offset == offset {
+            movReg(rt, stored.register) // also clear the upper half, as ldr w does
+            return
+        }
+        emit(0xB940_0000 | UInt32(offset / 4) << 10 | base << 5 | rt)
+    }
+    mutating func str(_ rt: UInt32, _ base: UInt32, _ offset: Int) {
+        emit(0xB900_0000 | UInt32(offset / 4) << 10 | base << 5 | rt)
+        if base == 19, rt != 19, rt != 31, offset >= 0, offset < 32 * 4, offset % 4 == 0 {
+            forwardedStore = (rt, offset)
+        }
+    }
     mutating func ldrX(_ rt: UInt32, _ base: UInt32, _ offset: Int) { emit(0xF940_0000 | UInt32(offset / 8) << 10 | base << 5 | rt) }
     mutating func addReg(_ rd: UInt32, _ rn: UInt32, _ rm: UInt32) { emit(0x0B00_0000 | rm << 16 | rn << 5 | rd) }
     mutating func cmpReg(_ rn: UInt32, _ rm: UInt32) { emit(0x6B00_0000 | rm << 16 | rn << 5 | 31) }

@@ -46,7 +46,7 @@ struct BeigeBoxCommand {
     }
 
     /// Every option that takes a value (`--survey` and `--display` take none).
-    nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--verbose-boot", "--nvram", "--usb-storage"]
+    nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--video-card", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--verbose-boot", "--nvram", "--usb-storage"]
 
     static func run() throws {
         if CommandLine.arguments.count == 1, Bundle.main.bundleURL.pathExtension == "app" {
@@ -98,6 +98,11 @@ struct BeigeBoxCommand {
               --nvram PATH  keep the 8 KiB NVRAM (Open Firmware settings, nvramrc) in this file:
                            loaded at the start, written back at a restart, a shutdown and the
                            end of the run (same as BEIGEBOX_NVRAM=PATH, which it overrides)
+              --video-card mach64|rage128p  display card, default mach64.
+                           rage128p: experimental Rage 128 Pro in PCI slot 14, 32 MiB VRAM.
+                           Host direct-boot framebuffer supported; no expansion ROM supplied.
+                           Native OS drivers and Tiger OpenGL/Quartz Extreme are unverified.
+                           --graphics modes apply only to the onboard mach64.
               --graphics direct|standard|mach  drawing mode, default mach.
                            direct: guest software QuickDraw drawing.
                            standard: host-accelerated QuickDraw spans; software fallback.
@@ -206,6 +211,12 @@ struct BeigeBoxCommand {
         guard ["direct", "standard", "mach"].contains(graphics) else {
             throw EmulationError.configuration("--graphics requires direct|standard|mach")
         }
+        guard let videoCard = Machine.DisplayCard(rawValue: options["--video-card"] ?? "mach64") else {
+            throw EmulationError.configuration("--video-card requires mach64|rage128p")
+        }
+        guard videoCard == .mach64 || graphics == "mach" else {
+            throw EmulationError.configuration("--graphics direct|standard requires --video-card mach64")
+        }
         guard let path = options["--rom"] else { throw EmulationError.configuration("--rom PATH is required") }
         let physicalCD = try options["--physical-cdrom"].map { try PhysicalOpticalMedia(path: $0) }
         func number(_ key: String, default fallback: Int, range: ClosedRange<Int>) throws -> Int {
@@ -241,6 +252,8 @@ struct BeigeBoxCommand {
             throw EmulationError.configuration("--cpu-speed requires 1|1.5|2|4.5|8")
         }
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024, instructionsPerTimeBaseTick: perTick)
+        try machine.selectDisplay(videoCard)
+        print("Video card: \(videoCard.rawValue)")
         // Keep firmware settings beside the hard disk by default, so an installer's
         // boot-device and nvramrc survive GUI relaunches and removal of the install CD.
         // An explicit file still overrides the disk-associated NVRAM.
@@ -424,7 +437,7 @@ struct BeigeBoxCommand {
         }
         if live {
             guard let device = MTLCreateSystemDefaultDevice() else { throw EmulationError.configuration("No Metal device available") }
-            if graphics == "mach" {
+            if graphics == "mach", videoCard == .mach64 {
                 print(machine.video.enableMetalDrawing() ? "GPU drawing: Metal fills and copies enabled" : "GPU drawing: unavailable; CPU fallback")
             }
             let shared = GuestFrame()
@@ -466,7 +479,7 @@ struct BeigeBoxCommand {
                                        interval: holdMilliseconds == 0 ? 0 : UInt64(frame))
                 // What the guest had drawn when it was last looked at, when the last picture
                 // was taken (host time), and whether one is owed that was not taken then.
-                var drawn = m.video.drawCount &+ UInt64(m.video.rectangleCount)
+                var drawn = m.displayDrawCount
                 var presentation = FramePresentation(), pictureDue = false
                 var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0)
                 var audioFrames = 0, audioActiveUntil = 0.0
@@ -542,8 +555,9 @@ struct BeigeBoxCommand {
                     networkFrames = packets
                     diskCommands = commands
                     let diskActive = started < diskActiveUntil
-                    let work = m.video.drawCount &+ UInt64(m.video.rectangleCount)
-                    let writesBefore = m.video.drawCount, rectanglesBefore = m.video.rectangleCount
+                    let work = m.displayDrawCount
+                    let writesBefore = m.displayCard == .mach64 ? m.video.drawCount : m.displayDrawCount
+                    let rectanglesBefore = m.video.rectangleCount
                     let drew = work != activity
                     let typed = shared.inputCount != inputs
                     if idleFrames > 0 {
@@ -603,21 +617,21 @@ struct BeigeBoxCommand {
                                     redraw.reset()
                                     presentation.reset()
                                     pictureDue = false
-                                    drawn = m.video.drawCount &+ UInt64(m.video.rectangleCount)
-                                    shared.publish(m.video.displayState(), drew: true)
+                                    drawn = m.displayDrawCount
+                                    shared.publish(m.displayState(), drew: true)
                                     log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far")
                                     keepNVRAM()
                                     continue
                                 }
                                 let to = m.cpu.elapsedCycles
-                                let seen = m.video.drawCount &+ UInt64(m.video.rectangleCount)
+                                let seen = m.displayDrawCount
                                 let wroteVideo = seen != drawn
                                 let finished = redraw.ran(from: from, to: to, wrote: wroteVideo)
                                 drawn = seen
                                 pictureDue = pictureDue || wroteVideo || finished
                                 let host = ProcessInfo.processInfo.systemUptime
                                 if presentation.due(at: host, wrote: pictureDue, settled: !redraw.isDrawing) {
-                                    shared.publish(m.video.displayState(), drew: pictureDue)
+                                    shared.publish(m.displayState(), drew: pictureDue)
                                     pictureDue = false
                                 }
                             }
@@ -630,7 +644,7 @@ struct BeigeBoxCommand {
                         shared.status = "STOP: \(error)\n"
                             + "PC \(hex(m.cpu.pc))  MSR \(hex(m.cpu.msr))\n"
                             + "68k PC \(hex(m.cpu.gpr[24]))  Restarts \(m.resetCount)\n"
-                            + "Guest video: \(m.video.displayState() == nil ? "unavailable" : "enabled")\n"
+                            + "Guest video: \(m.displayState() == nil ? "unavailable" : "enabled")\n"
                             + "IDE commands \(m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal)  SCSI commands \(m.heathrow.mesh.cdbCount)"
                         log("STOP: \(error)\n\(m.diagnostics())\nDIAG \(m.cpu.m68kState)")
                         break
@@ -659,15 +673,16 @@ struct BeigeBoxCommand {
                     // in a quiet slice must not have its CPU work skipped.
                     let resting = share > 1 && spinning && !diskWorking
                         && ProcessInfo.processInfo.systemUptime >= ioActiveUntil
-                        && m.video.drawCount &+ UInt64(m.video.rectangleCount) == work
+                        && m.displayDrawCount == work
                         && shared.inputCount == inputs && spread <= localityLimit
                         && ProcessInfo.processInfo.systemUptime >= audioActiveUntil && !masked
                     if resting { m.idle(frame - instructions) }
                     let elapsedGuest = m.cpu.elapsedCycles - cyclesBefore
                     guestCycles += elapsedGuest
                     let hostPass = ProcessInfo.processInfo.systemUptime - started
-                    let wrote = m.video.drawCount >= writesBefore ? m.video.drawCount - writesBefore : 0
-                    let rectangles = max(0, m.video.rectangleCount - rectanglesBefore)
+                    let writesAfter = m.displayCard == .mach64 ? m.video.drawCount : m.displayDrawCount
+                    let wrote = writesAfter >= writesBefore ? writesAfter - writesBefore : 0
+                    let rectangles = m.displayCard == .mach64 ? max(0, m.video.rectangleCount - rectanglesBefore) : 0
                     if wrote > 0 || rectangles > 0 {
                         if burst.passes == 0 {
                             burst.fromCycles = guestCycles - elapsedGuest; burst.fromHost = started
@@ -692,7 +707,7 @@ struct BeigeBoxCommand {
                     // Publish pointer/palette changes too, using the same host-time gate.
                     let pictureHost = ProcessInfo.processInfo.systemUptime
                     if presentation.due(at: pictureHost, wrote: pictureDue, settled: !redraw.isDrawing) {
-                        shared.publish(m.video.displayState(), drew: pictureDue)
+                        shared.publish(m.displayState(), drew: pictureDue)
                         pictureDue = false
                     }
                     if m.heathrow.sound.framesPlayed != audioFrames {
@@ -724,7 +739,7 @@ struct BeigeBoxCommand {
                                 }
                                 host = ProcessInfo.processInfo.systemUptime
                                 if presentation.due(at: host, wrote: pictureDue, settled: !redraw.isDrawing) {
-                                    shared.publish(m.video.displayState(), drew: pictureDue)
+                                    shared.publish(m.displayState(), drew: pictureDue)
                                     pictureDue = false
                                 }
                             } else {
@@ -746,7 +761,7 @@ struct BeigeBoxCommand {
                     }
 
                     shared.status = "\(m.cpu.retired / 1_000_000)M instructions"
-                    if m.video.displayState() == nil {
+                    if m.displayState() == nil {
                         shared.status += "\nRestarts \(m.resetCount)  PC \(hex(m.cpu.pc))  MSR \(hex(m.cpu.msr))\n"
                             + "68k PC \(hex(m.cpu.gpr[24]))\n"
                             + "IDE commands \(m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal)  SCSI commands \(m.heathrow.mesh.cdbCount)"
@@ -804,7 +819,7 @@ struct BeigeBoxCommand {
             emulation.start()
             let display = try GuestDisplay(device: device, shared: shared, video: machine.video,
                                            settings: LaunchSettings(options: survey ? options.merging(["--survey": "on"]) { a, _ in a } : options,
-                                                                    environment: ProcessInfo.processInfo.environment))
+                                                                    environment: ProcessInfo.processInfo.environment), machine: machine)
             display.input = machine.cuda
             display.run()
             return
@@ -1148,16 +1163,15 @@ struct BeigeBoxCommand {
     /// The line says which drew it, because the two are separate implementations of one
     /// picture (`Tests/BeigeBoxCoreTests/MetalScanoutTests.swift` checks that they agree).
     static func screenshot(_ machine: Machine, _ path: String) {
-        let v = machine.video
-        print("Video PCI: command \(hex(UInt32(v.command))) mem \(hex(v.memoryBase)) io \(hex(v.ioBase)) regs \(hex(v.registerBase)) rom \(hex(v.romBase))")
-        print("Video: enabled \(v.displayEnabled) \(v.displayWidth)x\(v.displayHeight) \(v.bitsPerPixel) bpp")
-        guard let state = v.displayState() else { print("Screenshot: CRTC disabled, nothing written"); return }
+        guard let state = machine.displayState() else { print("Screenshot: CRTC disabled, nothing written"); return }
+        print("Video: \(machine.displayCard.rawValue) \(state.width)x\(state.height) \(state.depth) bpp")
         if scanout == nil, let device = MTLCreateSystemDefaultDevice() {
-            scanout = try? MetalScanout(device: device, video: v)
+            let memory = machine.displayMemory
+            scanout = try? MetalScanout(device: device, vram: memory.pointer, size: memory.size)
         }
         var drawnBy = "GPU"
         var frame = try? scanout?.render(state)
-        if frame == nil { drawnBy = "processor"; frame = v.snapshot() }
+        if frame == nil, machine.displayCard == .mach64 { drawnBy = "processor"; frame = machine.video.snapshot() }
         guard let (w, h, pixels) = frame else { print("Screenshot: nothing drawn"); return }
         var data = pixels
         let ok = data.withUnsafeMutableBytes { raw -> Bool in

@@ -47,9 +47,18 @@ extension PowerPC750 {
     func store(_ ea: UInt32, _ width: Int, _ value: UInt32) throws {
         if width > 1 && (ea & 0xFFF) > UInt32(0x1000 - width) {
             // Translate every byte first so a fault leaves memory unchanged.
-            let addresses = try (0..<width).map { try translate(ea &+ UInt32($0), kind: .write) }
-            for (k, physical) in addresses.enumerated() {
-                try bus.write(physical, width: 1, value: value >> UInt32((width - 1 - k) * 8))
+            let first = try translate(ea, kind: .write)
+            let second = try translate(ea &+ 1, kind: .write)
+            if width == 2 {
+                try bus.write(first, width: 1, value: value >> 8)
+                try bus.write(second, width: 1, value: value)
+            } else {
+                let third = try translate(ea &+ 2, kind: .write)
+                let fourth = try translate(ea &+ 3, kind: .write)
+                try bus.write(first, width: 1, value: value >> 24)
+                try bus.write(second, width: 1, value: value >> 16)
+                try bus.write(third, width: 1, value: value >> 8)
+                try bus.write(fourth, width: 1, value: value)
             }
             return
         }

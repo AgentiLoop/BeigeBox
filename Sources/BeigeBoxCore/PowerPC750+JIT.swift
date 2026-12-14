@@ -716,7 +716,7 @@ final class JITEngine {
                     a.movImm(11, 1)
                     a.andReg(10, 10, 11)
                     a.cmpImm(10, 1) // host carry = guest XER[CA]
-                } else if subtract { a.cmpImm(31, 0) } // carry in = 1
+                } else if subtract { a.cmpReg(31, 31) } // carry in = 1
                 if carryIn || subtract { a.emit(0x3A09_0108) } // adcs w8, w8, w9
                 else { a.emit(0x2B09_0108) } // adds w8, w8, w9
                 if carryOut || overflow {

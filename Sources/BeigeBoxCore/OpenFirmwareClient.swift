@@ -107,7 +107,7 @@ public final class OpenFirmwareClient {
     public static let displayBase: UInt32 = 0x8100_0000
     public static let displayFramebufferBase: UInt32 = displayBase + 0x0080_0000
     public static let displayRegisterBase: UInt32 = 0x8080_0000
-    public static let displayWidth = 640, displayHeight = 480, displayDepth = 32
+    public static let displayWidth = 1024, displayHeight = 768, displayDepth = 32
     private var properties: [UInt32: [String: [UInt8]]] = [:]
     private var propertyAddresses: [UInt32: [String: UInt32]] = [:]
     private var instances: [UInt32: UInt32] = [:]

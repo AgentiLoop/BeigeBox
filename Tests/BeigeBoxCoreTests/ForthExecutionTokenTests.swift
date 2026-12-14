@@ -70,6 +70,15 @@ final class ForthExecutionTokenTests: XCTestCase {
         XCTAssertEqual(allocations, 1)
     }
 
+    func testInterpretedBracketTickMatchesTickAndExecutes() throws {
+        // 97d680e added Apple's interpreted ['] extension for the boot loader.
+        let forth = Forth()
+        let token = try forth.clientInterpret("' dup", arguments: [], results: 1)
+        XCTAssertEqual(try forth.clientInterpret("['] dup", arguments: [], results: 1), token)
+        XCTAssertEqual(try forth.interpret("73 ['] dup execute", results: 2), [73, 73])
+        XCTAssertTrue(forth.stack.isEmpty)
+    }
+
     func testInvalidTokensAndNamesRestoreStacksAndAllowRecovery() throws {
         let forth = Forth()
         _ = try forth.interpret("73 99 >r")
@@ -77,7 +86,7 @@ final class ForthExecutionTokenTests: XCTestCase {
             ("0 execute", -9), ("h# ffffffff execute", -9),
             ("' missing", -13), ("' 123", -13), ("'", -16),
             ("' ( ignored ) dup", -13), ("' \\ ignored\ndup", -13),
-            ("['] dup", -14), ("' throw -7 swap execute", -7)
+            ("['] missing", -13), ("[']", -16), ("' throw -7 swap execute", -7)
         ]
         for (source, code) in failures {
             XCTAssertThrowsError(try forth.interpret(source)) { error in

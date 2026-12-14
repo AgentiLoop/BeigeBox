@@ -134,7 +134,7 @@ final class MetalWindowCopyTests: XCTestCase {
             (0x4B0C00, 0xC00, 4480, 5120)
         ] {
             var expected = (0..<length).map { UInt8(truncatingIfNeeded: $0 &* 17 ^ ($0 >> 8) ^ ($0 >> 16)) }
-            expected.withUnsafeBufferPointer { video.vram.update(from: $0.baseAddress!, count: length) }
+            try expected.withUnsafeBufferPointer { video.vram.update(from: try XCTUnwrap($0.baseAddress), count: length) }
             for row in 0..<800 {
                 let from = source + row * sourceStride, to = destination + row * destinationStride
                 let pixels = Array(expected[from..<(from + 4400)])

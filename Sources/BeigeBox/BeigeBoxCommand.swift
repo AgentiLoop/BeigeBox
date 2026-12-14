@@ -806,6 +806,13 @@ struct BeigeBoxCommand {
             machine.video.trace = { offset, value in
                 guard offset >= 0x100 || offset <= 0x1C else { return }
                 pendingLines += "\(cpu.retired) \(String(offset, radix: 16)) \(String(value, radix: 16)) pc \(hex(cpu.pc))\n"
+                if offset == 0 && machine.video.displayWidth > 2048 {
+                    pendingLines += "GPR \((0..<32).map { hex(cpu.gpr[$0]) }.joined(separator: " "))\n"
+                    for k in -8...8 {
+                        let pc = cpu.pc &+ UInt32(bitPattern: Int32(k * 4))
+                        pendingLines += "CODE \(hex(pc)) \(hex(cpu.peek(pc, width: 4) ?? 0))\n"
+                    }
+                }
                 if offset <= 0x1C || pendingLines.utf8.count > 60_000 { atiLog.write(Data(pendingLines.utf8)); pendingLines = "" }
             }
             flushATILog = { atiLog.write(Data(pendingLines.utf8)); pendingLines = "" }

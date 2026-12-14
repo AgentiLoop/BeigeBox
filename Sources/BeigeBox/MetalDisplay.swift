@@ -69,9 +69,10 @@ final class MetalDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     }
 
     private func upload(_ pixels: [UInt8]) {
-        pixels.withUnsafeBytes {
+        pixels.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
             texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
-                            withBytes: $0.baseAddress!, bytesPerRow: width * 4)
+                            withBytes: base, bytesPerRow: width * 4)
         }
     }
 

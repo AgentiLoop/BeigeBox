@@ -145,7 +145,8 @@ public enum DisplayModePatch {
         let start = max(0, from)
         guard size - start >= bytes.count else { return nil }
         return bytes.withUnsafeBytes { needle in
-            memmem(ram + start, size - start, needle.baseAddress!, bytes.count)
+            guard let base = needle.baseAddress else { return nil }
+            return memmem(ram + start, size - start, base, bytes.count)
                 .map { start + UnsafeRawPointer($0) - UnsafeRawPointer(ram + start) }
         }
     }

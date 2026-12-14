@@ -903,7 +903,7 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try service("child", [1], machine: machine, client: client), 2)
         // Check every root, PCI, mac-io and support-package sibling chain to its end.
         let children: [UInt32: [UInt32]] = [1: [2, 3, 4, 5, 14, 17, 18, 19, 21, 22],
-                                           21: [6, 13], 13: [7, 8, 9, 10, 11, 12, 20], 14: [15, 16]]
+                                           21: [6, 13], 13: [7, 8, 9, 10, 11, 12, 20, 23, 24], 14: [15, 16]]
         for (parent, siblings) in children {
             for (index, handle) in siblings.enumerated() {
                 XCTAssertEqual(try service("parent", [handle], machine: machine, client: client), parent)
@@ -917,7 +917,8 @@ final class DirectBootTests: XCTestCase {
                                ("/mac-io/floppy", 10), ("/mac-io/via-cuda", 11), ("/mac-io/ide", 12),
                                ("/ATY,mach64_3DUPro", 6), ("/mac-io", 13), ("/packages", 14),
                                ("/packages/obp-tftp", 15), ("/packages/mac-parts", 16), ("/options", 17),
-                               ("/mmu", 18), ("/aliases", 19), ("/mac-io/nvram", 20), ("/pci", 21), ("/PowerPC,750", 22)] {
+                               ("/mmu", 18), ("/aliases", 19), ("/mac-io/nvram", 20), ("/pci", 21), ("/PowerPC,750", 22),
+                               ("/mac-io/ata-4", 23), ("/mac-io/ata-3", 24)] {
             for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
                 try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
             }

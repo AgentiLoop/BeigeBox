@@ -220,6 +220,31 @@ final class ATIDisplayTests: XCTestCase {
         XCTAssertEqual(video.vram[0x7F_FC00 + 0x2C4], 0)
     }
 
+    func testInitializedSixteenMiBOffscreenPixelsDoNotChangeRegisters() throws {
+        try programCRTC(width: 1280, height: 960, depthCode: 6)
+        try video.write(offset: 0x18, width: 4, value: UInt32(0x8080_0000).byteSwapped)
+        try set(0xB0, 0x0865_1A7F)
+        let before = video.registers
+        var sizeReads = 0
+        video.memorySizeRead = { sizeReads += 1 }
+        for offset in stride(from: 0x7F_F800, to: 0x80_0000, by: 4) {
+            let pixel: UInt32 = 0xFF58_7FB3
+            try video.memoryWrite(0x8180_0000 + UInt32(offset), width: 4, value: pixel)
+            XCTAssertEqual(try video.memoryRead(0x8180_0000 + UInt32(offset), width: 4), pixel)
+            XCTAssertEqual((0..<4).map { video.vram[offset + $0] }, [0xB3, 0x7F, 0x58, 0xFF])
+        }
+        XCTAssertEqual(video.registers, before)
+        XCTAssertEqual(sizeReads, 0, "offscreen reads must not trigger driver-table RAM scans")
+        let state = try XCTUnwrap(video.displayState())
+        XCTAssertEqual(state.width, 1280)
+        XCTAssertEqual(state.height, 960)
+        // The separate register aperture must remain readable and writable.
+        _ = try video.memoryRead(0x8080_04B0, width: 4)
+        XCTAssertEqual(sizeReads, 1)
+        try video.memoryWrite(0x8080_0400, width: 4, value: UInt32(159 << 16).byteSwapped)
+        XCTAssertEqual(video.registers[0], 159 << 16)
+    }
+
     /// 1600×1200 in millions of colours needs 7.3 MiB and 1920×1080 needs 7.9 MiB: both fit
     /// in the first 8 MiB, the part of the card's 16 MiB that an aperture half addresses.
     func testDeepestModesFitInVideoMemory() throws {

@@ -171,6 +171,66 @@ final class DirectBootTests: XCTestCase {
         XCTAssertNotEqual(try call("set-colors", [2, 255, 0x5000]), 0)
         XCTAssertNotEqual(try call("missing-method", []), 0)
     }
+    func testRage128FirmwareTreeMatchesSelectedPCIFramebuffer() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        try machine.selectDisplay(.rage128Pro)
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let card = try XCTUnwrap(machine.rage128Pro)
+        let state = try XCTUnwrap(machine.displayState())
+        XCTAssertEqual([state.width, state.height, state.pitch], [1024, 768, 4096])
+        XCTAssertNil(machine.video.displayState())
+        XCTAssertEqual(card.memoryBase, OpenFirmwareClient.rage128Base)
+        XCTAssertEqual(card.registerBase, OpenFirmwareClient.rage128RegisterBase)
+        XCTAssertNotEqual(card.command & 2, 0)
+        let base = OpenFirmwareClient.rage128FramebufferBase
+        XCTAssertEqual(try interpret("frame-buffer-adr", returns: 2, machine: machine, client: client), [0, base])
+        for path in ["screen", "/pci/pci1002,5046@E"] {
+            let result = try interpret("\" \(path)\" open-dev ihandle>phandle", returns: 2, machine: machine, client: client)
+            XCTAssertEqual(result, [0, 6])
+        }
+        XCTAssertEqual(try interpret("\" stdout\" 2 get-package-property drop decode-int nip nip ihandle>phandle",
+                                     returns: 2, machine: machine, client: client), [0, 6])
+        XCTAssertEqual(try service("parent", [6], machine: machine, client: client), 21)
+        for (name, value): (String, UInt32) in [("address", base), ("AAPL,address", base),
+                                               ("vendor-id", 0x1002), ("device-id", 0x5046),
+                                               ("class-code", 0x038000), ("width", 1024),
+                                               ("height", 768), ("depth", 32), ("linebytes", 4096)] {
+            XCTAssertEqual(try interpret("\" \(name)\" 6 get-package-property drop decode-int nip nip",
+                                         returns: 2, machine: machine, client: client), [0, value], name)
+        }
+        for name in ["interrupts", "AAPL,interrupts", "driver,AAPL,MacOS,PowerPC"] {
+            XCTAssertEqual(try interpret("\" \(name)\" 6 get-package-property", returns: 2, machine: machine, client: client), [0, .max])
+        }
+        let addresses = try interpret("\" assigned-addresses\" 6 get-package-property", returns: 4, machine: machine, client: client)
+        XCTAssertEqual(Array(addresses.prefix(3)), [0, 0, 40])
+        XCTAssertEqual(try (0..<10).map { try machine.bus.read(addresses[3] + UInt32($0 * 4)) },
+                       [0x82007010, 0, OpenFirmwareClient.rage128Base, 0, ATIRage128Pro.apertureSize,
+                        0x82007018, 0, OpenFirmwareClient.rage128RegisterBase, 0, ATIRage128Pro.registerApertureSize])
+        try machine.bus.write(base, value: 0x0012_3456)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: card.vram, count: 4)), [0x56, 0x34, 0x12, 0])
+        XCTAssertEqual(try machine.bus.read(base), 0x0012_3456)
+        XCTAssertEqual(machine.video.vram[0], 0)
+    }
+
+    func testRage128FirmwarePaletteMethodTargetsSelectedCard() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        try machine.selectDisplay(.rage128Pro)
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let onboard = machine.video.palette
+        try machine.bus.write(0x5000, value: 0x1234_5600)
+        let before = machine.displayDrawCount
+        XCTAssertEqual(try interpret("hex 5000 ff 1 \" set-colors\" \" screen\" open-dev $call-method",
+                                     machine: machine, client: client), [0])
+        XCTAssertEqual(Array(try XCTUnwrap(machine.displayState()).palette.suffix(3)), [0x12, 0x34, 0x56])
+        XCTAssertGreaterThan(machine.displayDrawCount, before)
+        XCTAssertEqual(machine.video.palette, onboard)
+    }
+
+
 
     func testFirmwareTrueColorFramebufferPitchAndByteOrder() throws {
         let (url, _) = try medium()

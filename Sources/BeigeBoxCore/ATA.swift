@@ -67,15 +67,57 @@ public final class BlockImage {
 public final class ATADevice {
     public enum Kind { case disk, cdrom }
     public let kind: Kind
-    public let image: BlockImage
+    public let image: BlockImage?
+    public private(set) var media: (any OpticalMedia)?
+    private var ejected = false
+    private var preventRemoval = false
     var sectorSize: Int { kind == .cdrom ? 2048 : 512 }
-    var sectorCount: UInt64 { image.size / UInt64(sectorSize) }
+    var sectorCount: UInt64 { (kind == .cdrom ? media?.size ?? 0 : image?.size ?? 0) / UInt64(sectorSize) }
+    var mediaPresent: Bool { !ejected && media?.isPresent == true }
     // ATAPI sense data.
     var senseKey: UInt8 = 0, asc: UInt8 = 0
     var mediaChanged = true
     var multipleCount = 16
 
-    public init(kind: Kind, image: BlockImage) { self.kind = kind; self.image = image }
+    public init(kind: Kind, image: BlockImage) {
+        self.kind = kind
+        self.image = kind == .disk ? image : nil
+        media = kind == .cdrom ? image : nil
+    }
+
+    public init(cdrom media: (any OpticalMedia)? = nil) {
+        kind = .cdrom; image = nil; self.media = media
+    }
+
+    /// Replace the disc, not the drive. Call between guest execution slices.
+    public func replaceMedia(_ medium: (any OpticalMedia)?) throws {
+        guard kind == .cdrom else { throw EmulationError.configuration("Not a CD/DVD drive") }
+        guard !preventRemoval || !mediaPresent else {
+            throw EmulationError.configuration("Eject the CD/DVD inside the guest first")
+        }
+        if let medium {
+            guard medium.isPresent, medium.size >= 2048, medium.size % 2048 == 0,
+                  medium.size / 2048 <= UInt64(UInt32.max) else {
+                throw EmulationError.configuration("Invalid or unavailable CD/DVD")
+            }
+        }
+        media = medium; ejected = false; mediaChanged = true
+        senseKey = 0; asc = 0
+    }
+
+    func startStop(_ flags: UInt8) -> Bool {
+        guard flags & 2 != 0 else { return true }
+        if flags & 1 == 0 {
+            guard !preventRemoval else { senseKey = 5; asc = 0x53; return false }
+            ejected = true; mediaChanged = true
+        } else {
+            guard media?.isPresent == true else { senseKey = 2; asc = 0x3A; return false }
+            ejected = false; mediaChanged = true
+        }
+        return true
+    }
+
+    func prevent(_ value: Bool) { preventRemoval = value }
 
     /// The drive's CHS geometry (IDENTIFY words 1, 3 and 6): 16 heads, and the most sectors to
     /// a track, 63 at most, that divide the medium into whole cylinders, so that the geometry
@@ -335,7 +377,7 @@ public final class ATAChannel {
         guard let pending = pendingRead, pending.sectors > 0 else { pendingRead = nil; status[selected] = 0x50; return }
         let n = min(multiple, pending.sectors)
         guard pending.lba + UInt64(n) <= d.sectorCount else { pendingRead = nil; fail(0x10); return }
-        d.image.read(pending.lba * 512, n * 512, into: &buffer)
+        d.image?.read(pending.lba * 512, n * 512, into: &buffer)
         pendingRead = (pending.lba + UInt64(n), pending.sectors - n)
         setLBA(pending.lba + UInt64(n) - 1)
         count = UInt8(truncatingIfNeeded: pending.sectors - n)
@@ -362,7 +404,7 @@ public final class ATAChannel {
         if packetPhase && buffer.count >= 12 { packetPhase = false; packet(Array(buffer.prefix(12))); return }
         if let pending = pendingWrite, buffer.count >= 512, let d = device {
             guard pending.lba < d.sectorCount else { pendingWrite = nil; buffer = []; fail(0x10); return }
-            d.image.write(pending.lba * 512, Array(buffer.prefix(512)))
+            d.image?.write(pending.lba * 512, Array(buffer.prefix(512)))
             buffer.removeAll(keepingCapacity: true)
             pendingWrite = pending.sectors > 1 ? (pending.lba + 1, pending.sectors - 1) : nil
             setLBA(pending.lba)
@@ -429,8 +471,15 @@ public final class ATAChannel {
             d.mediaChanged = false
             check(0x06, 0x28); return // UNIT ATTENTION: medium may have changed
         }
+        if ![0x03, 0x12, 0x1B, 0x1E, 0x46, 0xBD, 0x5A, 0x1A].contains(p[0]) && !d.mediaPresent {
+            check(0x02, 0x3A); return
+        }
         switch p[0] {
-        case 0x00, 0x1B, 0x1E, 0x2B, 0x35, 0x55, 0x15, 0xBB: d.senseKey = 0; atapiComplete()
+        case 0x1B:
+            if d.startStop(p[4]) { d.senseKey = 0; d.asc = 0; atapiComplete() }
+            else { atapiComplete(check: true) }
+        case 0x1E: d.prevent(p[4] & 1 != 0); d.senseKey = 0; d.asc = 0; atapiComplete()
+        case 0x00, 0x2B, 0x35, 0x55, 0x15, 0xBB: d.senseKey = 0; atapiComplete()
         case 0x03:
             var sense = [UInt8](repeating: 0, count: 18)
             sense[0] = 0x70; sense[2] = d.senseKey; sense[7] = 10; sense[12] = d.asc
@@ -450,10 +499,18 @@ public final class ATAChannel {
             let blocks = p[0] == 0x28 ? be16(7) : be32(6)
             if blocks == 0 { atapiComplete(); return }
             guard start + UInt64(blocks) <= d.sectorCount else { check(0x05, 0x21); return }
-            atapiData(d.image.read(start * 2048, blocks * 2048), allocation: blocks * 2048)
+            guard blocks <= 16384 else { check(0x05, 0x24); return }
+            guard let media = d.media else { check(0x02, 0x3A); return }
+            do {
+                let bytes = try media.readBytes(start * 2048, count: blocks * 2048)
+                guard bytes.count == blocks * 2048 else { check(0x03, 0x11); return }
+                atapiData(bytes, allocation: bytes.count)
+            } catch OpticalMediaError.notReady { check(0x02, 0x3A) }
+            catch { check(0x03, 0x11) }
         case 0x43: // READ TOC: formatted, session, or full TOC
             let msf = p[1] & 0x02 != 0
             let format = p[2] & 0x0F == 0 ? p[9] >> 6 : p[2] & 0x0F
+            guard !(msf || format == 2) || d.sectorCount + 150 < 256 * 4500 else { check(0x05, 0x24); return }
             func msfAddress(_ lba: UInt64) -> [UInt8] {
                 let f = lba + 150
                 return [UInt8(f / 4500), UInt8((f / 75) % 60), UInt8(f % 75)]

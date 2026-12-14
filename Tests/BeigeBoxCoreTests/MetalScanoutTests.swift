@@ -276,6 +276,31 @@ final class MetalScanoutTests: XCTestCase {
 
     /// A CRTC that is off has no state to draw: the window, the screenshot and the tests all
     /// stop at the same place rather than showing a stale picture.
+    func testRage128SelectedVRAMRendersEveryFirmwareDepthAndImmutableCapture() throws {
+        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 1 << 20)
+        try machine.selectDisplay(.rage128Pro)
+        let card = try XCTUnwrap(machine.rage128Pro)
+        let memory = machine.displayMemory
+        let renderer = try MetalScanout(device: XCTUnwrap(scanout).device, vram: memory.pointer, size: memory.size)
+        for (depth, bytes): (Int, [UInt8]) in [(8, [7]), (15, [0, 0x7C]), (16, [0, 0xF8]),
+                                             (24, [0, 0, 255]), (32, [0, 0, 255, 0])] {
+            try card.setFirmwareMode(width: 64, height: 64, depth: depth)
+            try card.setFirmwarePalette(start: 7, colors: [255, 0, 0])
+            for pixel in 0..<(64 * 64) {
+                for (index, byte) in bytes.enumerated() { card.vram[pixel * bytes.count + index] = byte }
+            }
+            let state = try XCTUnwrap(machine.displayState())
+            let image = try renderer.render(state)
+            XCTAssertEqual([image.width, image.height], [64, 64])
+            XCTAssertEqual(image.pixels, Array(repeating: [UInt8](arrayLiteral: 0, 0, [15, 16].contains(depth) ? 248 : 255, 255), count: 64 * 64).flatMap { $0 }, "depth \(depth)")
+            XCTAssertTrue(renderer.capture(state))
+            card.vram.update(repeating: 0, count: state.pitch * state.height)
+            XCTAssertEqual(try XCTUnwrap(try renderer.renderCaptured()).pixels, image.pixels)
+            XCTAssertNotEqual(try renderer.render(state).pixels, image.pixels)
+            XCTAssertEqual(machine.video.vram[0], 0)
+        }
+    }
+
     func testDisabledCRTCHasNothingToDraw() throws {
         set(0x1C, 0)
         XCTAssertNil(video.displayState())

@@ -58,8 +58,8 @@ final class Server12BootTests: XCTestCase {
             0x1C4390: "configureThread", 0xC9B4: "vfs_mountroot", 0x77114: "ffs_mountroot"
         ]
         defer {
-            for address in driverEntries.keys.sorted() {
-                print("DRIVER \(driverEntries[address]!) hits=\(driverHits[address, default: 0])")
+            for (address, name) in driverEntries.sorted(by: { $0.key < $1.key }) {
+                print("DRIVER \(name) hits=\(driverHits[address, default: 0])")
             }
         }
         var keyInjected = false

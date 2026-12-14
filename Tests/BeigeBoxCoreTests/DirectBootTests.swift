@@ -178,20 +178,26 @@ final class DirectBootTests: XCTestCase {
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
         let expected = [1: ["#address-cells", "#size-cells", "compatible", "model", "name"],
-                        2: ["bootargs", "machargs", "memory", "name", "stdout"],
+                        2: ["bootargs", "bootpath", "machargs", "memory", "mmu", "name", "stdout"],
                         3: ["device_type", "name", "reg"],
                         4: ["model", "name"], 5: ["device_type", "name"],
-                        6: ["AAPL,address", "address", "depth", "device_type", "height", "linebytes",
-                            "name", "width"],
+                        6: ["AAPL,address", "AAPL,interrupts", "address", "assigned-addresses", "class-code",
+                            "depth", "device-id", "device_type", "height", "interrupts", "linebytes",
+                            "name", "reg", "revision-id", "vendor-id", "width"],
                         7: ["AAPL,address", "device_type", "name"],
                         8: ["AAPL,address", "AAPL,interrupts", "interrupts", "name", "reg"],
                         9: ["AAPL,address", "device_type", "name", "reg"],
                         10: ["AAPL,address", "AAPL,connector", "name", "reg"],
                         11: ["AAPL,address", "AAPL,interrupts", "device_type", "interrupts", "name", "reg"],
                         12: ["AAPL,address", "AAPL,interrupts", "device_type", "interrupts", "name", "reg"],
-                        13: ["#address-cells", "#size-cells", "AAPL,address", "device_type", "name",
-                             "ranges", "reg"]]
-        for handle in 1...13 {
+                        13: ["#address-cells", "#size-cells", "AAPL,address", "assigned-addresses", "device_type", "name", "ranges", "reg"],
+                        14: ["device_type", "name"], 15: ["device_type", "name"], 16: ["device_type", "name"],
+                        17: ["auto-boot?", "boot-device", "boot-file", "default-boot-device", "input-device",
+                             "name", "nvramrc", "output-device", "use-nvramrc?"],
+                        18: ["device_type", "name"], 19: ["cd", "disk", "name", "screen"],
+                        20: ["device_type", "name", "reg"],
+                        21: ["#address-cells", "#size-cells", "bus-range", "compatible", "device_type", "name", "ranges"]]
+        for handle in 1...21 {
             try machine.bus.write(0x4000, value: 0)
             for name in expected[handle]! {
                 XCTAssertEqual(try service("nextprop", [UInt32(handle), 0x4000, 0x4000],
@@ -814,13 +820,16 @@ final class DirectBootTests: XCTestCase {
             let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: mode)
             let reservedSize: UInt32 = mode == .flat ? UInt32(Self.bootSize) : 0x1000
             let firmware = UInt32(machine.bus.ramSize - 0x10_0000)
-            for address in [Self.load, Self.load + reservedSize - 1, firmware, client.stackPointer, client.handlerAddress] {
+            // The 64 MiB fixture reserves a 128 KiB hashed page table below firmware.
+            let pageTable = firmware - 0x2_0000
+            for address in [Self.load, Self.load + reservedSize - 1, pageTable, firmware - 1,
+                            firmware, client.stackPointer, client.handlerAddress] {
                 XCTAssertEqual(try service("claim", [address, 1, 0], machine: machine, client: client), .max)
                 try release(address, 1, machine: machine, client: client, status: .max)
             }
             XCTAssertEqual(try service("claim", [Self.load + reservedSize, 1, 0], machine: machine, client: client), Self.load + reservedSize)
             let aligned = try service("claim", [.max, 17, 3], machine: machine, client: client)
-            XCTAssertEqual(aligned, (firmware - 17) & ~3)
+            XCTAssertEqual(aligned, (pageTable - 17) & ~3)
             XCTAssertEqual(try machine.bus.read(Self.load), 0xFEED_FACE)
         }
     }
@@ -865,20 +874,23 @@ final class DirectBootTests: XCTestCase {
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
         XCTAssertEqual(try service("peer", [0], machine: machine, client: client), 1)
         XCTAssertEqual(try service("child", [1], machine: machine, client: client), 2)
-        // /mac-io (6) is the root's last child and the parent of the mac-io devices (7...12).
-        for handle: UInt32 in 2...13 {
-            let parent: UInt32 = handle <= 6 || handle == 13 ? 1 : 13
-            let last: UInt32 = handle <= 6 ? 13 : 12
-            XCTAssertEqual(try service("parent", [handle], machine: machine, client: client), parent)
-            XCTAssertEqual(try service("child", [handle], machine: machine, client: client), handle == 13 ? 7 : 0)
-            let peer: UInt32 = handle == 6 ? 13 : handle == 13 ? 0 : handle == last ? 0 : handle + 1
-            _ = last
-            XCTAssertEqual(try service("peer", [handle], machine: machine, client: client), peer)
+        // Check every root, PCI, mac-io and support-package sibling chain to its end.
+        let children: [UInt32: [UInt32]] = [1: [2, 3, 4, 5, 14, 17, 18, 19, 21],
+                                           21: [6, 13], 13: [7, 8, 9, 10, 11, 12, 20], 14: [15, 16]]
+        for (parent, siblings) in children {
+            for (index, handle) in siblings.enumerated() {
+                XCTAssertEqual(try service("parent", [handle], machine: machine, client: client), parent)
+                XCTAssertEqual(try service("child", [handle], machine: machine, client: client), children[handle]?.first ?? 0)
+                let peer = index + 1 < siblings.count ? siblings[index + 1] : 0
+                XCTAssertEqual(try service("peer", [handle], machine: machine, client: client), peer)
+            }
         }
         for (path, handle) in [("/", UInt32(1)), ("/chosen", 2), ("/memory", 3), ("/openprom", 4), ("/boot-disk", 5),
                                ("/mac-io/escc", 7), ("/mac-io/mesh", 8), ("/mac-io/davbus", 9),
                                ("/mac-io/floppy", 10), ("/mac-io/via-cuda", 11), ("/mac-io/ide", 12),
-                               ("/ATY,mach64_3DUPro", 6), ("/mac-io", 13)] {
+                               ("/ATY,mach64_3DUPro", 6), ("/mac-io", 13), ("/packages", 14),
+                               ("/packages/obp-tftp", 15), ("/packages/mac-parts", 16), ("/options", 17),
+                               ("/mmu", 18), ("/aliases", 19), ("/mac-io/nvram", 20), ("/pci", 21)] {
             for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
                 try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
             }
@@ -1200,7 +1212,7 @@ final class DirectBootTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
-        for source in ["\" mmu\" 2 get-package-property",
+        for source in ["\" missing-property\" 2 get-package-property",
                        "\" reg\" 99 get-package-property", "\" Reg\" 3 get-package-property"] {
             XCTAssertEqual(try interpret(source, returns: 2, machine: machine, client: client), [0, .max])
         }
@@ -1277,7 +1289,7 @@ final class DirectBootTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
-        for path in ["", "/", "/chosen", "/openprom", "kbd", "/AAPL,ROM", "/AAPL,boot-display", "/memory:arg", "/Memory"] {
+        for path in ["", "/missing", "/packages/missing", "kbd", "/AAPL,ROM", "/AAPL,boot-display", "/memory:arg", "/Memory"] {
             XCTAssertEqual(try interpret("\" \(path)\" open-dev", returns: 2, machine: machine, client: client), [0, 0])
             for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
                 try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
@@ -1290,13 +1302,44 @@ final class DirectBootTests: XCTestCase {
         XCTAssertNil(client.unimplemented["open"])
     }
 
+    func testPlainPackagesOpenAcrossInterfacesWithoutInventingStreams() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        for (path, package): (String, UInt32) in [("/", 1), ("/chosen", 2), ("/openprom", 4),
+                                                ("/packages", 14), ("/packages/obp-tftp", 15),
+                                                ("/packages/mac-parts", 16)] {
+            let first = try interpret("\" \(path)\" open-dev", returns: 2, machine: machine, client: client)[1]
+            XCTAssertNotEqual(first, 0)
+            XCTAssertEqual(try service("instance-to-package", [first], machine: machine, client: client), package)
+            for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
+                try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+            }
+            let second = try service("open", [0x4000], machine: machine, client: client)
+            XCTAssertNotEqual(second, 0)
+            XCTAssertNotEqual(second, first)
+            XCTAssertEqual(try interpret("\(second) ihandle>phandle", returns: 2,
+                                         machine: machine, client: client), [0, package])
+            for handle in [first, second] {
+                try machine.bus.write(0x8000, value: 0xDEAD_BEEF)
+                XCTAssertEqual(try service("read", [handle, 0x8000, 4], machine: machine, client: client), .max)
+                XCTAssertEqual(try service("seek", [handle, 0, 0], machine: machine, client: client), .max)
+                XCTAssertEqual(try machine.bus.read(0x8000), 0xDEAD_BEEF)
+                XCTAssertEqual(try interpret("\(handle) close-dev", machine: machine, client: client), [0])
+                XCTAssertEqual(try service("instance-to-package", [handle], machine: machine, client: client), .max)
+            }
+        }
+    }
+
     func testInstanceCapacityIsBoundedAndCloseReleasesCapacity() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
         var handles = Set<UInt32>()
-        for _ in 0..<254 {
+        // The 256-instance limit includes chosen memory, stdout and MMU.
+        for _ in 0..<253 {
             let handle = try interpret("\" /memory\" open-dev", returns: 2, machine: machine, client: client)[1]
             XCTAssertNotEqual(handle, 0)
             XCTAssertTrue(handles.insert(handle).inserted)
@@ -1330,16 +1373,21 @@ final class DirectBootTests: XCTestCase {
                                      machine: machine, client: client).prefix(3), [0, 0, 8])
     }
 
-    func testDR2ChosenMemoryDiscoveryDoesNotInventMMU() throws {
+    func testDR2ChosenMemoryDiscoveryResolvesLiveMMU() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
         let source = ": GPP$ get-package-property 0= ; : D2NIP decode-int nip nip ; "
             + "\" /chosen\" find-package if dup \" memory\" rot GPP$ if D2NIP swap \" mmu\" rot GPP$ if D2NIP else 0 then else 0 0 then else 0 0 then "
-            + "value mmu# value mem# mem# ihandle>phandle mmu#"
-        XCTAssertEqual(try interpret(source, returns: 3, machine: machine, client: client), [0, 0, 3])
+            + "value mmu# value mem# mem# ihandle>phandle mmu# ihandle>phandle"
+        XCTAssertEqual(try interpret(source, returns: 3, machine: machine, client: client), [0, 18, 3])
         XCTAssertEqual(try interpret("\" claim\" mem# $call-method", machine: machine, client: client), [UInt32(bitPattern: -4)])
+        // Physical and virtual allocations have independent ownership.
+        for instance in ["mem#", "mmu#"] {
+            XCTAssertEqual(try interpret("32768 4096 0 \" claim\" \(instance) $call-method", returns: 2,
+                                         machine: machine, client: client), [0, 0x8000])
+        }
     }
 
     func testForthAndClientShareMemoryOwnership() throws {

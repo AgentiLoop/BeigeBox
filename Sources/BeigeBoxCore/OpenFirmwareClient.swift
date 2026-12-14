@@ -105,6 +105,7 @@ public final class OpenFirmwareClient {
     /// leaves set: Rhapsody's IOOFFramebuffer draws into the frame buffer the firmware
     /// published and does not program the CRTC itself.
     public static let displayBase: UInt32 = 0x8100_0000
+    public static let displayFramebufferBase: UInt32 = displayBase + 0x0080_0000
     public static let displayRegisterBase: UInt32 = 0x8080_0000
     public static let displayWidth = 640, displayHeight = 480, displayDepth = 32
     private var properties: [UInt32: [String: [UInt8]]] = [:]
@@ -222,7 +223,7 @@ public final class OpenFirmwareClient {
                  "assigned-addresses": cell(0x8200_9010) + cell(0) + cell(Self.displayBase) + cell(0) + cell(0x100_0000)
                     + cell(0x8200_9018) + cell(0) + cell(Self.displayRegisterBase) + cell(0) + cell(0x1000),
                  "interrupts": cell(UInt32(Machine.videoInterrupt)), "AAPL,interrupts": cell(UInt32(Machine.videoInterrupt)),
-                 "AAPL,address": cell(Self.displayBase), "address": cell(Self.displayBase),
+                 "AAPL,address": cell(Self.displayFramebufferBase), "address": cell(Self.displayFramebufferBase),
                  "width": cell(UInt32(Self.displayWidth)), "height": cell(UInt32(Self.displayHeight)),
                  "depth": cell(UInt32(Self.displayDepth)),
                  "linebytes": cell(UInt32(Self.displayWidth * Self.displayDepth / 8)),
@@ -322,7 +323,7 @@ public final class OpenFirmwareClient {
                 machine.video.palette[Int(start) * 3 + index] = UInt8(try machine.cpu.load(address + UInt32(index), 1))
             }
         }
-        forth.frameBufferAddress = { Self.displayBase }
+        forth.frameBufferAddress = { Self.displayFramebufferBase }
         forth.setPackageProperty = { [unowned self] package, name, bytes in
             guard self.properties[package] != nil else {
                 throw Forth.Fault(code: -9, description: "invalid property package")
@@ -372,14 +373,14 @@ public final class OpenFirmwareClient {
         }
         forth.read = { [unowned machine] address, width in
             guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize)
-                || (address >= Self.displayBase && UInt64(address) + UInt64(width) <= UInt64(Self.displayBase) + UInt64(Self.displayWidth * Self.displayHeight)) else {
+                || (address >= Self.displayFramebufferBase && UInt64(address) + UInt64(width) <= UInt64(Self.displayFramebufferBase) + UInt64(Self.displayWidth * Self.displayHeight * Self.displayDepth / 8)) else {
                 throw Forth.Fault(code: -9, description: "Forth read outside RAM")
             }
             return try machine.cpu.load(address, width)
         }
         forth.write = { [unowned machine] address, width, value in
             guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize)
-                || (address >= Self.displayBase && UInt64(address) + UInt64(width) <= UInt64(Self.displayBase) + UInt64(Self.displayWidth * Self.displayHeight)) else {
+                || (address >= Self.displayFramebufferBase && UInt64(address) + UInt64(width) <= UInt64(Self.displayFramebufferBase) + UInt64(Self.displayWidth * Self.displayHeight * Self.displayDepth / 8)) else {
                 throw Forth.Fault(code: -9, description: "Forth write outside RAM")
             }
             try machine.cpu.store(address, width, value)

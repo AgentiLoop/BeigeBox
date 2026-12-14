@@ -41,7 +41,7 @@ final class MetalRectangleTests: XCTestCase {
                 for direction in [-1, 1] {
                     let length = offset + pitch * height * bytes + 16
                     var expected = (0..<length).map { UInt8(truncatingIfNeeded: $0 &* 17 ^ ($0 >> 8)) }
-                    expected.withUnsafeBufferPointer { video.vram.update(from: $0.baseAddress!, count: length) }
+                    try expected.withUnsafeBufferPointer { video.vram.update(from: try XCTUnwrap($0.baseAddress), count: length) }
                     var op = ATIRage.Rectangle()
                     op.width = width; op.height = height; op.destinationPitch = pitch
                     op.destination = offset; op.bytes = bytes
@@ -100,7 +100,7 @@ final class MetalRectangleTests: XCTestCase {
             for code: UInt32 in 0..<16 {
                 let length = width * height * bytes
                 var expected = (0..<length).map { UInt8(truncatingIfNeeded: $0 &* 17 ^ ($0 >> 8)) }
-                expected.withUnsafeBufferPointer { video.vram.update(from: $0.baseAddress!, count: length) }
+                try expected.withUnsafeBufferPointer { video.vram.update(from: try XCTUnwrap($0.baseAddress), count: length) }
                 var op = ATIRage.Rectangle()
                 op.width = width; op.height = height; op.destinationPitch = width
                 op.right = width - 1; op.bottom = height - 1; op.bytes = bytes
@@ -163,7 +163,7 @@ final class MetalRectangleTests: XCTestCase {
                                                (256, 512, 256), (6400, 6144, -256),
                                                (6400, 6656, -256), (256, 8192, 256)] {
             var expected = (0..<length).map { UInt8(truncatingIfNeeded: $0 &* 17 ^ ($0 >> 8)) }
-            expected.withUnsafeBufferPointer { video.vram.update(from: $0.baseAddress!, count: length) }
+            try expected.withUnsafeBufferPointer { video.vram.update(from: try XCTUnwrap($0.baseAddress), count: length) }
             for row in 0..<20 {
                 let copied = Array(expected[(source + row * stride)..<(source + row * stride + 192)])
                 expected.replaceSubrange((destination + row * stride)..<(destination + row * stride + 192), with: copied)

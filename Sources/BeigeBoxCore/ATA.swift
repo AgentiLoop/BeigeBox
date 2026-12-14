@@ -32,6 +32,22 @@ public final class BlockImage {
         return bytes
     }
 
+    public func readExact(_ offset: UInt64, count: Int) throws -> [UInt8] {
+        guard count >= 0, count <= 32 * 1024 * 1024, offset <= size,
+              UInt64(count) <= size - offset else { throw OpticalMediaError.readFailure }
+        var bytes = [UInt8](repeating: 0, count: count)
+        try bytes.withUnsafeMutableBytes { buffer in
+            var done = 0
+            while done < count {
+                let n = pread(handle.fileDescriptor, buffer.baseAddress! + done, count - done, off_t(offset) + off_t(done))
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { throw OpticalMediaError.readFailure }
+                done += n
+            }
+        }
+        return bytes
+    }
+
     func read(_ offset: UInt64, _ count: Int, into bytes: inout [UInt8]) {
         if bytes.count != count { bytes = [UInt8](repeating: 0, count: count) }
         guard count > 0 else { return }
@@ -202,6 +218,16 @@ public final class ATAChannel {
     public private(set) var commandTotal: UInt64 = 0
 
     public init() {}
+
+    public func replaceCDMedia(_ media: (any OpticalMedia)?, unit: Int = 0) throws {
+        guard devices.indices.contains(unit), let drive = devices[unit], drive.kind == .cdrom else {
+            throw EmulationError.configuration("No CD/DVD drive on this connection; choose Start first")
+        }
+        guard selected != unit || (buffer.isEmpty && atapiRemaining.isEmpty && !packetPhase && completing == nil) else {
+            throw EmulationError.configuration("CD/DVD transfer in progress; try again after the guest finishes")
+        }
+        try drive.replaceMedia(media)
+    }
 
     var selected: Int { Int(deviceHead >> 4) & 1 }
     var device: ATADevice? { devices[selected] }

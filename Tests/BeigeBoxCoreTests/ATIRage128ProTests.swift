@@ -210,7 +210,9 @@ final class ATIRage128ProTests: XCTestCase {
 
     func testUnsupportedEnginesAndIndirectRecursionStopExplicitly() throws {
         let card = try configured()
-        for offset: UInt32 in [0x1740, 0x1838, 0x0700, 0x08, 0x34] {
+        XCTAssertEqual(try get(card, 0x1740), 64)
+        XCTAssertThrowsError(try set(card, 0x1740, 1))
+        for offset: UInt32 in [0x1838, 0x0700, 0x08, 0x34] {
             XCTAssertThrowsError(try set(card, offset, 1))
             XCTAssertThrowsError(try get(card, offset))
         }
@@ -227,6 +229,99 @@ final class ATIRage128ProTests: XCTestCase {
         XCTAssertEqual(card.vram[0], 0)
         XCTAssertEqual(card.drawCount, 0)
     }
+    private func drawing(_ card: ATIRage128Pro, depth: UInt32 = 6, rop: UInt32 = 0xF0) throws {
+        try set(card, 0x16E4, 2) // Sixteen pixels per row.
+        try set(card, 0x16E8, 0x000F_000F)
+        try set(card, 0x146C, 0x7000_30D0 | depth << 8 | rop << 16 | 2 << 24)
+        try set(card, 0x147C, 0x1234_5678)
+    }
+
+    private func pixel(_ card: ATIRage128Pro, _ x: Int, _ y: Int, bytes: Int = 4) -> UInt32 {
+        (0..<bytes).reduce(UInt32(0)) { $0 | UInt32(card.vram[(y * 16 + x) * bytes + $1]) << ($1 * 8) }
+    }
+
+    func testSolidRectanglesAllSupportedDepthsAndAliases() throws {
+        for (depth, bytes): (UInt32, Int) in [(2, 1), (3, 2), (4, 2), (6, 4)] {
+            let card = try configured()
+            try drawing(card, depth: depth)
+            try set(card, 0x1594, 2 << 16 | 3)
+            XCTAssertEqual(try get(card, 0x1438), 3 << 16 | 2)
+            try set(card, 0x1598, 4 << 16 | 2)
+            let color: UInt32 = bytes == 1 ? 0x78 : bytes == 2 ? 0x5678 : 0x1234_5678
+            for y in 0..<8 { for x in 0..<16 {
+                XCTAssertEqual(pixel(card, x, y, bytes: bytes), (2..<6).contains(x) && (3..<5).contains(y) ? color : 0)
+            } }
+            XCTAssertEqual(card.drawCount, 1)
+            XCTAssertEqual(try get(card, 0x1740), 64)
+        }
+    }
+
+    func testClipMaskAndXOR() throws {
+        let card = try configured()
+        try drawing(card)
+        try set(card, 0x16EC, 2 << 16 | 2)
+        try set(card, 0x16F0, 3 << 16 | 4)
+        try set(card, 0x16CC, 0x00FF_00FF)
+        try set(card, 0x143C, 8 << 16 | 8)
+        XCTAssertEqual(pixel(card, 2, 2), 0x0034_0078)
+        XCTAssertEqual(pixel(card, 4, 3), 0x0034_0078)
+        XCTAssertEqual(pixel(card, 1, 2), 0)
+        XCTAssertEqual(pixel(card, 4, 4), 0)
+        try set(card, 0x16C8, 0x005A_0000)
+        try set(card, 0x143C, 8 << 16 | 8)
+        XCTAssertEqual(pixel(card, 2, 2), 0)
+    }
+
+    func testOverlappingCopiesInBothDirections() throws {
+        let card = try configured()
+        try drawing(card, depth: 2, rop: 0xCC)
+        for x in 0..<16 { card.vram[x] = UInt8(x + 1) }
+        try set(card, 0x1434, 7)
+        try set(card, 0x1438, 9)
+        try set(card, 0x16D0, 1 << 15) // Right to left.
+        try set(card, 0x143C, 1 << 16 | 8)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: card.vram, count: 10)), [1, 2, 1, 2, 3, 4, 5, 6, 7, 8])
+        try set(card, 0x1434, 2)
+        try set(card, 0x1438, 0)
+        try set(card, 0x16C0, 3)
+        try set(card, 0x1410, 1)
+        try set(card, 0x140C, 8)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: card.vram, count: 8)), [1, 2, 3, 4, 5, 6, 7, 8])
+    }
+
+    func testVerticalOverlapAndPitchOffsetAliases() throws {
+        let card = try configured()
+        try drawing(card, depth: 2, rop: 0xCC)
+        try set(card, 0x1428, 2 << 21 | 4)
+        try set(card, 0x142C, 2 << 21 | 4)
+        XCTAssertEqual(try get(card, 0x1404), 128)
+        XCTAssertEqual(try get(card, 0x15B0), 2)
+        for y in 0..<4 { for x in 0..<16 { card.vram[128 + y * 16 + x] = UInt8(y + 1) } }
+        try set(card, 0x1434, 2 << 16)
+        try set(card, 0x1438, 3 << 16)
+        try set(card, 0x16C0, 1)
+        try set(card, 0x143C, 3 << 16 | 16)
+        for y in 1..<4 { XCTAssertEqual(card.vram[128 + y * 16], UInt8(y)) }
+    }
+
+    func testRejectedDrawingLeavesVRAMAndCounterUnchanged() throws {
+        let card = try configured()
+        try drawing(card)
+        try set(card, 0x1408, 0x10002)
+        XCTAssertThrowsError(try set(card, 0x143C, 2 << 16 | 2))
+        try set(card, 0x1408, 2)
+        try set(card, 0x1404, UInt32(ATIRage128Pro.vramSize - 16))
+        XCTAssertThrowsError(try set(card, 0x143C, 2 << 16 | 8))
+        try set(card, 0x1404, 0)
+        try set(card, 0x16C4, 6) // Unsupported patterned brush.
+        XCTAssertThrowsError(try set(card, 0x143C, 2 << 16 | 2))
+        XCTAssertThrowsError(try card.memoryWrite(mmio + 0x140C, width: 2, value: 1))
+        XCTAssertEqual(card.drawCount, 0)
+        XCTAssertEqual(pixel(card, 0, 0), 0)
+        XCTAssertEqual(try get(card, 0x143C), 0)
+    }
+
+
 
     func testResetKeepsVRAMButClearsConfigurationAndScanout() throws {
         let card = try configured()

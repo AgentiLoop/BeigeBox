@@ -177,6 +177,80 @@ final class JITDifferentialTests: XCTestCase {
         XCTAssertGreaterThan(compiledInstructions, retired / 2, "the compiler ran less than half of the instructions: nothing was tested")
     }
 
+    func testNativeIntegerEdgesNeverCallTheInterpreterHelper() throws {
+        #if arch(arm64)
+        var instructions: [UInt32] = []
+        let arithmetic: [UInt32] = [8, 10, 40, 104, 136, 138, 200, 202, 232, 234, 266]
+        for destination: UInt32 in [4, 5, 6] { // distinct, aliases left, aliases right
+            for rc: UInt32 in [0, 1] {
+                for xo in arithmetic {
+                    instructions += [x(destination, 5, 6, xo, rc: rc), x(destination, 5, 6, xo | 512, rc: rc)]
+                }
+                for xo: UInt32 in [235, 459, 11, 75] { instructions.append(x(destination, 5, 6, xo, rc: rc)) }
+                for xo: UInt32 in [24, 26, 536, 792, 922, 954] { instructions.append(x(5, destination, 6, xo, rc: rc)) }
+                for shift: UInt32 in [0, 1, 15, 31] { instructions.append(x(5, destination, shift, 824, rc: rc)) }
+                for op: UInt32 in [20, 21, 23] {
+                    for mask: (UInt32, UInt32) in [(0, 31), (31, 0), (5, 20)] {
+                        instructions.append(op << 26 | 5 << 21 | destination << 16 | 6 << 11 | mask.0 << 6 | mask.1 << 1 | rc)
+                    }
+                }
+            }
+            for immediate in [0, 1, 0x7FFF, 0x8000, 0xFFFF] {
+                instructions += [d(7, destination, 5, immediate), d(28, 5, destination, immediate), d(29, 5, destination, immediate)]
+            }
+            instructions.append(x(destination, 0, 0, 19))
+        }
+        for mask: UInt32 in [0, 1, 0x55, 0x80, 0xAA, 0xFF] {
+            instructions.append(31 << 26 | 5 << 21 | mask << 12 | 144 << 1)
+        }
+        let interpreted = try machine([0], seed: 1, translated: false, compiled: false)
+        let compiled = try machine([0], seed: 1, translated: false, compiled: true)
+        guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+        // Keep fallback semantically correct, but count it independently of jitCounts:
+        // that counter includes instructions executed by helpers inside a compiled block.
+        let fallback: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> Void = { raw, instruction, pc in
+            let cpu = Unmanaged<PowerPC750>.fromOpaque(raw).takeUnretainedValue()
+            cpu.state[48] &+= 1
+            cpu.pc = pc
+            try? cpu.execute(instruction)
+        }
+        UnsafeMutableRawPointer(compiled.cpu.state + JITEngine.helperSlot)
+            .storeBytes(of: unsafeBitCast(fallback, to: UInt.self), toByteOffset: 16, as: UInt.self)
+        let edges: [UInt32] = [0, 1, 31, 32, 63, 64, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF]
+        for instruction in instructions {
+            for left in edges {
+                for right in edges {
+                    for flags: UInt32 in [0, 0x2000_0000, 0xC000_007F, 0xE000_007F] {
+                        for machine in [interpreted, compiled] {
+                            try machine.bus.write(Self.programAt, value: instruction)
+                            for r in 0..<32 { machine.cpu.gpr[r] = UInt32(r) }
+                            machine.cpu.gpr[5] = left; machine.cpu.gpr[6] = right
+                            machine.cpu.cr = 0xA596_3C78; machine.cpu.xer = flags
+                            machine.cpu.pc = Self.programAt
+                        }
+                        let before = compiled.cpu.jitCounts.instructions
+                        try interpreted.run(1)
+                        try compiled.run(1)
+                        XCTAssertEqual(compiled.cpu.jitCounts.instructions, before + 1, "not compiled: \(hex(instruction))")
+                        XCTAssertEqual(compiled.cpu.state[48], 0, "interpreter helper: \(hex(instruction))")
+                        let p = interpreted.cpu, q = compiled.cpu
+                        let same = (0..<32).allSatisfy { p.gpr[$0] == q.gpr[$0] }
+                            && p.cr == q.cr && p.xer == q.xer && p.pc == q.pc
+                            && p.elapsedCycles == q.elapsedCycles && p.timeBase == q.timeBase
+                            && p.retired == q.retired && p.attemptedSteps == q.attemptedSteps
+                        if !same {
+                            return XCTFail("opcode \(hex(instruction)), left \(hex(left)), right \(hex(right)), XER \(hex(flags)): "
+                                + differences(interpreted, compiled).joined(separator: "; "))
+                        }
+                    }
+                }
+            }
+        }
+        #else
+        throw XCTSkip("no ARM64 compiler on this host")
+        #endif
+    }
+
     func testCompiledBlocksMatchTheInterpreterInRealMode() throws {
         try compare(seeds: 0..<400, translated: false)
     }

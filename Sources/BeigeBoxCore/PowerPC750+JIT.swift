@@ -741,15 +741,54 @@ final class JITEngine {
                 a.str(8, 19, d * 4)
                 if i & 1 != 0 { a.cmpImm(8, 0); setField(&a, 0, signed: true) }
                 return true
-            case 235, 459, 11, 75: // mullw, divwu, mulhwu, mulhw (including Rc)
+            case 235, 459, 491, 747, 971, 1003, 11, 75: // multiply/divide, including OE and Rc
+                let kind = xo & 511
                 a.ldr(8, 19, ra * 4)
                 a.ldr(9, 19, rb * 4)
-                switch xo {
-                case 235: a.emit(0x1B09_7D08) // mul w8, w8, w9
-                case 459: a.emit(0x1AC9_0908) // udiv w8, w8, w9; zero divisor produces zero
+                switch kind {
+                case 235:
+                    a.emit(0x9B29_7D08) // smull x8, w8, w9
+                    if xo & 512 != 0 {
+                        a.emit(0x9340_7D0A) // sxtw x10, w8
+                        a.emit(0xEB0A_011F) // cmp x8, x10; unequal means overflow
+                    }
+                case 459, 491:
+                    let zero = a.label(), finished = a.label()
+                    a.movImm(10, 0) // invalid division flag
+                    a.cbz(9, zero)
+                    if kind == 491 {
+                        let divide = a.label()
+                        a.movImm(11, 0x8000_0000)
+                        a.cmpReg(8, 11)
+                        a.bCond(1, divide)
+                        a.movImm(11, .max)
+                        a.cmpReg(9, 11)
+                        a.bCond(1, divide)
+                        a.movImm(8, 0) // this model's INT_MIN / -1 result
+                        a.movImm(10, 1)
+                        a.b(finished)
+                        a.bind(divide)
+                        a.emit(0x1AC9_0D08) // sdiv w8, w8, w9
+                    } else { a.emit(0x1AC9_0908) } // udiv w8, w8, w9
+                    a.b(finished)
+                    a.bind(zero)
+                    if kind == 491 { a.emit(0x131F_7D08) } // asr w8, w8, #31
+                    else { a.movImm(8, 0) }
+                    a.movImm(10, 1)
+                    a.bind(finished)
+                    a.cmpImm(10, 0)
                 default:
                     a.emit(xo == 11 ? 0x9BA9_7D08 : 0x9B29_7D08) // umull/smull x8, w8, w9
                     a.emit(0xD360_FD08) // lsr x8, x8, #32
+                }
+                if xo & 512 != 0 {
+                    a.ldr(12, 19, Self.xerOffset)
+                    a.movImm(11, PowerPC750.overflow | PowerPC750.summaryOverflow)
+                    a.csel(11, 11, 31, 1) // ne; SO stays sticky
+                    a.movImm(10, ~PowerPC750.overflow)
+                    a.andReg(12, 12, 10)
+                    a.orrReg(12, 12, 11)
+                    a.str(12, 19, Self.xerOffset)
                 }
                 a.str(8, 19, d * 4)
                 if i & 1 != 0 { a.cmpImm(8, 0); setField(&a, 0, signed: true) }

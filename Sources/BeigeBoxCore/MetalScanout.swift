@@ -68,27 +68,19 @@ public final class MetalScanout: @unchecked Sendable {
         try self.init(device: device, vram: video.vram, size: ATIRage.vramSize)
     }
 
-    /// Copy the framebuffer and cursor with the GPU while the emulation thread owns VRAM.
-    /// Wait before returning so guest stores cannot race the copy. The window continues
-    /// drawing its previous immutable capture; if no frame is free, keep that picture.
+    /// Copy the framebuffer and cursor while the emulation thread owns VRAM. Shared buffers
+    /// let the CPU finish the snapshot without submitting to or waiting on the presentation
+    /// queue. The window keeps drawing its previous immutable capture until this one is ready.
     public func capture(_ state: DisplayState) -> Bool {
         let free = lock.withLock { frames.indices.first { $0 != latest?.frame && frames[$0].inFlight == 0 } }
-        guard let free, let command = queue.makeCommandBuffer(),
-              let encoder = command.makeBlitCommandEncoder() else { return false }
+        guard let free else { return false }
         func copy(_ offset: Int, _ count: Int) {
             let from = min(max(0, offset), vramSize), length = min(max(0, count), vramSize - from)
             guard length > 0 else { return }
-            // Metal buffer blits require four-byte alignment, including their length.
-            let aligned = from & ~3, end = min(vramSize, (from + length + 3) & ~3)
-            encoder.copy(from: vram, sourceOffset: aligned, to: frames[free].buffer,
-                         destinationOffset: aligned, size: end - aligned)
+            memcpy(frames[free].buffer.contents() + from, vram.contents() + from, length)
         }
         copy(state.start, state.pitch * state.height)
         if state.cursorVisible { copy(state.cursorBase, 1024) }
-        encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else { return false }
         lock.withLock { latest = (free, state) }
         return true
     }

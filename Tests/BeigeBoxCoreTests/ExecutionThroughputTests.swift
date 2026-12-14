@@ -187,6 +187,30 @@ func testPrintCompiledCRMoveAndLogicThroughput() throws {
 
     
 
+    func testPrintCompiledRotateMaskThroughput() throws {
+        for (name, op): (String, UInt32) in [("rlwinm", 21), ("rlwimi", 20), ("rlwnm", 23)] {
+            // Rotate by eight and retain the middle sixteen bits.
+            let instruction = op << 26 | 3 << 21 | 4 << 16 | 8 << 11 | 8 << 6 | 23 << 1
+            let machine = try machine([UInt32](repeating: instruction, count: 15) + [0x4BFF_FFC4])
+            machine.cpu.gpr[3] = 0x1234_5678
+            machine.cpu.gpr[4] = 0xA5A5_5A5A
+            machine.cpu.gpr[8] = 8
+            guard machine.cpu.enableJIT() else { throw XCTSkip("JIT unavailable") }
+            let steps = 20_000_000
+            try machine.run(steps / 10)
+            var samples: [Double] = []
+            for _ in 0..<7 {
+                let started = ProcessInfo.processInfo.systemUptime
+                try machine.run(steps)
+                samples.append(Double(steps) / (ProcessInfo.processInfo.systemUptime - started) / 1e6)
+            }
+            print("THROUGHPUT compiled \(name) median \(samples.sorted()[3]) M steps/s; samples \(samples)")
+            XCTAssertEqual(machine.cpu.gpr[4], op == 20 ? 0xA556_785A : 0x0056_7800)
+            XCTAssertEqual(machine.cpu.gpr[3], 0x1234_5678)
+            XCTAssertEqual(machine.cpu.retired, 142_000_000)
+        }
+    }
+
     /// Skipped guest time, which is what a rested guest costs the host.
     func testPrintIdleThroughput() throws {
         let machine = try machine([0x4800_0000])

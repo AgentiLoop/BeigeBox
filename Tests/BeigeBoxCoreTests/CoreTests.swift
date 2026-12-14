@@ -169,7 +169,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(core.cr >> 28, 2)
         core.pc = 0
         try core.step()
-        try core.bus.write(256, value: 1)
+        try core.bus.write(132, value: 1)
         core.gpr[5] = 100
         try core.step()
         XCTAssertEqual(core.cr >> 28, 0)

@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 import IOKit
 
-/// The data-sector view of an optical disc. Physical media never accepts writes.
+/// The data-sector view of a CD/DVD. Physical discs never accept writes.
 public protocol OpticalMedia: AnyObject {
     var size: UInt64 { get }
     var isPresent: Bool { get }
@@ -11,7 +11,7 @@ public protocol OpticalMedia: AnyObject {
 
 extension BlockImage: OpticalMedia {
     public var isPresent: Bool { true }
-    public func readBytes(_ offset: UInt64, count: Int) throws -> [UInt8] { read(offset, count) }
+    public func readBytes(_ offset: UInt64, count: Int) throws -> [UInt8] { try readExact(offset, count: count) }
 }
 
 public enum OpticalMediaError: Error {
@@ -32,13 +32,13 @@ public final class PhysicalOpticalMedia: OpticalMedia {
     private let registryID: UInt64
     private let descriptor: Int32
 
-    /// Empty drives have no media service. Read whole optical media like MacXT,
+    /// Empty drives have no media service. Read whole CD/DVD discs like MacXT,
     /// converting raw Mode 1 CD sectors to their 2048-byte data payloads.
     public static func availableDiscs() throws -> [Disc] {
         var discs: [Disc] = []
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMedia"), &iterator) == KERN_SUCCESS else {
-            throw EmulationError.configuration("Cannot enumerate macOS optical media")
+            throw EmulationError.configuration("Cannot enumerate macOS CD/DVD discs")
         }
         defer { IOObjectRelease(iterator) }
         while case let service = IOIteratorNext(iterator), service != 0 {
@@ -67,7 +67,7 @@ public final class PhysicalOpticalMedia: OpticalMedia {
     public init(path: String) throws {
         let normalized = path.hasPrefix("/dev/rdisk") ? "/dev/" + path.dropFirst(6) : path
         guard let disc = try Self.availableDiscs().first(where: { $0.path == normalized }) else {
-            throw EmulationError.configuration("\(path) is not an inserted whole optical disc. Use a path from --list-optical; ordinary disks and image files are not accepted.")
+            throw EmulationError.configuration("\(path) is not an inserted whole CD/DVD. Use a path from --list-optical; hard disks and image files are not accepted.")
         }
         let rawPath = "/dev/r" + disc.path.dropFirst(5)
         let fd = open(String(rawPath), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
@@ -77,7 +77,7 @@ public final class PhysicalOpticalMedia: OpticalMedia {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFCHR else {
             close(fd)
-            throw EmulationError.configuration("\(rawPath) is not a raw optical device")
+            throw EmulationError.configuration("\(rawPath) is not a raw CD/DVD device")
         }
         var blockSize: UInt32 = 0, blockCount: UInt64 = 0
         // DKIOCGETBLOCKSIZE and DKIOCGETBLOCKCOUNT, as in MacXT's Media.
@@ -86,7 +86,7 @@ public final class PhysicalOpticalMedia: OpticalMedia {
               blockSize == 2048 || blockSize == 2352,
               blockCount > 0, blockCount <= UInt64(Int64.max) / UInt64(blockSize) else {
             close(fd)
-            throw EmulationError.configuration("Cannot obtain supported optical sector geometry for \(rawPath)")
+            throw EmulationError.configuration("Cannot obtain supported CD/DVD sector geometry for \(rawPath)")
         }
         guard Self.present(disc.registryID) else {
             close(fd)

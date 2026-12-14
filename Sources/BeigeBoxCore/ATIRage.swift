@@ -150,6 +150,14 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     /// Non-Mach modes must stop rather than silently discard an unknown driver's drawing.
     public var requireSoftwareDrawing = false
     public internal(set) var rectangleCount = 0
+    var metalRectangles: MetalRectangle?
+    public var gpuRectangleCount: Int { metalRectangles?.operations ?? 0 }
+
+    /// Enable host GPU drawing without changing the guest's graphics driver.
+    @discardableResult public func enableMetalDrawing() -> Bool {
+        if metalRectangles == nil { metalRectangles = MetalRectangle(pointer: vram, size: Self.vramSize) }
+        return metalRectangles != nil
+    }
     public internal(set) var unsupportedDraws: [String: Int] = [:]
     /// Writes into video memory from the processor. With `rectangleCount` it tells a guest
     /// that is drawing from one that is only polling, which is what the live window throttles.

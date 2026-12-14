@@ -47,7 +47,7 @@ public final class Cuda {
         self.via = via
         via.inputB = 0xFF
         via.onPortBChange = { [unowned self] value in self.portB(value) }
-        via.onShiftRegisterAccess = { [unowned self] _ in }
+        via.onShiftRegisterAccess = { _ in }
         // Default PRAM signature-free: Mac OS rebuilds it on first boot.
     }
 

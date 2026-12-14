@@ -82,6 +82,13 @@ public struct FramePresentation {
         return true
     }
 
+    /// Time until a pending picture can be captured, including the initial settling window.
+    public func pendingDelay(at now: Double) -> Double? {
+        guard let dirtySince else { return nil }
+        let deadline = next > 0 ? next : dirtySince + interval
+        return max(0, deadline - now)
+    }
+
     public mutating func reset() {
         next = 0
         dirtySince = nil

@@ -170,6 +170,43 @@ final class ATADiskTests: XCTestCase {
         XCTAssertNotEqual(machine.heathrow.interruptLevels[0] & (1 << 13), 0)
     }
 
+    func testWideReadsMatchWordReadsAcrossBlockBoundaries() throws {
+        let c = try channel()
+        let bytes = (0..<(3 * 512)).map { UInt8(truncatingIfNeeded: $0 &* 37) }
+        c.devices[0]?.image?.write(0, bytes)
+        c.completionDelay = 200
+        start(c, 0x20, lba: 0, sectors: 3)
+        for sector in 0..<3 {
+            XCTAssertEqual(c.read(register: 22, width: 1), 0x80)
+            c.tick(200)
+            for offset in stride(from: sector * 512, to: (sector + 1) * 512, by: 4) {
+                let expected = UInt32(bytes[offset]) << 24 | UInt32(bytes[offset + 1]) << 16
+                    | UInt32(bytes[offset + 2]) << 8 | UInt32(bytes[offset + 3])
+                XCTAssertEqual(c.read(register: 0, width: 4), expected)
+            }
+        }
+        XCTAssertEqual(c.read(register: 22, width: 1), 0x50)
+        XCTAssertEqual(c.read(register: 0, width: 4), 0)
+        start(c, 0x20, lba: 0, sectors: 1)
+        c.tick(200)
+        for _ in 0..<255 { _ = c.read(register: 0, width: 2) }
+        XCTAssertEqual(c.read(register: 0, width: 4), UInt32(bytes[510]) << 24 | UInt32(bytes[511]) << 16)
+    }
+
+    func testWideReadIOCost() throws {
+        let c = try channel()
+        c.devices[0]?.image?.write(0, [UInt8](repeating: 0x5A, count: 256 * 512))
+        var checksum: UInt64 = 0
+        let startTime = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<100 {
+            start(c, 0x20, lba: 0, sectors: 0) // 256 sectors
+            for _ in 0..<(256 * 128) { checksum &+= UInt64(c.read(register: 0, width: 4)) }
+        }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1e6
+        XCTAssertEqual(checksum, UInt64(0x5A5A5A5A) * 256 * 128 * 100)
+        print("ATA 12.5 MiB 32-bit PIO reads: \(elapsed) ms")
+    }
+
     func testAccessBeyondEndFails() throws {
         let c = try channel()
         start(c, 0x20, lba: 16 << 11, sectors: 1)

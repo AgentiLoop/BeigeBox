@@ -203,6 +203,7 @@ public final class ATAChannel {
     var control: UInt8 = 0
     var buffer: [UInt8] = []
     var bufferIndex = 0
+    private var readBlockEnd = 0
     var interruptPending = false
     /// Remaining work after the current buffer drains (multi-sector transfers).
     var pendingRead: (lba: UInt64, sectors: Int)? = nil
@@ -355,6 +356,7 @@ public final class ATAChannel {
         commandCounts[op, default: 0] += 1
         commandTotal &+= 1
         completing = nil
+        pendingRead = nil; pendingWrite = nil; packetPhase = false
         error = 0
         if d.kind == .cdrom && ![0xA0, 0xA1, 0x08, 0x90, 0xEF, 0xE5, 0x00].contains(op) {
             if op == 0xEC { setSignature(d); fail(0x04); return } // ATAPI aborts IDENTIFY DEVICE
@@ -364,12 +366,14 @@ public final class ATAChannel {
         case 0xEC, 0xA1: provide(d.identify())
         case 0x20, 0x21, 0xC4, 0xC8:
             let sectors = count == 0 ? 256 : Int(count)
+            buffer.removeAll(keepingCapacity: true); bufferIndex = 0
             pendingRead = (lba, sectors)
             nextReadBlock(d, multiple: op == 0xC4 ? d.multipleCount : 1)
         case 0x30, 0x31, 0xC5, 0xCA:
             pendingWrite = (lba, count == 0 ? 256 : Int(count))
             writeMultiple = op == 0xC5 ? d.multipleCount : 1; writtenInBlock = 0
-            buffer = []; bufferIndex = 0
+            buffer.removeAll(keepingCapacity: true); bufferIndex = 0
+            buffer.reserveCapacity(min(writeMultiple, pendingWrite!.sectors) * 512)
             status[selected] = 0x58 // DRQ for first block (no interrupt before first data on PIO out)
         case 0x91:
             // INITIALIZE DEVICE PARAMETERS: sectors to a track in the count register, the
@@ -403,12 +407,17 @@ public final class ATAChannel {
         guard let pending = pendingRead, pending.sectors > 0 else { pendingRead = nil; status[selected] = 0x50; return }
         let n = min(multiple, pending.sectors)
         guard pending.lba + UInt64(n) <= d.sectorCount else { pendingRead = nil; fail(0x10); return }
-        d.image?.read(pending.lba * 512, n * 512, into: &buffer)
+        // Read ahead only within this command; retain the guest's block/interrupt boundaries.
+        if bufferIndex >= buffer.count {
+            let sectors = Int(min(UInt64(pending.sectors), d.sectorCount - pending.lba))
+            d.image?.read(pending.lba * 512, sectors * 512, into: &buffer)
+            bufferIndex = 0
+        }
+        readBlockEnd = bufferIndex + n * 512
         pendingRead = (pending.lba + UInt64(n), pending.sectors - n)
         setLBA(pending.lba + UInt64(n) - 1)
         count = UInt8(truncatingIfNeeded: pending.sectors - n)
         readMultiple = multiple
-        bufferIndex = 0
         status[selected] = 0x58
         raise()
     }
@@ -420,7 +429,7 @@ public final class ATAChannel {
         guard bufferIndex + 1 < buffer.count else { return 0 }
         let word = UInt16(buffer[bufferIndex]) | UInt16(buffer[bufferIndex + 1]) << 8
         bufferIndex += 2
-        if bufferIndex >= buffer.count { bufferDrained() }
+        if bufferIndex >= (pendingRead == nil ? buffer.count : readBlockEnd) { bufferDrained() }
         return word
     }
 
@@ -428,25 +437,29 @@ public final class ATAChannel {
         guard status[selected] & 0x08 != 0 else { return }
         buffer.append(UInt8(word & 0xFF)); buffer.append(UInt8(word >> 8))
         if packetPhase && buffer.count >= 12 { packetPhase = false; packet(Array(buffer.prefix(12))); return }
-        if let pending = pendingWrite, buffer.count >= 512, let d = device {
+        if let pending = pendingWrite, buffer.count % 512 == 0, let d = device {
             guard pending.lba < d.sectorCount else { pendingWrite = nil; buffer = []; fail(0x10); return }
-            d.image?.write(pending.lba * 512, Array(buffer.prefix(512)))
-            buffer.removeAll(keepingCapacity: true)
             pendingWrite = pending.sectors > 1 ? (pending.lba + 1, pending.sectors - 1) : nil
             setLBA(pending.lba)
             status[selected] = pendingWrite == nil ? 0x50 : 0x58
             writtenInBlock += 1
+            // Commit before acknowledging the block; never retain acknowledged writes.
+            // At the image boundary, preserve valid sectors before reporting the next error.
+            if pendingWrite == nil || writtenInBlock >= writeMultiple || pending.lba + 1 == d.sectorCount {
+                d.image?.write((pending.lba + 1 - UInt64(buffer.count / 512)) * 512, buffer)
+                buffer.removeAll(keepingCapacity: true)
+            }
             if pendingWrite == nil || writtenInBlock >= writeMultiple { writtenInBlock = 0; raise() }
         }
     }
 
     private func bufferDrained() {
-        bufferIndex = 0
         if let d = device, pendingRead != nil {
             nextReadBlock(d, multiple: readMultiple)
-            if pendingRead == nil { buffer.removeAll(keepingCapacity: true) }
+            if pendingRead == nil { buffer.removeAll(keepingCapacity: true); bufferIndex = 0 }
             return
         }
+        bufferIndex = 0
         buffer.removeAll(keepingCapacity: true)
         if !atapiRemaining.isEmpty {
             sendATAPIChunk()

@@ -70,8 +70,53 @@ VRAM source; brush-dependent operations require a solid brush. Width writes at
 DST_WIDTH, DST_HEIGHT_WIDTH, or DST_WIDTH_HEIGHT trigger drawing.
 
 Surface bounds are checked first. Unsupported brush/source modes, tiled
-surfaces, auxiliary clipping, and color comparison fail explicitly. Accepted
-operations finish synchronously; GUI_STAT reports 64 free FIFO slots.
+surfaces and auxiliary clipping fail explicitly. Accepted operations finish
+synchronously; GUI_STAT reports 64 free FIFO slots.
+
+#### Source color comparison
+
+The rectangle engine accepts CLR_CMP_CNTL (0x15C0) values zero (disabled),
+0x01000004 (draw equal source pixels), and 0x01000005 (draw unequal source
+pixels). CLR_CMP_CLR_SRC (0x15C4) supplies the key and CLR_CMP_MASK (0x15CC)
+selects compared bits. The model compares `(source & mask) == (key & mask)`
+on packed pixels before the raster operation and destination write mask.
+A zero comparison mask therefore passes every pixel in equality mode and
+none in inequality mode. Indexed 8-bit, RGB555, RGB565 and 32-bit rectangles
+use the existing packed source reads; hardware treatment of unused high key
+bits at narrow depths has not been validated.
+
+Comparison requires a supported color VRAM source even for source-independent
+raster operations. Source bounds are checked before drawing. Clipping retains
+the source-to-destination coordinate mapping, and overlapping copies compare
+source pixels in the programmed traversal order. Other selectors, destination
+comparison, combined comparison and 3D color comparison remain unsupported.
+Unsupported control values reject the draw without changing VRAM or its draw
+counter; the triggering width/height write is rolled back. Register storage,
+word-only writes, mirrors, indirect I/O, PM4 submission, master-control clearing
+and reset use the existing engine paths.
+
+Encoding reference: X.Org's `r128_reg.h` defines source equality as 4,
+inequality as 5 and source selection as bit 24. The NetBSD `netbsd-7` copy of
+`r128_accel.c`, `R128SetupForScreenToScreenCopy`, programs the source key,
+comparison mask and source inequality for transparent copies. These driver
+references establish encodings and a programming pattern, not hardware-exact
+mask behavior, overlap timing or Tiger compatibility.
+
+```text
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_reg.h
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xf86-video-r128/dist/src/r128_accel.c
+```
+
+`Tests/BeigeBoxCoreTests/Rage128ColorKeyTests.swift` adds six model tests for
+formats, equality/inequality/disabled modes, full/partial/zero masks, ROP/write
+mask ordering, clipping, directional overlap, source-independent ROPs, register
+routing, PM4, reset, atomic rejection and recovery. On December 14, 2026, all
+six passed; the broader graphics command listed in the cursor verification
+section passed 141 tests with 2 skipped and zero failures at 18:44:58.
+Logs: `/tmp/rage128-colorkey-tests.log` and `/tmp/rage128-colorkey-graphics.log`.
+The build passed with linked-library deployment-target warnings. The full suite
+was not rerun for this increment; the earlier failures recorded below remain
+unresolved. No guest/native-driver or hardware-oracle validation was performed.
 
 ### PM4 and triangles
 

@@ -293,10 +293,14 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private func drawRectangle() throws {
         let bytes = try pixelBytes(), datatype = reg(0x16C4), mix = reg(0x16C8)
         let rop = mix >> 16 & 255, brush = datatype >> 8 & 15
-        let usesSource = (rop ^ (rop >> 2)) & 0x33 != 0
+        let comparison = reg(0x15C0)
+        guard comparison == 0 || comparison == 0x0100_0004 || comparison == 0x0100_0005 else {
+            throw unsupported(0x15C0)
+        }
+        let usesSource = (rop ^ (rop >> 2)) & 0x33 != 0 || comparison != 0
         let usesBrush = (rop ^ (rop >> 4)) & 15 != 0
         guard reg(0x16C0) & ~3 == 0, reg(0x1A00) & 0xC0 == 0,
-              reg(0x15C0) == 0, reg(0x1660) == 0,
+              reg(0x1660) == 0,
               !usesBrush || brush == 13,
               !usesSource || (datatype >> 16 & 3 == 3 && mix >> 8 & 7 == 2) else { throw unsupported(0x146C) }
         let width = Int(reg(0x140C)), height = Int(reg(0x1410))
@@ -324,6 +328,11 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
                 let address = base + py * stride + px * bytes
                 let d = pixel(address, bytes)
                 let s = usesSource ? pixel(sourceBase + (sy + py - y) * sourceStride + (sx + px - x) * bytes, bytes) : 0
+                if comparison != 0 {
+                    // Compare packed source bits before the ROP and destination write mask.
+                    let equal = (s & reg(0x15CC)) == (reg(0x15C4) & reg(0x15CC))
+                    if equal != (comparison & 7 == 4) { continue }
+                }
                 var result: UInt32 = 0
                 for bit in 0..<8 where rop & (1 << bit) != 0 {
                     result |= (bit & 4 != 0 ? pattern : ~pattern) & (bit & 2 != 0 ? s : ~s) & (bit & 1 != 0 ? d : ~d)

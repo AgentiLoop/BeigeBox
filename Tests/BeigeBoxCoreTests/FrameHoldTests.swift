@@ -7,6 +7,35 @@ import XCTest
 final class FrameHoldTests: XCTestCase {
     private let piece: UInt64 = 1000
 
+    func testContinuousWritesCannotStarvePresentationSlots() {
+        var presentation = FramePresentation(interval: 1)
+        XCTAssertFalse(presentation.due(at: 0, wrote: true, settled: false))
+        XCTAssertFalse(presentation.due(at: 0.5, wrote: true, settled: false))
+        XCTAssertTrue(presentation.due(at: 1, wrote: true, settled: false))
+        XCTAssertFalse(presentation.due(at: 1.1, wrote: true, settled: false))
+        XCTAssertTrue(presentation.due(at: 2, wrote: true, settled: false))
+        XCTAssertTrue(presentation.due(at: 3, wrote: true, settled: false))
+    }
+
+    func testSettledPictureSurvivesDrawingResumingBeforeTheSlot() {
+        var presentation = FramePresentation(interval: 1)
+        XCTAssertTrue(presentation.due(at: 0, wrote: false, settled: true))
+        XCTAssertFalse(presentation.due(at: 0.2, wrote: true, settled: true))
+        XCTAssertFalse(presentation.due(at: 0.7, wrote: true, settled: false))
+        XCTAssertTrue(presentation.due(at: 1, wrote: true, settled: false))
+    }
+
+    func testPresentationDoesNotBurstToCatchUpAndResetClearsPendingWrites() {
+        var presentation = FramePresentation(interval: 1)
+        XCTAssertTrue(presentation.due(at: 0, wrote: true, settled: true))
+        XCTAssertTrue(presentation.due(at: 9.2, wrote: true, settled: false))
+        XCTAssertFalse(presentation.due(at: 9.3, wrote: true, settled: false))
+        presentation.reset()
+        XCTAssertFalse(presentation.due(at: 0, wrote: false, settled: false))
+        XCTAssertFalse(presentation.due(at: 0.1, wrote: true, settled: false))
+        XCTAssertTrue(presentation.due(at: 1.2, wrote: false, settled: false))
+    }
+
     /// Runs the guest for `pieces` pieces, writing video memory in those `writes` selects,
     /// and returns the pieces after which a picture was taken.
     private func run(_ hold: inout FrameHold, pieces: Int, from first: Int = 0, writes: (Int) -> Bool) -> [Int] {

@@ -256,6 +256,76 @@ final class JITDifferentialTests: XCTestCase {
         #endif
     }
 
+    func testRegisterForwardingEncodingAndInvalidation() throws {
+        #if arch(arm64)
+        for source: UInt32 in [0, 8, 21] {
+            for destination: UInt32 in [0, 8, 21] {
+                for offset in [0, 12, 124] {
+                    var a = ARM64Assembler()
+                    a.str(source, 19, offset)
+                    a.ldr(destination, 19, offset)
+                    // A W-register move is required even for a self-copy: the producer
+                    // may have been a 64-bit multiply with nonzero upper bits.
+                    XCTAssertEqual(a.code, [0xB900_0260 | UInt32(offset / 4) << 10 | source,
+                                            0x2A00_03E0 | source << 16 | destination])
+                    a.ldr(destination, 19, offset)
+                    XCTAssertEqual(a.code.last, 0xB940_0260 | UInt32(offset / 4) << 10 | destination)
+                }
+            }
+        }
+        let barriers: [(inout ARM64Assembler) -> Void] = [
+            { $0.movImm(8, 7) }, { $0.movX(19, 0) }, { $0.blr(16) },
+            { $0.emit(0xD503_201F) }, { a in let target = a.label(); a.bind(target) },
+            { a in let target = a.label(); a.b(target); a.bind(target); a.resolve() },
+            { $0.str(9, 19, 16) }, { $0.ldrX(8, 19, 16) }
+        ]
+        for barrier in barriers {
+            var a = ARM64Assembler()
+            a.str(8, 19, 12)
+            barrier(&a)
+            a.ldr(8, 19, 12)
+            XCTAssertEqual(a.code.last, 0xB940_0E68)
+        }
+        for (source, base, offset, destination, loadBase, loadOffset): (UInt32, UInt32, Int, UInt32, UInt32, Int) in [
+            (8, 19, 128, 8, 19, 128), (19, 19, 12, 8, 19, 12),
+            (31, 19, 12, 8, 19, 12), (8, 20, 12, 8, 20, 12),
+            (8, 19, 12, 31, 19, 12), (8, 19, 12, 8, 20, 12),
+            (8, 19, 12, 8, 19, 16)
+        ] {
+            var a = ARM64Assembler()
+            a.str(source, base, offset)
+            a.ldr(destination, loadBase, loadOffset)
+            XCTAssertEqual(a.code.last, 0xB940_0000 | UInt32(loadOffset / 4) << 10 | loadBase << 5 | destination)
+        }
+        #else
+        throw XCTSkip("no ARM64 compiler on this host")
+        #endif
+    }
+
+    func testDependentRegistersAcrossHelpersAndSliceExits() throws {
+        let code: [UInt32] = [
+            d(15, 5, 0, 0x8000), d(14, 6, 0, -1), x(5, 5, 6, 235),
+            d(24, 5, 7, 0), d(14, 7, 7, 1), x(7, 7, 6, 266),
+            d(36, 7, 1, 0), d(32, 8, 1, 0), d(14, 8, 8, 1),
+            spr(371, 9, 268), d(14, 9, 9, 1), d(33, 10, 1, 4),
+            d(14, 11, 1, 0), d(12, 11, 11, -1), d(14, 11, 11, 1),
+            0x4800_0000
+        ]
+        for translated in [false, true] {
+            for firstSlice in 1...16 {
+                let interpreted = try machine(code, seed: 42, translated: translated, compiled: false)
+                let compiled = try machine(code, seed: 42, translated: translated, compiled: true)
+                guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+                for count in [firstSlice, 16 - firstSlice, 17] where count > 0 {
+                    try interpreted.run(count)
+                    try compiled.run(count)
+                    XCTAssertEqual(differences(interpreted, compiled), [], "slice \(firstSlice), translated \(translated)")
+                }
+                XCTAssertGreaterThan(compiled.cpu.jitCounts.instructions, 0)
+            }
+        }
+    }
+
     func testCompiledBlocksMatchTheInterpreterInRealMode() throws {
         try compare(seeds: 0..<400, translated: false)
     }

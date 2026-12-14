@@ -6,8 +6,7 @@ import BeigeBoxCore
 /// The ROM here is test scaffolding (every word is "branch to self"), not a Mac ROM.
 final class MachineResetTests: XCTestCase {
     private struct Timeout: Error { let waitingFor: String }
-    private var machine: Machine!
-    private var via: VIA6522 { machine.heathrow.via }
+    private var machine: Machine?
 
     override func setUpWithError() throws {
         let rom = (0..<(MemoryBus.romSize / 4)).flatMap { _ in [UInt8]([0x48, 0, 0, 0]) }
@@ -15,6 +14,8 @@ final class MachineResetTests: XCTestCase {
     }
 
     private func waitForShift(_ what: String) throws {
+        let machine = try XCTUnwrap(machine)
+        let via = machine.heathrow.via
         var budget = 50_000
         while via.interruptFlags & 0x04 == 0 {
             try machine.run(64)
@@ -25,6 +26,7 @@ final class MachineResetTests: XCTestCase {
 
     /// Host → CUDA packet, as the host side of the VIA handshake.
     private func send(_ packet: [UInt8]) throws {
+        let via = try XCTUnwrap(machine).heathrow.via
         try via.write(offset: 0, width: 1, value: 0x30)  // TACK and TIP negated
         try via.write(offset: 2, width: 1, value: 0x30)  // TACK and TIP are host outputs
         try via.write(offset: 11, width: 1, value: 0x1C) // shift out, external clock
@@ -44,6 +46,8 @@ final class MachineResetTests: XCTestCase {
     }
 
     func testCudaResetCommandResetsTheMachine() throws {
+        let machine = try XCTUnwrap(machine)
+        let via = machine.heathrow.via
         // State a running system leaves behind.
         try machine.heathrow.write(offset: 0x10, width: 4, value: 0x0000_00F3) // BAR0 = 0xF3000000
         try machine.heathrow.write(offset: 0x04, width: 2, value: 0x0600)      // memory space, bus master
@@ -90,6 +94,7 @@ final class MachineResetTests: XCTestCase {
     /// Shut Down: Mac OS asks CUDA to switch the power off (packet 01 0A). Ignoring that request
     /// left the guest running on into unmapped memory, which stopped the emulator (2026-12-06).
     func testCudaPowerDownCommandSwitchesTheMachineOff() throws {
+        let machine = try XCTUnwrap(machine)
         XCTAssertFalse(machine.poweredOff)
         try send([1, 0x0A])
         for _ in 0..<200 where !machine.poweredOff { try machine.run(64) }

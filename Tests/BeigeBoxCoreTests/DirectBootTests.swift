@@ -156,20 +156,46 @@ final class DirectBootTests: XCTestCase {
             return try service("call-method", [0x4000, handle] + arguments, machine: machine, client: client)
         }
         XCTAssertEqual(try call("fill-rectangle", [480, 640, 0, 0, 0x80]), 0)
-        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayBase, width: 1), 0x80)
-        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayBase + 640 * 480 - 1, width: 1), 0x80)
+        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayFramebufferBase, width: 1), 0x80)
+        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayFramebufferBase + 640 * 480 - 1, width: 1), 0x80)
         for (index, byte): (Int, UInt32) in [0x11, 0x22, 0x33, 0x44].enumerated() {
             try machine.bus.write(0x5000 + UInt32(index), width: 1, value: byte)
         }
         XCTAssertEqual(try call("draw-rectangle", [2, 2, 3, 4, 0x5000]), 0)
-        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayBase + 3 * 640 + 4, width: 2), 0x1122)
-        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayBase + 4 * 640 + 4, width: 2), 0x3344)
+        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayFramebufferBase + 3 * 640 + 4, width: 2), 0x1122)
+        XCTAssertEqual(try machine.bus.read(OpenFirmwareClient.displayFramebufferBase + 4 * 640 + 4, width: 2), 0x3344)
         XCTAssertEqual(try call("read-rectangle", [2, 2, 3, 4, 0x6000]), 0)
         XCTAssertEqual(try machine.bus.read(0x6000), 0x1122_3344)
         XCTAssertEqual(try call("set-colors", [1, 128, 0x5000]), 0)
         XCTAssertEqual(Array(machine.video.palette[384..<387]), [0x11, 0x22, 0x33])
         XCTAssertNotEqual(try call("set-colors", [2, 255, 0x5000]), 0)
         XCTAssertNotEqual(try call("missing-method", []), 0)
+    }
+
+    func testFirmwareTrueColorFramebufferPitchAndByteOrder() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let width = OpenFirmwareClient.displayWidth
+        let height = OpenFirmwareClient.displayHeight
+        let base = OpenFirmwareClient.displayFramebufferBase
+        let state = try XCTUnwrap(machine.video.displayState())
+        XCTAssertEqual(state.pitch, width * 4)
+        XCTAssertEqual(state.height, height)
+        XCTAssertEqual(try interpret("frame-buffer-adr", returns: 2, machine: machine, client: client), [0, base])
+        for (row, color): (Int, UInt32) in [(0, 0x00FF0000), (height / 2, 0x0000FF00), (height - 1, 0x000000FF)] {
+            try machine.bus.write(base + UInt32(row * width * 4), width: 4, value: color)
+        }
+        let image = try XCTUnwrap(machine.video.snapshot())
+        for (row, bgra): (Int, [UInt8]) in [(0, [0, 0, 255, 255]), (height / 2, [0, 255, 0, 255]), (height - 1, [255, 0, 0, 255])] {
+            let offset = row * width * 4
+            XCTAssertEqual(Array(image.pixels[offset..<(offset + 4)]), bgra)
+        }
+        for depth in [8, 16, 32] {
+            machine.video.setFirmwareMode(width: width, height: height, depth: depth)
+            XCTAssertEqual(machine.video.displayState()?.pitch, width * depth / 8)
+        }
     }
 
     func testNextpropEnumeratesEveryPackageAndSupportsAliasedBuffers() throws {

@@ -28,28 +28,38 @@ final class MetalRectangle {
 
               kernel void rectangleRaster(device uchar *v [[buffer(0)]],
                                           constant uint *p [[buffer(1)]], uint2 i [[thread_position_in_grid]]) {
-                  if (i.x >= p[2] || i.y >= p[3]) return;
-                  uint row = i.y, column = i.x;
-                  uint address = p[0] + row * p[1] + column * p[4];
-                  uint x = p[5] + column, y = p[6] + row * p[7];
-                  bool fg = true;
-                  if (p[8] != 0) {
-                      uint line = y & 7, bits = (line < 4 ? p[9] : p[10]) >> ((line & 3) * 8);
-                      fg = ((bits >> (p[11] != 0 ? x & 7 : 7 - (x & 7))) & 1) != 0;
+                  uint row = i.y, first = i.x * 4;
+                  if (first >= p[2] || row >= p[3]) return;
+                  uint address = p[0] + row * p[1] + first * p[4];
+                  uint y = p[6] + row * p[7];
+                  uint line = y & 7, bits = (line < 4 ? p[9] : p[10]) >> ((line & 3) * 8);
+                  if (p[4] == 4 && (address & 15) == 0 && first + 3 < p[2] && p[17] == 0) {
+                      uint4 x = p[5] + first + uint4(0, 1, 2, 3);
+                      uint4 shifts = p[11] != 0 ? x & 7 : 7 - (x & 7);
+                      bool4 fg = p[8] == 0 ? bool4(true) : ((uint4(bits) >> shifts) & 1) != 0;
+                      device uint4 *pixels = (device uint4 *)(v + address);
+                      *pixels = (*pixels & select(uint4(p[15]), uint4(p[14]), fg))
+                                ^ select(uint4(p[21]), uint4(p[16]), fg);
+                      return;
                   }
-                  uint s = fg ? p[12] : p[13], old = 0;
-                  if (p[4] == 4 && (address & 3) == 0) old = *((device uint *)(v + address));
-                  else if (p[4] == 2 && (address & 1) == 0) old = *((device ushort *)(v + address));
-                  else for (uint k = 0; k < p[4]; ++k) old |= uint(v[address + k]) << (k * 8);
-                  if (p[17] == 1) return;
-                  if (p[17] == 4 || p[17] == 5) {
-                      bool equal = ((p[18] != 0 ? s : old) & p[20]) == (p[19] & p[20]);
-                      if (p[17] == 5 ? equal : !equal) return;
+                  for (uint column = first; column < min(first + 4, p[2]); ++column) {
+                      uint address = p[0] + row * p[1] + column * p[4];
+                      uint x = p[5] + column;
+                      bool fg = p[8] == 0 || ((bits >> (p[11] != 0 ? x & 7 : 7 - (x & 7))) & 1) != 0;
+                      uint s = fg ? p[12] : p[13], old = 0;
+                      if (p[4] == 4 && (address & 3) == 0) old = *((device uint *)(v + address));
+                      else if (p[4] == 2 && (address & 1) == 0) old = *((device ushort *)(v + address));
+                      else for (uint k = 0; k < p[4]; ++k) old |= uint(v[address + k]) << (k * 8);
+                      if (p[17] == 1) return;
+                      if (p[17] == 4 || p[17] == 5) {
+                          bool equal = ((p[18] != 0 ? s : old) & p[20]) == (p[19] & p[20]);
+                          if (p[17] == 5 ? equal : !equal) continue;
+                      }
+                      uint value = (old & (fg ? p[14] : p[15])) ^ (fg ? p[16] : p[21]);
+                      if (p[4] == 4 && (address & 3) == 0) *((device uint *)(v + address)) = value;
+                      else if (p[4] == 2 && (address & 1) == 0) *((device ushort *)(v + address)) = ushort(value);
+                      else for (uint k = 0; k < p[4]; ++k) v[address + k] = uchar(value >> (k * 8));
                   }
-                  uint value = (old & (fg ? p[14] : p[15])) ^ (fg ? p[16] : p[21]);
-                  if (p[4] == 4 && (address & 3) == 0) *((device uint *)(v + address)) = value;
-                  else if (p[4] == 2 && (address & 1) == 0) *((device ushort *)(v + address)) = ushort(value);
-                  else for (uint k = 0; k < p[4]; ++k) v[address + k] = uchar(value >> (k * 8));
               }
               """, options: nil),
               let function = library.makeFunction(name: "rectangleFill"),
@@ -105,7 +115,7 @@ final class MetalRectangle {
         encoder.setComputePipelineState(raster)
         encoder.setBuffer(memory, offset: 0, index: 0)
         encoder.setBytes(&parameters, length: parameters.count * 4, index: 1)
-        encoder.dispatchThreads(MTLSize(width: columns, height: rows, depth: 1),
+        encoder.dispatchThreads(MTLSize(width: (columns + 3) / 4, height: rows, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: raster.threadExecutionWidth * 2, height: 2, depth: 1))
         encoder.endEncoding()
         command.commit()

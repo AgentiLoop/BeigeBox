@@ -68,21 +68,27 @@ public final class MetalScanout: @unchecked Sendable {
         try self.init(device: device, vram: video.vram, size: ATIRage.vramSize)
     }
 
-    /// Copy what the CRTC is showing — the picture and the cursor's image — into a frame the
-    /// GPU owns, and make it the one the window draws next. Called by the thread that writes
-    /// video memory, between its writes, so the copy is one moment of the guest's screen.
-    /// Returns false, having copied nothing, while every other frame is still being drawn
-    /// from; the caller tries again later rather than wait for the GPU.
+    /// Copy the framebuffer and cursor with the GPU while the emulation thread owns VRAM.
+    /// Wait before returning so guest stores cannot race the copy. The window continues
+    /// drawing its previous immutable capture; if no frame is free, keep that picture.
     public func capture(_ state: DisplayState) -> Bool {
         let free = lock.withLock { frames.indices.first { $0 != latest?.frame && frames[$0].inFlight == 0 } }
-        guard let free else { return false }
-        let source = UnsafeRawPointer(vram.contents()), target = frames[free].buffer.contents()
+        guard let free, let command = queue.makeCommandBuffer(),
+              let encoder = command.makeBlitCommandEncoder() else { return false }
         func copy(_ offset: Int, _ count: Int) {
             let from = min(max(0, offset), vramSize), length = min(max(0, count), vramSize - from)
-            (target + from).copyMemory(from: source + from, byteCount: length)
+            guard length > 0 else { return }
+            // Metal buffer blits require four-byte alignment, including their length.
+            let aligned = from & ~3, end = min(vramSize, (from + length + 3) & ~3)
+            encoder.copy(from: vram, sourceOffset: aligned, to: frames[free].buffer,
+                         destinationOffset: aligned, size: end - aligned)
         }
         copy(state.start, state.pitch * state.height)
-        if state.cursorVisible { copy(state.cursorBase, 1024) } // 64 rows of 16 bytes
+        if state.cursorVisible { copy(state.cursorBase, 1024) }
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else { return false }
         lock.withLock { latest = (free, state) }
         return true
     }

@@ -9,8 +9,8 @@ import Metal
 /// drifting apart except this comparison, which is why it covers every depth the CRTC offers
 /// rather than a sample of them.
 final class MetalScanoutTests: XCTestCase {
-    private var video: ATIRage!
-    private var scanout: MetalScanout!
+    private var video = ATIRage()
+    private var scanout: MetalScanout?
     /// The smallest screen `displayState()` accepts is 64 × 64.
     private let width = 64, height = 72
 
@@ -44,7 +44,7 @@ final class MetalScanoutTests: XCTestCase {
     /// Both pictures of the current screen, the GPU's first.
     private func bothScanouts() throws -> (gpu: [UInt8], cpu: [UInt8]) {
         let state = try XCTUnwrap(video.displayState())
-        let gpu = try scanout.render(state)
+        let gpu = try XCTUnwrap(scanout).render(state)
         let cpu = try XCTUnwrap(video.snapshot())
         XCTAssertEqual([gpu.width, gpu.height], [cpu.width, cpu.height])
         return (gpu.pixels, cpu.pixels)
@@ -110,7 +110,7 @@ final class MetalScanoutTests: XCTestCase {
         programCRTC(depthCode: 2)
         let state = try XCTUnwrap(video.displayState())
         let target = (width: width * 4, height: height * 2) // twice as much room across as down
-        let frame = try scanout.render(state, width: target.width, height: target.height)
+        let frame = try XCTUnwrap(scanout).render(state, width: target.width, height: target.height)
         XCTAssertEqual([frame.width, frame.height], [target.width, target.height])
         let shown = width * 2, margin = (target.width - shown) / 2
         func pixel(_ x: Int, _ y: Int) -> [UInt8] {
@@ -137,6 +137,7 @@ final class MetalScanoutTests: XCTestCase {
     /// a picture already captured. The cursor's image, kept outside the picture, is part of
     /// the frame. The next capture shows what was written since.
     func testWindowDrawsTheCapturedFrameWhateverIsWrittenAfterwards() throws {
+        let scanout = try XCTUnwrap(scanout)
         XCTAssertNil(try scanout.renderCaptured(), "nothing to draw before the first capture")
         programCRTC(depthCode: 6)
         set(0x14, UInt32(width / 8 + 3) << 22 | 0x90) // screen at 0x480, pitch 24 pixels wider
@@ -161,6 +162,7 @@ final class MetalScanoutTests: XCTestCase {
     /// three held by a command buffer that has not run, a capture is refused; once those
     /// buffers have completed it succeeds again.
     func testCaptureNeverOverwritesAFrameTheGPUStillDrawsFrom() throws {
+        let scanout = try XCTUnwrap(scanout)
         programCRTC(depthCode: 2)
         let state = try XCTUnwrap(video.displayState())
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
@@ -191,6 +193,7 @@ final class MetalScanoutTests: XCTestCase {
     }
 
     func testCaptureLatencyBenchmark() throws {
+        let scanout = try XCTUnwrap(scanout)
         guard ProcessInfo.processInfo.environment["BEIGEBOX_CAPTURE_BENCHMARK"] != nil else {
             throw XCTSkip("Opt-in release capture benchmark")
         }
@@ -219,6 +222,7 @@ final class MetalScanoutTests: XCTestCase {
     
 
     func testPaced60HzScanoutCost() throws {
+        let scanout = try XCTUnwrap(scanout)
         guard ProcessInfo.processInfo.environment["BEIGEBOX_PACED_BENCHMARK"] == "1" else {
             throw XCTSkip("Opt-in release 60 Hz scanout benchmark; not guest animation FPS")
         }

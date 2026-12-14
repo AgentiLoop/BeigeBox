@@ -110,6 +110,36 @@ func testPrintCompiledArithmeticAndMemoryThroughput() throws {
         XCTAssertEqual(machine.cpu.gpr[3], 0)
     }
 
+    func testPrintCompiledComplementedLogicThroughput() throws {
+        for (name, xo): (String, UInt32) in [("nor", 124), ("eqv", 284), ("orc", 412), ("nand", 476)] {
+            let instruction = UInt32(31 << 26 | 3 << 21 | 3 << 16 | 4 << 11) | xo << 1
+            let machine = try machine([UInt32](repeating: instruction, count: 15) + [0x4BFF_FFC4])
+            let initial: UInt32 = 0x1234_5678, operand: UInt32 = 0xA5A5_5A5A
+            machine.cpu.gpr[3] = initial
+            machine.cpu.gpr[4] = operand
+            guard machine.cpu.enableJIT() else { throw XCTSkip("JIT unavailable") }
+            let steps = 20_000_000
+            try machine.run(steps / 10)
+            var samples: [Double] = []
+            for _ in 0..<7 {
+                let started = ProcessInfo.processInfo.systemUptime
+                try machine.run(steps)
+                samples.append(Double(steps) / (ProcessInfo.processInfo.systemUptime - started) / 1e6)
+            }
+            print("THROUGHPUT compiled \(name) median \(samples.sorted()[3]) M steps/s; samples \(samples)")
+            // An even number of operations: two applications give the final value.
+            let expected: UInt32
+            switch xo {
+            case 124: expected = initial & ~operand
+            case 284: expected = initial
+            default: expected = initial | ~operand
+            }
+            XCTAssertEqual(machine.cpu.gpr[3], expected)
+            XCTAssertEqual(machine.cpu.gpr[4], operand)
+            XCTAssertEqual(machine.cpu.retired, 142_000_000)
+        }
+    }
+
     /// Skipped guest time, which is what a rested guest costs the host.
     func testPrintIdleThroughput() throws {
         let machine = try machine([0x4800_0000])

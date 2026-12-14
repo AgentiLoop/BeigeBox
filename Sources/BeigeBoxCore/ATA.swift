@@ -290,6 +290,15 @@ public final class ATAChannel {
 
     public func read(register: Int, width: Int) -> UInt32 {
         if register == 0 {
+            let end = pendingRead == nil ? buffer.count : readBlockEnd
+            if width == 4, bufferIndex + 4 <= min(buffer.count, end) {
+                let index = bufferIndex
+                let value = UInt32(buffer[index]) << 24 | UInt32(buffer[index + 1]) << 16
+                    | UInt32(buffer[index + 2]) << 8 | UInt32(buffer[index + 3])
+                bufferIndex += 4
+                if bufferIndex == end { bufferDrained() }
+                return value
+            }
             var value: UInt32 = 0
             for _ in 0..<(width == 4 ? 2 : 1) { value = value << 16 | UInt32(readDataWord().byteSwapped) }
             return value

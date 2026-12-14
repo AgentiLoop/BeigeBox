@@ -397,11 +397,11 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         // Mesa r128UpdateTextureEnv uses RGB bypass for GL_REPLACE and
         // complemented texture factors for modulation (Cf * (1 - Ct)).
         guard combine & ~UInt32(0x0E3F_FCFF) == 0,
-              [UInt32(0), 1, 2, 3, 6, 9].contains(combine & 15),
-              (combine >> 4 & 15 == 4 || (combine >> 4 & 15 == 5 && combine & 15 == 3)),
+              [UInt32(0), 1, 2, 3, 4, 5, 6, 9].contains(combine & 15),
+              (combine >> 4 & 15 == 4 || (combine >> 4 & 15 == 5 && (3...5).contains(combine & 15))),
               combine >> 10 & 15 == 4,
-              [UInt32(0), 1, 2, 3, 6].contains(combine >> 14 & 15),
-              (combine >> 18 & 15 == 6 || (combine >> 18 & 15 == 7 && combine >> 14 & 15 == 3)),
+              (0...6).contains(combine >> 14 & 15),
+              (combine >> 18 & 15 == 6 || (combine >> 18 & 15 == 7 && (3...5).contains(combine >> 14 & 15))),
               [UInt32(1), 2].contains(combine >> 25 & 7) else {
             throw unsupported(0x1CB4)
         }
@@ -464,7 +464,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             switch operation {
             case 0, 1: channel = texel
             case 2: channel = input
-            case 3: channel = (texel * input + 127) / 255
+            case 3...5: channel = min(255, (texel * input * (1 << (operation - 3)) + 127) / 255)
             case 6: channel = min(255, texel + input)
             default: channel = (input * (255 - (sample >> 24)) + texel * (sample >> 24) + 127) / 255
             }

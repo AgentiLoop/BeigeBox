@@ -257,6 +257,45 @@ func testPrintCompiledShortBlockThroughput() throws {
         }
     }
 
+func testPrintCompiledRAMMemoryThroughput() throws {
+        for translated in [false, true] {
+            for (name, op, width): (String, UInt32, Int) in [
+                ("lbz", 34, 1), ("lhz", 40, 2), ("lwz", 32, 4),
+                ("stb", 38, 1), ("sth", 44, 2), ("stw", 36, 4)
+            ] {
+                let instruction = op << 26 | 3 << 21 | 4 << 16
+                let machine = try machine([UInt32](repeating: instruction, count: 15) + [0x4BFF_FFC4])
+                machine.cpu.gpr[3] = 0xA1B2_C3D4
+                machine.cpu.gpr[4] = translated ? 0x1004_0000 : 0x40000
+                if translated {
+                    machine.cpu.dbat = [0x1000_001E, 0x0000_0002] + [UInt32](repeating: 0, count: 6)
+                    machine.cpu.msr = PowerPC750.msrDR
+                }
+                try machine.bus.write(0x40000, value: 0x89AB_CDEF)
+                guard machine.cpu.enableJIT() else { throw XCTSkip("JIT unavailable") }
+                let steps = 8_000_000
+                try machine.run(steps / 10)
+                var samples: [Double] = []
+                for _ in 0..<7 {
+                    let started = ProcessInfo.processInfo.systemUptime
+                    try machine.run(steps)
+                    samples.append(Double(steps) / (ProcessInfo.processInfo.systemUptime - started) / 1e6)
+                }
+                print("THROUGHPUT compiled RAM \(name) \(translated ? "translated" : "real") median \(samples.sorted()[3]) M steps/s; samples \(samples)")
+                let loading = op == 34 || op == 40 || op == 32
+                let expected: UInt32 = width == 1 ? 0x89 : width == 2 ? 0x89AB : 0x89AB_CDEF
+                XCTAssertEqual(machine.cpu.gpr[3], loading ? expected : 0xA1B2_C3D4)
+                let stored: UInt32 = width == 1 ? 0xD4AB_CDEF : width == 2 ? 0xC3D4_CDEF : 0xA1B2_C3D4
+                XCTAssertEqual(try machine.bus.read(0x40000), loading ? 0x89AB_CDEF : stored)
+                XCTAssertEqual(machine.cpu.retired, 56_800_000)
+                XCTAssertEqual(machine.cpu.elapsedCycles, machine.cpu.retired)
+                XCTAssertEqual(machine.cpu.jitCounts.instructions, machine.cpu.retired)
+            }
+        }
+    }
+
+    
+
     /// Skipped guest time, which is what a rested guest costs the host.
     func testPrintIdleThroughput() throws {
         let machine = try machine([0x4800_0000])

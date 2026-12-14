@@ -106,7 +106,7 @@ public final class OpenFirmwareClient {
     /// published and does not program the CRTC itself.
     public static let displayBase: UInt32 = 0x8100_0000
     public static let displayRegisterBase: UInt32 = 0x8080_0000
-    public static let displayWidth = 640, displayHeight = 480, displayDepth = 8
+    public static let displayWidth = 640, displayHeight = 480, displayDepth = 32
     private var properties: [UInt32: [String: [UInt8]]] = [:]
     private var propertyAddresses: [UInt32: [String: UInt32]] = [:]
     private var instances: [UInt32: UInt32] = [:]
@@ -217,7 +217,7 @@ public final class OpenFirmwareClient {
             // not have: it left the pixel mask 0 and the screen white), one for
             // ATY,mach64_3DU and one for ATY,mach64_3DUPro. The kernel matches its own
             // framebuffer driver on device_type display.
-            6: ["name": text("ATY,mach64_3DUPro"), "device_type": text("display"),
+            6: ["name": text("display"), "device_type": text("display"),
                  "reg": cell(0x9000) + cell(0) + cell(0) + cell(0) + cell(0),
                  "assigned-addresses": cell(0x8200_9010) + cell(0) + cell(Self.displayBase) + cell(0) + cell(0x100_0000)
                     + cell(0x8200_9018) + cell(0) + cell(Self.displayRegisterBase) + cell(0) + cell(0x1000),

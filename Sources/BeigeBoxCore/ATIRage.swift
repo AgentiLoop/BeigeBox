@@ -571,7 +571,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         let code: UInt32 = depth == 8 ? 2 : depth == 16 ? 3 : depth == 32 ? 6 : 2
         registers[0] = (registers[0] & 0x0000_FFFF) | UInt32((width / 8) - 1) << 16
         registers[0x08 / 4] = (registers[0x08 / 4] & 0x0000_FFFF) | UInt32(height - 1) << 16
-        registers[0x14 / 4] = UInt32(width * depth / 8 / 8) << 22
+        registers[0x14 / 4] = UInt32(width / 8) << 22
         registers[0x1C / 4] = 0x0200_0000 | (code << 8)
     }
 

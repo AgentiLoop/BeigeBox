@@ -310,7 +310,7 @@ final class JITEngine {
         }
         let count = Int(found.pointee.count)
         guard count > 0 else { return 0 }
-        let stored = UnsafeRawPointer(bitPattern: found.pointee.code - UInt(count * 4))!
+        guard let stored = UnsafeRawPointer(bitPattern: found.pointee.code - UInt(count * 4)) else { return 0 }
         // The first word was checked above; one-word blocks need no second comparison.
         let unchanged: Bool
         if count == 1 { unchanged = true }
@@ -475,7 +475,10 @@ final class JITEngine {
         for (index, word) in words.enumerated() {
             target.storeBytes(of: word.bigEndian, toByteOffset: index * 4, as: UInt32.self)
         }
-        code.withUnsafeBytes { (target + words.count * 4).copyMemory(from: $0.baseAddress!, byteCount: code.count * 4) }
+        code.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            (target + words.count * 4).copyMemory(from: base, byteCount: bytes.count)
+        }
         pthread_jit_write_protect_np(1)
         sys_icache_invalidate(target, bytes)
         used += bytes

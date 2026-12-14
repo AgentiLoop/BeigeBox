@@ -73,6 +73,66 @@ final class MetalRectangleTests: XCTestCase {
         XCTAssertEqual(gpu.operations, 24)
     }
 
+    func testRasterTruthTablesMatchEveryMixWithoutComparisonSkips() throws {
+        let video = ATIRage(), gpu = try backend(video)
+        let width = 257, height = 259
+        func mix(_ code: UInt32, _ d: UInt32, _ s: UInt32) -> UInt32 {
+            switch code {
+            case 0: return ~d
+            case 1: return 0
+            case 2: return .max
+            case 3: return d
+            case 4: return ~s
+            case 5: return d ^ s
+            case 6: return ~d ^ s
+            case 7: return s
+            case 8: return ~d | ~s
+            case 9: return d | ~s
+            case 10: return ~d | s
+            case 11: return d | s
+            case 12: return d & s
+            case 13: return ~d & s
+            case 14: return d & ~s
+            default: return ~d & ~s
+            }
+        }
+        for bytes in [1, 2, 4] {
+            for code: UInt32 in 0..<16 {
+                let length = width * height * bytes
+                var expected = (0..<length).map { UInt8(truncatingIfNeeded: $0 &* 17 ^ ($0 >> 8)) }
+                expected.withUnsafeBufferPointer { video.vram.update(from: $0.baseAddress!, count: length) }
+                var op = ATIRage.Rectangle()
+                op.width = width; op.height = height; op.destinationPitch = width
+                op.right = width - 1; op.bottom = height - 1; op.bytes = bytes
+                op.foregroundSource = 1; op.backgroundSource = 0
+                op.foregroundColor = 0x12345678; op.backgroundColor = 0xABCDEF01
+                op.foregroundMix = code; op.backgroundMix = 15 - code
+                op.writeMask = code & 1 == 0 ? .max : 0xA55AC33C
+                op.firstPixelAtLSB = code & 2 != 0
+                let pattern: UInt64 = 0xA731895EE1693C87
+                op.monoPattern = pattern
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let bit = op.firstPixelAtLSB ? x & 7 : 7 - (x & 7)
+                        let foreground = (pattern >> ((y & 7) * 8 + bit)) & 1 != 0
+                        let color = foreground ? op.foregroundColor : op.backgroundColor
+                        for byte in 0..<bytes {
+                            let address = (y * width + x) * bytes + byte
+                            let old = UInt32(expected[address])
+                            let mask = (op.writeMask >> (byte * 8)) & 255
+                            let result = mix(foreground ? code : 15 - code, old, color >> (byte * 8))
+                            expected[address] = UInt8(truncatingIfNeeded: (old & ~mask) | (result & mask))
+                        }
+                    }
+                }
+                XCTAssertTrue(gpu.draw(op))
+                XCTAssertEqual(Array(UnsafeBufferPointer(start: video.vram, count: length)), expected,
+                               "bytes \(bytes), mix \(code)")
+            }
+        }
+        XCTAssertEqual(gpu.operations, 48)
+    }
+
     func testFillsMatchCPUForEveryPixelWidthAndRowDirection() throws {
         let video = ATIRage(), length = 16384
         let gpu = try backend(video)

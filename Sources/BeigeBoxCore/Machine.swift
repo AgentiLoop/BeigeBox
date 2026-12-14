@@ -166,6 +166,24 @@ public final class Machine {
         usb = controller
     }
 
+    /// Optional experimental PCI card; onboard mach64 remains the firmware/live display.
+    public private(set) var rage128Pro: ATIRage128Pro?
+    /// Model-assigned slot, separate from onboard video (18) and USB (13).
+    public static let rage128ProSlot = 14
+
+    /// Attach before boot so PCI enumeration can discover the card. No Mac ROM or
+    /// firmware/live-window display selection is supplied by this attachment.
+    public func attachRage128Pro() throws {
+        guard rage128Pro == nil else {
+            throw EmulationError.configuration("A Rage 128 Pro card is already attached")
+        }
+        let card = ATIRage128Pro()
+        try grackle.attachPCIConfiguration(device: Self.rage128ProSlot, configuration: card)
+        pciMemory.attach(card)
+        pciIO.attach(card)
+        rage128Pro = card
+    }
+
     /// Attach a CD image as a SCSI CD-ROM on the internal MESH bus.
     public func attachSCSICDROM(image: URL, id: Int = 3) throws {
         heathrow.mesh.targets[id] = SCSICDROM(image: try BlockImage(url: image, readOnly: true))
@@ -185,7 +203,7 @@ public final class Machine {
     public func reset() {
         resetRequested = false
         resetCount += 1
-        cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset(); usb?.reset()
+        cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset(); usb?.reset(); rage128Pro?.reset()
         viaPhase = 0; ethernetPhase = 0; videoBlank = false
     }
 

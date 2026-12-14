@@ -14,7 +14,7 @@ public protocol SCSITarget: AnyObject {
 /// The INQUIRY identity is that of an Apple-branded Sony CD-ROM drive, which
 /// the Apple CD-ROM driver on Mac OS media recognizes.
 public final class SCSICDROM: SCSITarget {
-    let image: any OpticalMedia
+    private(set) var image: (any OpticalMedia)?
     var blockSize = 2048
     var sense: (key: UInt8, asc: UInt8) = (0, 0)
     var pendingModeSelect = 0
@@ -22,9 +22,23 @@ public final class SCSICDROM: SCSITarget {
     private var preventRemoval = false
 
     public init(image: BlockImage) { self.image = image }
-    public init(media: any OpticalMedia) { image = media }
+    public init(media: (any OpticalMedia)?) { image = media }
 
-    var blocks: Int { Int(image.size) / blockSize }
+    var blocks: Int { Int(image?.size ?? 0) / blockSize }
+
+    public func replaceMedia(_ medium: (any OpticalMedia)?) throws {
+        guard !preventRemoval || ejected || image?.isPresent != true else {
+            throw EmulationError.configuration("Eject the CD/DVD inside the guest first")
+        }
+        if let medium {
+            guard medium.isPresent, medium.size >= 2048, medium.size % 2048 == 0,
+                  medium.size / UInt64(blockSize) <= UInt64(UInt32.max) else {
+                throw EmulationError.configuration("Invalid or unavailable CD/DVD")
+            }
+        }
+        image = medium; ejected = false; pendingModeSelect = 0
+        sense = (0x06, 0x28)
+    }
 
     private func check(_ key: UInt8, _ asc: UInt8) -> ([UInt8], Int, UInt8) {
         sense = (key, asc); return ([], 0, 0x02)
@@ -33,11 +47,11 @@ public final class SCSICDROM: SCSITarget {
     public func execute(_ c: [UInt8]) -> (dataIn: [UInt8], dataOutLength: Int, status: UInt8) {
         guard let op = c.first, c.count >= MESH.cdbLength(op) else { return check(0x05, 0x24) }
         func be(_ k: Int, _ n: Int) -> Int { (0..<n).reduce(0) { $0 << 8 | Int(c[k + $1]) } }
-        if ![0x03, 0x12, 0x1B, 0x1E].contains(op) && (ejected || !image.isPresent) {
-            return check(0x02, 0x3A)
-        }
         if op != 0x03 && op != 0x12 && sense.key == 0x06 {
             return check(0x06, 0x28)
+        }
+        if ![0x03, 0x12, 0x1B, 0x1E].contains(op) && (ejected || image?.isPresent != true) {
+            return check(0x02, 0x3A)
         }
         switch op {
         case 0x1B:
@@ -46,7 +60,7 @@ public final class SCSICDROM: SCSITarget {
                     guard !preventRemoval else { return check(0x05, 0x53) }
                     ejected = true // Guest-only eject; never eject or unmount host media.
                 } else {
-                    guard image.isPresent else { return check(0x02, 0x3A) }
+                    guard image?.isPresent == true else { return check(0x02, 0x3A) }
                     ejected = false; sense = (0x06, 0x28)
                     return ([], 0, 0)
                 }
@@ -77,6 +91,7 @@ public final class SCSICDROM: SCSITarget {
             if op == 0x08 && count == 0 { count = 256 }
             guard lba + count <= blocks else { return check(0x05, 0x21) }
             guard count <= (32 * 1024 * 1024) / blockSize else { return check(0x05, 0x24) }
+            guard let image else { return check(0x02, 0x3A) }
             sense = (0, 0)
             do {
                 let data = try image.readBytes(UInt64(lba) * UInt64(blockSize), count: count * blockSize)
@@ -107,7 +122,7 @@ public final class SCSICDROM: SCSITarget {
             return ([], length, 0)
         case 0x43:
             let msf = c[1] & 0x02 != 0
-            let total = Int(image.size) / 2048
+            let total = Int(image?.size ?? 0) / 2048
             // One synthetic data track, not the host audio/session TOC.
             guard c[2] & 0x0F == 0, c[6] <= 1 || c[6] == 0xAA,
                   !msf || total + 150 < 256 * 4500 else { return check(0x05, 0x24) }
@@ -174,6 +189,14 @@ public final class MESH {
     var dmaActive = false
 
     public init() {}
+
+    public func replaceCDMedia(_ media: (any OpticalMedia)?, id: Int = 3) throws {
+        guard let drive = targets[id] as? SCSICDROM else {
+            throw EmulationError.configuration("No SCSI CD/DVD drive; choose Start first")
+        }
+        guard !busy else { throw EmulationError.configuration("SCSI transfer in progress; try again after the guest finishes") }
+        try drive.replaceMedia(media)
+    }
 
     /// Hard reset: registers return to their startup values and the bus is released.
     /// Attached targets stay attached.

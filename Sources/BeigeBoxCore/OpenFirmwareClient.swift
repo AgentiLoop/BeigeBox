@@ -261,7 +261,7 @@ public final class OpenFirmwareClient {
             16: ["name": text("mac-parts"), "device_type": text("mac-parts")],
             // IEEE 1275-1994 3.5: /options publishes the configuration variables.
             // Mac OS X Server 1.2's loader reads them and stops when the node is absent.
-            17: ["name": text("options"), "boot-device": text("/boot-disk"), "boot-file": text(""),
+            17: ["name": text("options"), "boot-device": text("/boot-disk"), "boot-file": text(""), "boot-args": text(kernelArguments),
                  "default-boot-device": text("/boot-disk"), "input-device": text("kbd"),
                  "output-device": text("screen"), "auto-boot?": text("true"),
                  "use-nvramrc?": text("false"), "nvramrc": text("")],

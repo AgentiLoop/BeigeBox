@@ -215,7 +215,7 @@ public final class PowerPC750 {
             fetchPage = pc & ~0xFFF
             fetchBase = pointer
         }
-        return fetchBase! + Int(pc & 0xFFF)
+        return fetchBase.map { $0 + Int(pc & 0xFFF) }
     }
 
     /// `count` instructions were completed by compiled code: what `step` counts for each.
@@ -660,8 +660,14 @@ public final class PowerPC750 {
         case 1: return xer
         case 8: return lr
         case 9: return ctr
-        case 936, 937, 938, 939, 940, 941, 942, 943: // user-readable performance monitor copies
-            return performance[[936: 0, 940: 1, 937: 2, 938: 3, 941: 4, 942: 5, 939: 6, 943: 7][number]!]
+        case 936: return performance[0] // user-readable performance monitor copies
+        case 940: return performance[1]
+        case 937: return performance[2]
+        case 938: return performance[3]
+        case 941: return performance[4]
+        case 942: return performance[5]
+        case 939: return performance[6]
+        case 943: return performance[7]
         default: break
         }
         try supervisor()
@@ -679,7 +685,10 @@ public final class PowerPC750 {
         case 536...543: return dbat[number - 536]
         case 952: return performance[0]
         case 956: return performance[1]
-        case 953, 954, 957, 958: return performance[[953: 2, 954: 3, 957: 4, 958: 5][number]!]
+        case 953: return performance[2]
+        case 954: return performance[3]
+        case 957: return performance[4]
+        case 958: return performance[5]
         case 955: return performance[6]
         case 959: return performance[7]
         case 1008: return hid0
@@ -718,7 +727,10 @@ public final class PowerPC750 {
         case 536...543: dbat[number - 536] = value
         case 952: performance[0] = value
         case 956: performance[1] = value
-        case 953, 954, 957, 958: performance[[953: 2, 954: 3, 957: 4, 958: 5][number]!] = value
+        case 953: performance[2] = value
+        case 954: performance[3] = value
+        case 957: performance[4] = value
+        case 958: performance[5] = value
         case 955: performance[6] = value
         case 959: performance[7] = value
         case 1008: hid0 = value & ~0x0000_0C00 // ICFI/DCFI flash invalidates complete immediately.

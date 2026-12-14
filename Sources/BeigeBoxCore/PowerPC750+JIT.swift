@@ -119,10 +119,16 @@ private func processor<Result>(_ raw: UnsafeMutableRawPointer, _ body: (PowerPC7
     Unmanaged<PowerPC750>.fromOpaque(raw)._withUnsafeGuaranteedRef(body)
 }
 private let jitLoadEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> UInt64 = { raw, ea, info in
-    processor(raw) { $0.jitLoad(ea, info) }
+    processor(raw) { cpu in
+        if info & 7 == 4 { return cpu.jitLoad(ea, info, width: 4) }
+        return cpu.jitLoad(ea, info, width: Int(info & 7))
+    }
 }
 private let jitStoreEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32, UInt32) -> UInt32 = { raw, ea, value, info in
-    processor(raw) { $0.jitStore(ea, value, info) }
+    processor(raw) { cpu in
+        if info & 7 == 4 { return cpu.jitStore(ea, value, info, width: 4) }
+        return cpu.jitStore(ea, value, info, width: Int(info & 7))
+    }
 }
 private let jitExecuteEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> Void = { raw, instruction, pc in
     processor(raw) { cpu in
@@ -182,8 +188,8 @@ extension PowerPC750 {
     /// A load for compiled code: the value, or bit 32 set if the interpreter must run the
     /// instruction (it faults, or cannot be done here). `info` is the width and, above bit
     /// 8, the instruction's index in its block.
-    @inline(__always) func jitLoad(_ ea: UInt32, _ info: UInt32) -> UInt64 {
-        let width = Int(info & 7), index = Int(info >> 8)
+    @inline(__always) func jitLoad(_ ea: UInt32, _ info: UInt32, width: Int) -> UInt64 {
+        let index = Int(info >> 8)
         do {
             if width == 1 || (ea & 0xFFF) <= UInt32(0x1000 - width) {
                 let physical = try translate(ea, kind: .read)
@@ -207,8 +213,8 @@ extension PowerPC750 {
     /// A store for compiled code: 0 done, 1 the interpreter must run the instruction, 2 done
     /// and the block must end here (it wrote into its own code, or it was not worth
     /// deciding whether it had).
-    @inline(__always) func jitStore(_ ea: UInt32, _ value: UInt32, _ info: UInt32) -> UInt32 {
-        let width = Int(info & 7), index = Int(info >> 8)
+    @inline(__always) func jitStore(_ ea: UInt32, _ value: UInt32, _ info: UInt32, width: Int) -> UInt32 {
+        let index = Int(info >> 8)
         do {
             if width == 1 || (ea & 0xFFF) <= UInt32(0x1000 - width) {
                 let physical = try translate(ea, kind: .write)

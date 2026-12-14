@@ -91,11 +91,12 @@ public final class OpenFirmwareClient {
                                                   "/mac-io/floppy": 10, "/mac-io/via-cuda": 11, "/mac-io/ide": 12,
                                                   "/mac-io": 13, "/packages": 14,
                                                   "/packages/obp-tftp": 15, "/packages/mac-parts": 16,
-                                                  "/options": 17, "/mmu": 18, "/aliases": 19, "/mac-io/nvram": 20, "/pci": 21]
+                                                  "/options": 17, "/mmu": 18, "/aliases": 19, "/mac-io/nvram": 20, "/pci": 21,
+                                                  "/PowerPC,750": 22]
     /// The mac-io controller is PCI device 16; its on-chip devices remain its children.
     private var parents: [UInt32: UInt32] = [2: 1, 3: 1, 4: 1, 5: 1, 6: 21,
                                              7: 13, 8: 13, 9: 13, 10: 13, 11: 13, 12: 13, 13: 21, 14: 1,
-                                             15: 14, 16: 14, 17: 1, 18: 1, 19: 1, 20: 13, 21: 1]
+                                             15: 14, 16: 14, 17: 1, 18: 1, 19: 1, 20: 13, 21: 1, 22: 1]
     /// Where this firmware puts the mac-io controller. A firmware assignment, not a
     /// measured board reset: `boot` programs the same value into Heathrow's BAR, and
     /// the /mac-io node publishes it as AAPL,address.
@@ -169,6 +170,10 @@ public final class OpenFirmwareClient {
                 "bootpath": text(bootFile)],
             3: ["name": text("memory"), "device_type": text("memory"),
                 "reg": cell(0) + cell(UInt32(machine.bus.ramSize))],
+            22: ["name": text("PowerPC,750"), "device_type": text("cpu"),
+                 "reg": cell(0), "state": text("running"),
+                 "clock-frequency": cell(UInt32(machine.cuda.instructionsPerSecond)),
+                 "timebase-frequency": cell(UInt32(machine.cuda.instructionsPerSecond / 9))],
             4: ["name": text("openprom"), "model": text("BeigeBox original firmware")],
             5: ["name": text("boot-disk"), "device_type": text("block")],
             // The platform nodes Rhapsody's kernel walks. It finds the I/O base from a
@@ -176,6 +181,7 @@ public final class OpenFirmwareClient {
             // and adds the two. The offsets are this machine's modeled Heathrow decodes;
             // the base is the firmware assignment `boot` writes to Heathrow's BAR.
             13: ["name": text("pci106b,10"), "device_type": text("dbdma"),
+                "compatible": text("heathrow"),
                 "ranges": cell(0) + cell(0x0200_0000) + cell(0) + cell(Self.platformIOBase) + cell(0x8_0000),
                 "#address-cells": cell(1), "#size-cells": cell(1),
                 "AAPL,address": cell(Self.platformIOBase),

@@ -190,14 +190,15 @@ final class DirectBootTests: XCTestCase {
                         10: ["AAPL,address", "AAPL,connector", "name", "reg"],
                         11: ["AAPL,address", "AAPL,interrupts", "device_type", "interrupts", "name", "reg"],
                         12: ["AAPL,address", "AAPL,interrupts", "device_type", "interrupts", "name", "reg"],
-                        13: ["#address-cells", "#size-cells", "AAPL,address", "assigned-addresses", "device_type", "name", "ranges", "reg"],
+                        13: ["#address-cells", "#size-cells", "AAPL,address", "assigned-addresses", "compatible", "device_type", "name", "ranges", "reg"],
                         14: ["device_type", "name"], 15: ["device_type", "name"], 16: ["device_type", "name"],
                         17: ["auto-boot?", "boot-device", "boot-file", "default-boot-device", "input-device",
                              "name", "nvramrc", "output-device", "use-nvramrc?"],
                         18: ["device_type", "name"], 19: ["cd", "disk", "name", "screen"],
                         20: ["device_type", "name", "reg"],
-                        21: ["#address-cells", "#size-cells", "bus-range", "compatible", "device_type", "name", "ranges"]]
-        for handle in 1...21 {
+                        21: ["#address-cells", "#size-cells", "bus-range", "compatible", "device_type", "name", "ranges"],
+                        22: ["clock-frequency", "device_type", "name", "reg", "state", "timebase-frequency"]]
+        for handle in 1...22 {
             try machine.bus.write(0x4000, value: 0)
             for name in try XCTUnwrap(expected[handle]) {
                 XCTAssertEqual(try service("nextprop", [UInt32(handle), 0x4000, 0x4000],
@@ -875,7 +876,7 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try service("peer", [0], machine: machine, client: client), 1)
         XCTAssertEqual(try service("child", [1], machine: machine, client: client), 2)
         // Check every root, PCI, mac-io and support-package sibling chain to its end.
-        let children: [UInt32: [UInt32]] = [1: [2, 3, 4, 5, 14, 17, 18, 19, 21],
+        let children: [UInt32: [UInt32]] = [1: [2, 3, 4, 5, 14, 17, 18, 19, 21, 22],
                                            21: [6, 13], 13: [7, 8, 9, 10, 11, 12, 20], 14: [15, 16]]
         for (parent, siblings) in children {
             for (index, handle) in siblings.enumerated() {
@@ -890,7 +891,7 @@ final class DirectBootTests: XCTestCase {
                                ("/mac-io/floppy", 10), ("/mac-io/via-cuda", 11), ("/mac-io/ide", 12),
                                ("/ATY,mach64_3DUPro", 6), ("/mac-io", 13), ("/packages", 14),
                                ("/packages/obp-tftp", 15), ("/packages/mac-parts", 16), ("/options", 17),
-                               ("/mmu", 18), ("/aliases", 19), ("/mac-io/nvram", 20), ("/pci", 21)] {
+                               ("/mmu", 18), ("/aliases", 19), ("/mac-io/nvram", 20), ("/pci", 21), ("/PowerPC,750", 22)] {
             for (offset, byte) in (Array(path.utf8) + [0]).enumerated() {
                 try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
             }

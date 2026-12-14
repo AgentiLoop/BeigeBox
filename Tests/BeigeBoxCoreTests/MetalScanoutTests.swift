@@ -190,6 +190,34 @@ final class MetalScanoutTests: XCTestCase {
         XCTAssertTrue(captured, "no frame was released after its command buffer completed")
     }
 
+    func testCaptureLatencyBenchmark() throws {
+        guard ProcessInfo.processInfo.environment["BEIGEBOX_CAPTURE_BENCHMARK"] != nil else {
+            throw XCTSkip("Opt-in release capture benchmark")
+        }
+        video.vram.update(repeating: 0x73, count: ATIRage.vramSize)
+        for (w, h) in [(640, 480), (1280, 960), (1920, 1080)] {
+            set(0x00, UInt32(w / 8 - 1) << 16)
+            set(0x08, UInt32(h - 1) << 16)
+            set(0x14, UInt32(w / 8) << 22 | 0x180)
+            set(0x1C, 0x0200_0600)
+            let state = try XCTUnwrap(video.displayState())
+            for _ in 0..<20 { XCTAssertTrue(scanout.capture(state)) }
+            var samples: [Double] = []
+            for _ in 0..<9 {
+                let start = ProcessInfo.processInfo.systemUptime
+                for _ in 0..<100 { XCTAssertTrue(scanout.capture(state)) }
+                samples.append((ProcessInfo.processInfo.systemUptime - start) * 10)
+            }
+            let frame = try XCTUnwrap(try scanout.renderCaptured())
+            XCTAssertEqual(frame.width, w)
+            XCTAssertEqual(frame.height, h)
+            XCTAssertEqual(Array(frame.pixels.suffix(4)), [0x73, 0x73, 0x73, 0xFF])
+            print("CAPTURE BENCH \(w)x\(h) median \(samples.sorted()[4]) ms/capture")
+        }
+    }
+
+    
+
     /// A CRTC that is off has no state to draw: the window, the screenshot and the tests all
     /// stop at the same place rather than showing a stale picture.
     func testDisabledCRTCHasNothingToDraw() throws {

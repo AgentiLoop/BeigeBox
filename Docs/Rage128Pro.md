@@ -2,11 +2,29 @@
 
 ## Status
 
-`ATIRage128Pro` is an experimental, standalone `BeigeBoxCore` device. It is
-not yet connected to `Machine`, firmware boot, the command line, or the live
-window. This increment does not replace the existing `ATIRage` mach64 card.
-There is no user-selectable Rage 128 Pro option yet, and no Tiger boot or
-native ATI driver compatibility has been demonstrated.
+`ATIRage128Pro` is an experimental `BeigeBoxCore` device with optional machine
+PCI attachment. Call `try machine.attachRage128Pro()` before boot; the card is
+then available as `machine.rage128Pro` at PCI device 14, function 0. Slot 14 is
+a model assignment, not a verified physical-board slot mapping. The existing
+onboard `machine.video` mach64 card remains at device 18 and is not replaced.
+
+Attachment connects configuration, memory and I/O routing, and machine reset.
+Duplicate attachment or an occupied configuration slot throws before adding
+memory/I/O targets. Reset retains the attached object and VRAM, but clears its
+BARs, command decoding, scanout and engine state. No Rage 128 interrupt or DMA
+source is fabricated.
+
+There is no CLI/menu selection or Rage 128 firmware/live-window display path
+yet. The onboard card remains the display owner; no Tiger boot or native ATI
+driver compatibility has been demonstrated.
+
+The attachment regression adds six tests in
+`Tests/BeigeBoxCoreTests/Rage128MachineTests.swift`: default absence and onboard
+configuration preservation, duplicate/occupied-slot rejection, BAR probes,
+framebuffer/MMIO/indirect I/O routing, decode gates and BAR relocation, and
+reset followed by reconfiguration with preserved VRAM. On December 14, 2026:
+`swift test --filter 'Rage128MachineTests|ATIRage128ProTests|ATIEngineTests|ATIDisplayTests|PCIConfigurationTests|MetalScanoutTests|MachineResetTests|DeviceClockTests|QuickDrawAccelerationTests'`
+executed 114 tests, with 2 skipped and zero failures.
 
 The device executes synchronous 2D rectangles and untextured or single-textured
 3D triangles into VRAM. This is software emulation of the guest engine, not
@@ -117,8 +135,8 @@ driver run.
 
 Remaining integration work:
 
-1. Connect an opt-in card to machine PCI routing, display ownership, reset,
-   firmware, and renderer allocation without changing the current default.
+1. Add opt-in display ownership, CLI/menu selection, firmware and renderer
+   allocation; PCI routing and reset are connected without changing the default.
 2. Implement/validate a Mac firmware display path and native-driver setup,
    including PLL, monitor discovery, cursor, and interrupts.
 3. Extend submission/rendering against traces and references, including tiled

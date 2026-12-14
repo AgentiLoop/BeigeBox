@@ -2,24 +2,30 @@ import Foundation
 import Darwin
 
 /// Exact I/O contract for the USB storage transport; not the ATA disk path.
-protocol USBStorageMedium: AnyObject {
+public protocol USBStorageMedium: AnyObject {
     var size: UInt64 { get }
     var readOnly: Bool { get }
+    /// False once the medium has gone (a physical stick pulled out on the host).
+    var isPresent: Bool { get }
     func read(offset: UInt64, count: Int) throws -> [UInt8]
     func write(offset: UInt64, bytes: [UInt8]) throws
     func synchronize() throws
 }
 
-enum USBStorageError: Error { case invalidImage, io, bounds, readOnly }
+extension USBStorageMedium {
+    public var isPresent: Bool { true }
+}
 
-/// Image-only staging backend. Raw devices are deliberately rejected until exclusive
-/// physical-media ownership is implemented. The file lock is advisory, not a disk claim.
-final class USBStorageImage: USBStorageMedium {
-    let size: UInt64
-    let readOnly: Bool
+public enum USBStorageError: Error { case invalidImage, io, bounds, readOnly }
+
+/// Disk-image backend: a regular file, never a device node (USBPhysicalMedium owns those).
+/// The exclusive lock is advisory: it keeps two BeigeBox instances off the same file.
+public final class USBStorageImage: USBStorageMedium {
+    public let size: UInt64
+    public let readOnly: Bool
     private let descriptor: Int32
 
-    init(url: URL, readOnly: Bool = false) throws {
+    public init(url: URL, readOnly: Bool = false) throws {
         var info = stat()
         guard url.isFileURL, lstat(url.path, &info) == 0,
               info.st_mode & S_IFMT == S_IFREG else { throw USBStorageError.invalidImage }
@@ -46,7 +52,7 @@ final class USBStorageImage: USBStorageMedium {
               UInt64(info.st_size) == size else { throw USBStorageError.io }
     }
 
-    func read(offset: UInt64, count: Int) throws -> [UInt8] {
+    public func read(offset: UInt64, count: Int) throws -> [UInt8] {
         try validate(offset, count)
         var bytes = [UInt8](repeating: 0, count: count)
         try bytes.withUnsafeMutableBytes { buffer in
@@ -61,7 +67,7 @@ final class USBStorageImage: USBStorageMedium {
         return bytes
     }
 
-    func write(offset: UInt64, bytes: [UInt8]) throws {
+    public func write(offset: UInt64, bytes: [UInt8]) throws {
         guard !readOnly else { throw USBStorageError.readOnly }
         try validate(offset, bytes.count)
         try bytes.withUnsafeBytes { buffer in
@@ -75,7 +81,7 @@ final class USBStorageImage: USBStorageMedium {
         }
     }
 
-    func synchronize() throws {
+    public func synchronize() throws {
         while fsync(descriptor) != 0 {
             if errno != EINTR { throw USBStorageError.io }
         }
@@ -84,7 +90,7 @@ final class USBStorageImage: USBStorageMedium {
 
 /// Isolated full-speed, single-LUN Bulk-Only Transport engine (64-byte packets).
 /// USB-IF Bulk-Only Transport 1.0, sections 5–6; USB MSC Bootability 1.0,
-/// command layouts in sections 3, 4.2 and 6.3. No controller or host-device access.
+/// command layouts in sections 3, 4.2 and 6.3; MODE SENSE per SPC-2. Packet level only.
 final class USBMassStorage {
     enum Packet: Equatable { case ack, nak, stall, data([UInt8]) }
     private enum Phase { case command, input, output, status }
@@ -239,12 +245,15 @@ final class USBMassStorage {
         sense = Sense(key: 0, asc: 0)
         let length: Int
         switch cdb[0] {
-        case 0x00, 0x03, 0x12: length = 6
-        case 0x25, 0x28, 0x2A, 0x35: length = 10
+        case 0x00, 0x03, 0x12, 0x1A, 0x1B, 0x1E: length = 6
+        case 0x25, 0x28, 0x2A, 0x35, 0x5A: length = 10
         default: throw Sense(key: 5, asc: 0x20)
         }
         guard cdb.count >= length, cdb.dropFirst(length).allSatisfy({ $0 == 0 }),
               cdb[length - 1] == 0 else { throw Sense(key: 5, asc: 0x24) }
+        // Byte 1 bits 7-5 carry the LUN for SCSI-2 hosts; only LUN 0 exists.
+        guard cdb[1] & 0xE0 == 0 else { throw Sense(key: 5, asc: 0x25) }
+        if !medium.isPresent && cdb[0] != 0x12 && cdb[0] != 0x03 { throw Sense(key: 2, asc: 0x3A) }
         switch cdb[0] {
         case 0x12:
             guard cdb[1...3].allSatisfy({ $0 == 0 }) else { throw Sense(key: 5, asc: 0x24) }
@@ -255,6 +264,17 @@ final class USBMassStorage {
             var bytes = [UInt8](repeating: 0, count: 18)
             bytes[0] = 0x70; bytes[2] = previousSense.key; bytes[7] = 10; bytes[12] = previousSense.asc
             return .data(Array(bytes.prefix(Int(cdb[4]))))
+        case 0x1A, 0x5A:
+            // MODE SENSE: header only (no pages), with the write-protect bit (SPC-2 7.8.3).
+            let protect: UInt8 = medium.readOnly ? 0x80 : 0
+            if cdb[0] == 0x1A {
+                return .data(Array([3, 0, protect, 0].prefix(Int(cdb[4]))))
+            }
+            let allocation = Int(cdb[7]) << 8 | Int(cdb[8])
+            return .data(Array([0, 6, 0, protect, 0, 0, 0, 0].prefix(allocation)))
+        case 0x1B, 0x1E:
+            // START STOP UNIT / PREVENT ALLOW MEDIUM REMOVAL: accepted; the host owns ejection.
+            return .ready
         case 0x25:
             guard cdb[1..<10].allSatisfy({ $0 == 0 }) else { throw Sense(key: 5, asc: 0x24) }
             return .data(Self.be(UInt32(medium.size / 512 - 1)) + Self.be(512))
@@ -268,9 +288,11 @@ final class USBMassStorage {
             if cdb[0] == 0x28 { return .read(offset, count) }
             guard !medium.readOnly else { throw Sense(key: 7, asc: 0x27) }
             return .write(offset, count)
+        case 0x35:
+            return .synchronize // whole-medium flush whatever range was named
         default:
             guard cdb[1..<length].allSatisfy({ $0 == 0 }) else { throw Sense(key: 5, asc: 0x24) }
-            return cdb[0] == 0x35 ? .synchronize : .ready
+            return .ready
         }
     }
 

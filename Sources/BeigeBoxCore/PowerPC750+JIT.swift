@@ -620,19 +620,24 @@ final class JITEngine {
             return true
         case 20, 21, 23: // rlwimi, rlwinm, rlwnm, including Rc
             let shift = UInt32(rb)
-            let mask = PowerPC750.mask(begin: Int((i >> 6) & 31), end: Int((i >> 1) & 31))
+            let begin = (i >> 6) & 31, end = (i >> 1) & 31
+            let length = ((end &- begin) & 31) + 1
             a.ldr(8, 19, d * 4)
             if op == 23 {
                 a.ldr(9, 19, rb * 4)
                 a.emit(0x4B09_03E9) // neg w9, w9
                 a.emit(0x1AC9_2D08) // ror w8, w8, w9
             } else if shift != 0 { a.rorImm(8, 8, 32 - shift) }
-            a.movImm(9, mask)
-            a.andReg(8, 8, 9)
             if op == 20 {
+                let mask = PowerPC750.mask(begin: Int(begin), end: Int(end))
+                a.movImm(9, mask)
+                a.andReg(8, 8, 9)
                 a.ldr(10, 19, ra * 4)
                 a.bicReg(10, 10, 9)
                 a.orrReg(8, 8, 10)
+            } else if length < 32 {
+                // A rotated run of ones is directly encodable as a logical immediate.
+                a.emit(0x1200_0108 | ((end + 1) & 31) << 16 | (length - 1) << 10) // and w8, w8, #mask
             }
             a.str(8, 19, ra * 4)
             if i & 1 != 0 {

@@ -145,7 +145,7 @@ final class ATIRage128ProTests: XCTestCase {
             XCTAssertEqual(state.pitch, 672 * [0, 0, 1, 2, 2, 3, 4][Int(depth)])
             XCTAssertFalse(state.cursorVisible)
         }
-        for control: UInt32 in [0, 0x0200_0600, 0x0700_0600, 0x0300_0601, 0x0300_0602, 0x0301_0600, 0x0300_0100] {
+        for control: UInt32 in [0, 0x0200_0600, 0x0700_0600, 0x0300_0601, 0x0300_0602, 0x0302_0600, 0x0304_0600, 0x0308_0600, 0x0300_0100] {
             try set(card, 0x50, control)
             XCTAssertNil(card.displayState())
         }

@@ -31,7 +31,7 @@ struct BeigeBoxCommand {
     }
 
     /// Every option that takes a value (`--survey` and `--display` take none).
-    nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--nvram"]
+    nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--nvram", "--usb-storage"]
 
     static func run() throws {
         if CommandLine.arguments.count == 1, Bundle.main.bundleURL.pathExtension == "app" {
@@ -54,6 +54,8 @@ struct BeigeBoxCommand {
               --list-optical list inserted data CD/DVD media (standalone; no ROM needed)
               --disk PATH  hard-disk image on IDE channel 0 master (writable)
               --disk-unit 0|1  IDE disk unit: 0 master (default), 1 slave; requires --disk
+              --usb-storage PATH  disk image as a USB mass-storage device (writable) on an
+                           OHCI USB card in PCI slot device 13; ADB keyboard/mouse unchanged
               --boot-device PATH  explicit Open Firmware device/partition/file; no disk changes
               --boot-file TEXT    Open Firmware boot-file (requires --boot-device)
               --boot-command TEXT Open Firmware boot-command, default boot (requires --boot-device)
@@ -256,6 +258,11 @@ struct BeigeBoxCommand {
             print("IDE0 \(diskUnit == 0 ? "master" : "slave"): disk \(disk)")
         } else if options["--new-disk-mib"] != nil {
             throw EmulationError.configuration("--new-disk-mib requires --disk PATH")
+        }
+        if let usbImage = options["--usb-storage"] {
+            let url = URL(fileURLWithPath: (usbImage as NSString).expandingTildeInPath)
+            try machine.attachUSBStorage(USBStorageImage(url: url))
+            print("USB: OHCI card in PCI slot \(Machine.usbSlot), port 1: storage \(usbImage)")
         }
         if physicalSCSI, let physicalCD {
             machine.heathrow.mesh.targets[3] = SCSICDROM(media: physicalCD)

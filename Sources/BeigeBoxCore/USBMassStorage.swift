@@ -121,6 +121,8 @@ final class USBMassStorage {
     private var invalidWrapper = false
     private(set) var inputHalted = false, outputHalted = false
     private(set) var recoveryRequired = false
+    /// Commands received, by operation code (diagnostics only).
+    private(set) var commands: [UInt8: Int] = [:]
 
     init(medium: any USBStorageMedium) throws {
         guard medium.size >= 512, medium.size % 512 == 0,
@@ -174,6 +176,7 @@ final class USBMassStorage {
         hostInput = packet[12] & 0x80 != 0
         processed = 0; status = 0; index = 0; data = []
         let cdb = Array(packet[15..<(15 + Int(packet[14]))])
+        commands[cdb[0], default: 0] += 1
         do {
             let command = try decode(cdb)
             if command.count > 0 && (hostCount == 0 || hostInput != command.isInput || Int(hostCount) < command.count) {

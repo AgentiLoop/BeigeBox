@@ -141,6 +141,31 @@ public final class Machine {
         heathrow.ide[channel].reset()
     }
 
+    /// The optional USB card (OHCIController.swift): present only once USB storage is attached.
+    public private(set) var usb: OHCIController?
+    /// The PCI device number of the USB card: the first of the three slots the ROM probes
+    /// on the Grackle bus after its built-in functions (assumed slot IDSEL; see Docs/USB.md).
+    public static let usbSlot = 13
+    /// Heathrow source of that slot's INTA#. Measured, not documented: the ROM leaves the
+    /// card's interrupt-line register 0, and Mac OS X 10.1 with the card in device 13 enables
+    /// source 23 besides its usual ones (enables 0x00D4700C, against 0x0054700C without it).
+    public static let usbInterrupt = 23
+
+    /// Put a USB card in a PCI slot with `medium` as a mass-storage device on its first
+    /// port. Call before the machine starts: Open Firmware finds PCI cards when it boots.
+    /// The card's INTA# drives Heathrow source `usbInterrupt`.
+    public func attachUSBStorage(_ medium: any USBStorageMedium) throws {
+        guard usb == nil else { throw EmulationError.configuration("A USB storage device is already attached") }
+        let controller = OHCIController(bus: bus, cyclesPerSecond: cuda.instructionsPerSecond)
+        try grackle.attachPCIConfiguration(device: Self.usbSlot, configuration: controller)
+        pciMemory.attach(controller)
+        controller.onInterrupt = { [unowned self] asserted in
+            self.heathrow.setInterrupt(Self.usbInterrupt, asserted)
+        }
+        controller.connect(USBStorageDevice(storage: try USBMassStorage(medium: medium)), port: 0)
+        usb = controller
+    }
+
     /// Attach a CD image as a SCSI CD-ROM on the internal MESH bus.
     public func attachSCSICDROM(image: URL, id: Int = 3) throws {
         heathrow.mesh.targets[id] = SCSICDROM(image: try BlockImage(url: image, readOnly: true))
@@ -160,7 +185,7 @@ public final class Machine {
     public func reset() {
         resetRequested = false
         resetCount += 1
-        cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset()
+        cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset(); usb?.reset()
         viaPhase = 0; ethernetPhase = 0; videoBlank = false
     }
 
@@ -246,6 +271,7 @@ public final class Machine {
             pollEthernet(cycles)
             let elapsed = Int(clamping: cycles)
             for index in 0..<drives.count { drives[index]._withUnsafeGuaranteedRef { $0.tick(elapsed) } }
+            usb?.tick(elapsed)
             let blank = video.inVerticalBlank
             if blank && !videoBlank { video.verticalBlank() }
             videoBlank = blank
@@ -297,6 +323,7 @@ public final class Machine {
         cuda.tick(Int(clamping: cycles))
         pollEthernet(cycles)
         for channel in heathrow.ide { channel.tick(Int(clamping: cycles)) }
+        usb?.tick(Int(clamping: cycles))
         let blank = video.inVerticalBlank
         let frames = cpu.elapsedCycles / video.instructionsPerFrame - startFrame
         // Latch a blanking edge even when the skipped interval ends in active scanout.

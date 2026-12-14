@@ -62,6 +62,20 @@ public final class OHCIController: MemoryMappedDevice, PCIMemoryTarget {
         cyclesPerFrame = max(1, cyclesPerSecond / 1000)
     }
 
+    /// One line of state for bring-up diagnostics.
+    public var summary: String {
+        let state = ["UsbReset", "UsbResume", "UsbOperational", "UsbSuspend"][Int(control >> 6) & 3]
+        var line = "BAR \(hex(baseAddress)) command \(hex(UInt32(command))) line \(interruptLine) \(state) control \(hex(control)) status \(hex(interruptStatus)) enable \(hex(interruptEnable)) frame \(frameNumber) packets \(packets) INTA \(interruptAsserted)"
+        for (index, port) in ports.enumerated() {
+            line += " | port\(index + 1) \(hex(portStatus(index)))"
+            if let device = port.device {
+                line += " address \(device.address) configuration \(device.configuration) SCSI " +
+                    device.storage.commands.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " ")
+            }
+        }
+        return line
+    }
+
     // MARK: Devices
 
     /// Plug `device` into root-hub port `port` (or unplug with nil): a connect-status change.

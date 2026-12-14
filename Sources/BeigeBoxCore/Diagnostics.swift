@@ -15,6 +15,7 @@ extension Machine {
         var ide: [String] = []
         for (k, c) in h.ide.enumerated() { ide.append("ch\(k) status \(c.status) irq \(c.interruptPending) commands " + c.commandCounts.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " ")) }
         lines.append("DIAG IDE: " + ide.joined(separator: " | "))
+        if let usb { lines.append("DIAG USB: " + usb.summary) }
         var scc: [String] = []
         for (k, c) in h.scc.channels.enumerated() {
             scc.append((k == 0 ? "A " : "B ") + c.write.map { String($0, radix: 16) }.joined(separator: ","))

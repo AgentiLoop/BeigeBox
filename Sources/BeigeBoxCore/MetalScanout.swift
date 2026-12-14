@@ -182,7 +182,7 @@ public final class MetalScanout: @unchecked Sendable {
          UInt32(state.pitch), UInt32(state.dacMask), state.eightBitDAC ? 1 : 0,
          state.cursorVisible ? 1 : 0, UInt32(state.cursorBase), UInt32(state.cursorLeft),
          UInt32(state.cursorTop), UInt32(state.cursorSkipX), UInt32(state.cursorSkipY),
-         state.cursorColor0, state.cursorColor1]
+         state.cursorColor0, state.cursorColor1, state.cursorPlanar ? 1 : 0]
     }
 
     private static func shader(vramSize: Int) -> String {
@@ -194,7 +194,7 @@ public final class MetalScanout: @unchecked Sendable {
         struct Screen {
             uint width, height, depth, start, pitch, dacMask, eightBitDAC;
             uint cursorVisible, cursorBase, cursorLeft, cursorTop, cursorSkipX, cursorSkipY;
-            uint cursorColor0, cursorColor1;
+            uint cursorColor0, cursorColor1, cursorPlanar;
         };
         vertex V guestVertex(uint id [[vertex_id]]) {
             float2 p[4] = { float2(-1,-1), float2(1,-1), float2(-1,1), float2(1,1) };
@@ -237,12 +237,21 @@ public final class MetalScanout: @unchecked Sendable {
                 uint a = row + x * 4;
                 c = float3(load(vram, a + 2), load(vram, a + 1), load(vram, a)) / 255.0;
             }
-            // The 64 × 64 cursor: two bits a pixel, 16 bytes a row, leftmost pixel in the
-            // low bits. 0 and 1 are its two colours, 2 is transparent, 3 inverts the screen.
+            // Both cursors are 64 × 64. Codes 0/1 select colours, 2 is transparent,
+            // and 3 inverts. Rage 128 stores MSB-first mask/source planes per row;
+            // mach64 packs two-bit pixels, low bits first.
             if (s.cursorVisible != 0 && x >= s.cursorLeft && y >= s.cursorTop) {
                 uint column = x - s.cursorLeft + s.cursorSkipX, line = y - s.cursorTop + s.cursorSkipY;
                 if (column < 64 && line < 64) {
-                    uint code = (load(vram, s.cursorBase + line * 16 + column / 4) >> ((column & 3) * 2)) & 3;
+                    uint code;
+                    if (s.cursorPlanar != 0) {
+                        uint address = s.cursorBase + (line - s.cursorSkipY) * 16 + column / 8;
+                        uint bit = 7 - (column & 7);
+                        code = ((load(vram, address) >> bit) & 1) * 2
+                             + ((load(vram, address + 8) >> bit) & 1);
+                    } else {
+                        code = (load(vram, s.cursorBase + line * 16 + column / 4) >> ((column & 3) * 2)) & 3;
+                    }
                     if (code == 3) c = float3(1.0) - c;
                     else if (code != 2) {
                         uint k = code == 0 ? s.cursorColor0 : s.cursorColor1;

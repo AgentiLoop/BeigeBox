@@ -14,17 +14,31 @@ memory/I/O targets. Reset retains the attached object and VRAM, but clears its
 BARs, command decoding, scanout and engine state. No Rage 128 interrupt or DMA
 source is fabricated.
 
-There is no CLI/menu selection or Rage 128 firmware/live-window display path
-yet. The onboard card remains the display owner; no Tiger boot or native ATI
-driver compatibility has been demonstrated.
+Select `--video-card rage128p` or the View menu's video-card option for the next
+start. `mach64` remains the default. Core callers can use
+`try machine.selectDisplay(.rage128Pro)` to attach and select the card;
+attachment alone does not change the display owner. Selection survives reset.
+The live Metal renderer and GPU screenshots use the selected card's VRAM and
+display state. Processor screenshot fallback remains mach64-only. The mach64
+`--graphics direct|standard` options are rejected with `rage128p`.
 
-The attachment regression adds six tests in
-`Tests/BeigeBoxCoreTests/Rage128MachineTests.swift`: default absence and onboard
-configuration preservation, duplicate/occupied-slot rejection, BAR probes,
-framebuffer/MMIO/indirect I/O routing, decode gates and BAR relocation, and
-reset followed by reconfiguration with preserved VRAM. On December 14, 2026:
-`swift test --filter 'Rage128MachineTests|ATIRage128ProTests|ATIEngineTests|ATIDisplayTests|PCIConfigurationTests|MetalScanoutTests|MachineResetTests|DeviceClockTests|QuickDrawAccelerationTests'`
-executed 114 tests, with 2 skipped and zero failures.
+Host `--direct-boot flat|macho` initializes a 1024x768, 32-bit Rage framebuffer.
+The device tree publishes `/pci/pci1002,5046@E`, BARs at 0x90000000 and
+0x94000000, and a CPU framebuffer address of 0x92000000 through the second,
+byte-swapped aperture. `screen`, `stdout`, Forth framebuffer access and palette
+updates target the selected card. It does not publish mach64's NDRV or invent
+Rage interrupts. This is the host firmware's bounded loader path, not a card
+expansion ROM or proof of Tiger boot/native ATI driver compatibility.
+
+The ten machine tests cover attachment/routing/reset plus display selection,
+VRAM ownership, firmware mode validation, byte order and palette bounds. Two
+direct-boot tests check the PCI tree, stdout, resources, pixels and palette
+routing. A Metal test checks all five firmware depths and captured-frame
+immutability independently of onboard VRAM. On December 14, 2026:
+`swift test --filter 'Rage128MachineTests|ATIRage128ProTests|ATIEngineTests|ATIDisplayTests|PCIConfigurationTests|MetalScanoutTests|MachineResetTests|DeviceClockTests|QuickDrawAccelerationTests|DirectBootTests'`
+executed 186 tests, with 2 skipped and zero failures. CLI smoke checks verified
+help, invalid-card rejection, and rejection of direct/standard graphics with
+Rage. Window presentation and an intended guest's native driver remain unverified.
 
 The device executes synchronous 2D rectangles and untextured or single-textured
 3D triangles into VRAM. This is software emulation of the guest engine, not
@@ -133,15 +147,14 @@ Register-aperture endian switching and indirect VRAM transfers fail explicitly.
 Unsupported accesses must not become fake command completion merely to let a
 driver run.
 
-Remaining integration work:
+Remaining hardware and guest-validation work:
 
-1. Add opt-in display ownership, CLI/menu selection, firmware and renderer
-   allocation; PCI routing and reset are connected without changing the default.
-2. Implement/validate a Mac firmware display path and native-driver setup,
-   including PLL, monitor discovery, cursor, and interrupts.
-3. Extend submission/rendering against traces and references, including tiled
+1. Implement and validate native-driver setup and a Mac expansion-ROM display
+   path. The host direct-boot framebuffer does not provide PLL, monitor discovery,
+   cursor, interrupts, or a card NDRV.
+2. Extend submission/rendering against traces and references, including tiled
    depth, DMA, mipmaps, and additional texture stages.
-4. Boot and exercise the intended guest before claiming compatibility.
+3. Boot and exercise the intended guest before claiming compatibility.
    Model-level pixel tests do not establish guest OpenGL or Quartz Extreme.
 
 ## Register and command references

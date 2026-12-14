@@ -57,7 +57,8 @@ public final class MemoryBus {
         let count = bytes.count
         if count > 0 && UInt64(address) + UInt64(count) <= UInt64(ramSize) {
             bytes.withUnsafeBufferPointer { source in
-                (ramPointer + Int(address)).update(from: source.baseAddress!, count: count)
+                guard let base = source.baseAddress else { return }
+                (ramPointer + Int(address)).update(from: base, count: count)
             }
             writeGeneration &+= UInt64(count)
             let firstPage = Int(address) >> 12
@@ -228,7 +229,7 @@ public final class MemoryBus {
             return try mapping.device.read(offset: address - mapping.base, width: width)
         }
         if surveyLog != nil {
-            surveyLog![EmulationError.bus(address: address, width: width, write: false).description, default: 0] += 1
+            surveyLog?[EmulationError.bus(address: address, width: width, write: false).description, default: 0] += 1
             return width == 4 ? 0xFFFF_FFFF : (1 << (width * 8)) - 1
         }
         throw EmulationError.bus(address: address, width: width, write: false)
@@ -274,7 +275,7 @@ public final class MemoryBus {
             return
         }
         if surveyLog != nil {
-            surveyLog![EmulationError.bus(address: address, width: width, write: true).description, default: 0] += 1
+            surveyLog?[EmulationError.bus(address: address, width: width, write: true).description, default: 0] += 1
             return
         }
         throw EmulationError.bus(address: address, width: width, write: true)

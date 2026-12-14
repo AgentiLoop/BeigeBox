@@ -319,7 +319,9 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     // vertices are accepted; bus-master/indexed submissions need a memory bus.
     private static let renderRegisters: Set<Int> = [
         0x071C, 0x1A00, 0x1BC4, 0x1BCC, 0x1C80, 0x1C84, 0x1C88, 0x1C8C,
-        0x1C90, 0x1C94, 0x1C98, 0x1C9C, 0x1CA0, 0x1D44
+        0x1C90, 0x1C94, 0x1C98, 0x1C9C, 0x1CA0, 0x1CB0, 0x1CB4, 0x1CB8,
+        0x1CBC, 0x1CC0, 0x1CC4, 0x1CC8, 0x1CCC, 0x1CD0, 0x1CD4, 0x1CD8,
+        0x1CDC, 0x1CE0, 0x1CE4, 0x1D34, 0x1D44
     ]
 
     private func receivePM4(_ word: UInt32) throws {
@@ -365,6 +367,104 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private struct Vertex {
         var x: Double, y: Double, z: Double
         var color: UInt32
+        var rhw: Double, s: Double, t: Double
+    }
+
+    private struct Texture {
+        var base: Int, width: Int, height: Int, bytes: Int
+        var control: UInt32, combine: UInt32, constant: UInt32
+        var end: Int { base + width * height * bytes }
+    }
+
+    private func textureState() throws -> Texture {
+        let control = reg(0x1CB0), size = reg(0x1CB8), combine = reg(0x1CB4)
+        let widthLog = Int(size & 15), heightLog = Int(size >> 8 & 15)
+        let format = control >> 16 & 15, base = Int(reg(0x1CBC))
+        // Single linear level; equal min/mag filters avoid inventing a hardware LOD rule.
+        guard control & ~UInt32(0x000F_5BFE) == 0, control & 0x80 != 0,
+              control >> 1 & 7 <= 1, control >> 1 & 7 == control >> 4 & 7,
+              control >> 8 & 3 != 3, control >> 11 & 3 != 3,
+              [UInt32(3), 4, 6, 15].contains(format),
+              size >> 16 == 0, widthLog <= 10, heightLog <= 10,
+              Int(size >> 4 & 15) == max(widthLog, heightLog),
+              Int(size >> 12 & 15) <= max(widthLog, heightLog),
+              base & 31 == 0, base < Self.vramSize else { throw unsupported(0x1CB0) }
+        // Match the EXA single-level layout: every offset names the same image.
+        // Other offset arrangements remain unsupported until level selection is verified.
+        for offset in Swift.stride(from: 0x1CC0, through: 0x1CE4, by: 4) {
+            guard reg(offset) == UInt32(base) else { throw unsupported(offset) }
+        }
+        guard combine & ~UInt32(0x0E3F_FCFF) == 0,
+              [UInt32(1), 2, 3, 6, 9].contains(combine & 15),
+              combine >> 4 & 15 == 4, combine >> 10 & 15 == 4,
+              [UInt32(0), 1, 2, 3, 6].contains(combine >> 14 & 15),
+              combine >> 18 & 15 == 6, [UInt32(1), 2].contains(combine >> 25 & 7) else {
+            throw unsupported(0x1CB4)
+        }
+        let texture = Texture(base: base, width: 1 << widthLog, height: 1 << heightLog,
+            bytes: format == 6 ? 4 : 2, control: control, combine: combine, constant: reg(0x1D34))
+        guard texture.end <= Self.vramSize else { throw unsupported(0x1CBC) }
+        return texture
+    }
+
+    private func sample(_ texture: Texture, s: Double, t: Double) -> UInt32 {
+        func coordinate(_ n: Int, _ size: Int, _ mode: UInt32) -> Int {
+            if mode == 2 { return max(0, min(size - 1, n)) }
+            if mode == 1 {
+                let wrapped = n & (size * 2 - 1)
+                return wrapped < size ? wrapped : size * 2 - 1 - wrapped
+            }
+            return n & (size - 1)
+        }
+        func texel(_ x: Int, _ y: Int) -> UInt32 {
+            let u = coordinate(x, texture.width, texture.control >> 8 & 3)
+            let v = coordinate(y, texture.height, texture.control >> 11 & 3)
+            let raw = pixel(texture.base + (v * texture.width + u) * texture.bytes, texture.bytes)
+            switch texture.control >> 16 & 15 {
+            case 3:
+                return (raw & 0x8000 == 0 ? 0 : 0xFF00_0000) | ((raw >> 10 & 31) * 255 / 31) << 16
+                    | ((raw >> 5 & 31) * 255 / 31) << 8 | (raw & 31) * 255 / 31
+            case 4:
+                return 0xFF00_0000 | ((raw >> 11 & 31) * 255 / 31) << 16
+                    | ((raw >> 5 & 63) * 255 / 63) << 8 | (raw & 31) * 255 / 31
+            case 15:
+                return ((raw >> 12 & 15) * 17) << 24 | ((raw >> 8 & 15) * 17) << 16
+                    | ((raw >> 4 & 15) * 17) << 8 | (raw & 15) * 17
+            default: return raw
+            }
+        }
+        let u = s * Double(texture.width), v = t * Double(texture.height)
+        if texture.control & 2 == 0 { return texel(Int(floor(u)), Int(floor(v))) }
+        let x = Int(floor(u - 0.5)), y = Int(floor(v - 0.5))
+        let fx = u - 0.5 - Double(x), fy = v - 0.5 - Double(y)
+        let a = texel(x, y), b = texel(x + 1, y), c = texel(x, y + 1), d = texel(x + 1, y + 1)
+        var result: UInt32 = 0
+        for shift in [0, 8, 16, 24] {
+            let top = Double(a >> shift & 255) * (1 - fx) + Double(b >> shift & 255) * fx
+            let bottom = Double(c >> shift & 255) * (1 - fx) + Double(d >> shift & 255) * fx
+            result |= UInt32(max(0, min(255, (top * (1 - fy) + bottom * fy).rounded()))) << shift
+        }
+        return result
+    }
+
+    private func textureColor(_ texture: Texture, sample: UInt32, diffuse: UInt32) -> UInt32 {
+        var result: UInt32 = 0
+        for shift in [0, 8, 16, 24] {
+            let texel = sample >> shift & 255
+            let input = shift == 24 && texture.combine >> 25 & 7 == 1
+                ? texture.constant >> 24 : diffuse >> shift & 255
+            let operation = texture.combine >> (shift == 24 ? 14 : 0) & 15
+            let channel: UInt32
+            switch operation {
+            case 0, 1: channel = texel
+            case 2: channel = input
+            case 3: channel = (texel * input + 127) / 255
+            case 6: channel = min(255, texel + input)
+            default: channel = (input * (255 - (sample >> 24)) + texel * (sample >> 24) + 127) / 255
+            }
+            result |= channel << shift
+        }
+        return result
     }
 
     private func edge(_ a: Vertex, _ b: Vertex, _ x: Double, _ y: Double) -> Double {
@@ -403,21 +503,28 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private func drawPrimitive(_ packet: [UInt32]) throws {
         guard packet.count >= 3 else { throw unsupported(0x1000) }
         let format = packet[1], control = packet[2], count = Int(control >> 16)
-        let kind = control & 15, words = format & 1 == 0 ? 4 : 5
-        guard format == 8 || format == 9, control & 0xFFF0 == 0x30,
+        let hasRHW = format & 1 != 0, hasST = format & 0x80 != 0
+        let kind = control & 15, words = 4 + (hasRHW ? 1 : 0) + (hasST ? 2 : 0)
+        guard format & ~UInt32(0x81) == 8, control & 0xFFF0 == 0x30,
               (4...6).contains(kind), count >= 3, kind != 4 || count % 3 == 0,
               packet.count == 3 + count * words else { throw unsupported(0x1000) }
         let fpu = reg(0x071C), tex = reg(0x1C9C), misc = reg(0x1CA0), master = reg(0x1C84)
-        // Untextured, non-antialiased, solid-face flat/Gouraud rendering only.
+        // Non-antialiased, solid-face flat/Gouraud rendering with at most one texture.
         guard fpu & ~UInt32(0xC3FF) == 0, fpu & 0x100 != 0,
               [UInt32(1), 2].contains(fpu >> 5 & 3),
               [UInt32(0), 3].contains(fpu >> 1 & 3), [UInt32(0), 3].contains(fpu >> 3 & 3),
-              tex & ~UInt32(0x603) == 0, misc & ~UInt32(0x07FF_07FF) == 0,
+              tex & ~UInt32(0x0080_0613) == 0, misc & ~UInt32(0x07FF_07FF) == 0,
               misc & 0x300 == 0x200, reg(0x1A00) & 0xC0 == 0x80,
               reg(0x1BC4) & 0x185 == 0, reg(0x1BCC) == 0,
               master & 0x0800_000A == 0x0800_000A, master >> 16 & 255 == 0xCC,
               master >> 4 & 15 == 13, reg(0x1660) == 0, reg(0x15C0) == 0 else {
             throw unsupported(0x1C84)
+        }
+        var texture: Texture?
+        if tex & 0x10 != 0 {
+            guard hasST, reg(0x1BC4) & 0x200 == 0 else { throw unsupported(0x1BC4) }
+            texture = try textureState()
+            guard hasRHW || texture!.control & 0x4000 != 0 else { throw unsupported(0x1000) }
         }
         if tex & 0x200 != 0 {
             guard misc >> 16 & 15 <= 10, misc >> 20 & 15 <= 10 else { throw unsupported(0x1CA0) }
@@ -443,14 +550,17 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let z = Double(Float(bitPattern: packet[start + 2]))
             guard x.isFinite, y.isFinite, z.isFinite, abs(x) <= 8192, abs(y) <= 8192,
                   (0...1).contains(z) else { throw unsupported(0x1000) }
-            if words == 5 {
-                let rhw = Float(bitPattern: packet[start + 3])
-                guard rhw.isFinite, rhw > 0 else { throw unsupported(0x1000) }
+            let rhw = hasRHW ? Double(Float(bitPattern: packet[start + 3])) : 1
+            let colorIndex = start + (hasRHW ? 4 : 3)
+            let s = hasST ? Double(Float(bitPattern: packet[colorIndex + 1])) : 0
+            let t = hasST ? Double(Float(bitPattern: packet[colorIndex + 2])) : 0
+            guard rhw.isFinite, rhw > 0, s.isFinite, t.isFinite, abs(s) <= 8192, abs(t) <= 8192 else {
+                throw unsupported(0x1000)
             }
             let subpixels = fpu & 0x80 == 0 ? 4.0 : 16.0
             let rounding: FloatingPointRoundingRule = fpu & 0x8000 == 0 ? .towardZero : .toNearestOrAwayFromZero
             vertices.append(Vertex(x: (x * subpixels).rounded(rounding) / subpixels,
-                y: (y * subpixels).rounded(rounding) / subpixels, z: z, color: packet[start + words - 1]))
+                y: (y * subpixels).rounded(rounding) / subpixels, z: z, color: packet[colorIndex], rhw: rhw, s: s, t: t))
         }
         // Validate every primitive before touching VRAM, including later triangles.
         var triangles: [(Vertex, Vertex, Vertex, UInt32, Int, Int, Int, Int)] = []
@@ -472,12 +582,20 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let top = max(clipTop, Int(ceil(min(a.y, b.y, c.y) - 0.5)))
             let bottom = min(clipBottom, Int(floor(max(a.y, b.y, c.y) - 0.5)))
             if left > right || top > bottom { continue }
-            guard right < pitch, base + bottom * stride + (right + 1) * bytes <= Self.vramSize else {
-                throw unsupported(0x1C80)
-            }
+            let colorEnd = base + bottom * stride + (right + 1) * bytes
+            guard right < pitch, colorEnd <= Self.vramSize else { throw unsupported(0x1C80) }
+            let depthEnd = zBase + bottom * zStride + (right + 1) * zBytes
             if zEnabled {
-                guard (right + 1) * zBytes <= zStride,
-                      zBase + bottom * zStride + (right + 1) * zBytes <= Self.vramSize else { throw unsupported(0x1C90) }
+                guard (right + 1) * zBytes <= zStride, depthEnd <= Self.vramSize else { throw unsupported(0x1C90) }
+            }
+            if let texture {
+                // Feedback through aliased render/texture storage has no defined model yet.
+                let colorStart = base + top * stride + left * bytes
+                let depthStart = zBase + top * zStride + left * zBytes
+                guard texture.end <= colorStart || texture.base >= colorEnd,
+                      !zEnabled || tex & 2 == 0 || texture.end <= depthStart || texture.base >= depthEnd else {
+                    throw unsupported(0x1CBC)
+                }
             }
             triangles.append((a, b, c, flat, left, right, top, bottom))
         }
@@ -500,6 +618,14 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
                             + Double(c.color >> shift & 255) * w2
                         color |= UInt32(max(0, min(255, channel.rounded()))) << shift
                     }
+                }
+                if let texture {
+                    let perspective = texture.control & 0x4000 == 0
+                    let q0 = w0 * (perspective ? a.rhw : 1), q1 = w1 * (perspective ? b.rhw : 1)
+                    let q2 = w2 * (perspective ? c.rhw : 1), q = q0 + q1 + q2
+                    let s = (a.s * q0 + b.s * q1 + c.s * q2) / q
+                    let t = (a.t * q0 + b.t * q1 + c.t * q2) / q
+                    color = textureColor(texture, sample: sample(texture, s: s, t: t), diffuse: color)
                 }
                 if tex & 0x400 != 0 && !compare(color >> 24, misc & 255, misc >> 24 & 7) { continue }
                 let za = zBase + y * zStride + x * zBytes

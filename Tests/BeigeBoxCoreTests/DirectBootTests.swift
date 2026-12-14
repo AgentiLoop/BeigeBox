@@ -232,6 +232,19 @@ final class DirectBootTests: XCTestCase {
 
 
 
+    func testMach64FirmwarePublishesNativeDriverIdentity() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        for name in ["name", "compatible"] {
+            let result = try interpret("\" \(name)\" 6 get-package-property", returns: 4, machine: machine, client: client)
+            XCTAssertEqual(Array(result.prefix(3)), [0, 0, UInt32("ATY,mach64_3DUPro".utf8.count + 1)])
+            XCTAssertEqual(Array(machine.bus.ram[Int(result[3])..<(Int(result[3]) + Int(result[2]))]),
+                           Array("ATY,mach64_3DUPro".utf8) + [0])
+        }
+    }
+
     func testFirmwareTrueColorFramebufferPitchAndByteOrder() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }
@@ -267,7 +280,7 @@ final class DirectBootTests: XCTestCase {
                         2: ["bootargs", "bootpath", "machargs", "memory", "mmu", "name", "stdout"],
                         3: ["device_type", "name", "reg"],
                         4: ["model", "name"], 5: ["device_type", "name"],
-                        6: ["AAPL,address", "AAPL,interrupts", "address", "assigned-addresses", "class-code",
+                        6: ["AAPL,address", "AAPL,interrupts", "address", "assigned-addresses", "class-code", "compatible",
                             "depth", "device-id", "device_type", "height", "interrupts", "linebytes",
                             "name", "reg", "revision-id", "vendor-id", "width"],
                         7: ["AAPL,address", "device_type", "name"],

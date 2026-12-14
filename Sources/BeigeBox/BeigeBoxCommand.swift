@@ -394,7 +394,8 @@ struct BeigeBoxCommand {
                 audio.log = { log($0) }
                 // Pace guest time, not host CPU usage. Quiet polling executes less work
                 // while devices keep their real-time rate; active work gets the full slice.
-                // BEIGEBOX_TURBO: 0 normal, 1 half the idle wait, 2 no pacing or idle skipping.
+                // BEIGEBOX_TURBO: 0 normal, 1 I/O boost, 2 no idle skipping.
+                // Every mode keeps elapsed guest time bounded by host time.
                 let rate = Double(m.cuda.instructionsPerSecond)
                 let frame = m.cuda.instructionsPerSecond / 60
                 let healthEvery = 50_000_000 * Int(m.cpu.timeBaseDivider)
@@ -424,7 +425,7 @@ struct BeigeBoxCommand {
                 // the end of each of its eight parts.
                 var interruptsOff = false
                 var wokeWorking = 0, wokeInput = 0, wokeSpread = 0
-                var deadline = ProcessInfo.processInfo.systemUptime, logged = 0
+                var clockPacing = HostClockPacing(hostTime: ProcessInfo.processInfo.systemUptime), logged = 0
                 // Guest time actually elapsed, against host time, so a host that cannot keep
                 // up is reported as a measured ratio instead of silently running slow.
                 var guestCycles = UInt64(0)
@@ -444,8 +445,8 @@ struct BeigeBoxCommand {
                 var bootKeyHeld = bootKey != nil, bootKeyAt = 0
                 let pacingFrom = ProcessInfo.processInfo.systemUptime
                 log("START live display, budget \(budget) instructions, "
-                    + (turbo ? "UNTHROTTLED: no real-time target (BEIGEBOX_TURBO)"
-                             : "variable speed: active work uncapped, idle guest-time pacing at \(Int(rate)) cycles/sec")
+                    + "host-clock pacing at \(Int(rate)) cycles/sec"
+                    + (turbo ? ", Turbo 2: full execution, no idle skipping" : "")
                     + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)")
                     + (turboLevel == 1 ? ", full idle wait, 5-second disk/network boost (BEIGEBOX_TURBO=1)" : "")
                     + ", display: 60 Hz host-time capture deadlines, settled redraws preferred")
@@ -454,7 +455,7 @@ struct BeigeBoxCommand {
                     // Pause and Reset from the window's Machine menu and toolbar.
                     if shared.paused {
                         shared.rest(upTo: 0.1)
-                        deadline = ProcessInfo.processInfo.systemUptime
+                        clockPacing.restart(at: ProcessInfo.processInfo.systemUptime)
                         continue
                     }
                     if shared.resetWanted {
@@ -473,7 +474,6 @@ struct BeigeBoxCommand {
                         }
                     }
                     let started = ProcessInfo.processInfo.systemUptime
-                    let inputWasActive = m.cuda.inputNeedsPacing
                     var cyclesBefore = m.cpu.elapsedCycles
                     let commands = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
                         &+ UInt64(m.heathrow.mesh.cdbCount)
@@ -521,8 +521,6 @@ struct BeigeBoxCommand {
                     var narrowest = 64
                     var paths = Set<UInt64>()
                     var masked = m.cpu.msr & 0x8000 == 0
-                    // Guest time of this pass spent on a redraw whose picture is held back.
-                    var heldCycles = UInt64(0)
                     do {
                         for part in 0..<8 {
                             m.bus.forgetWrittenPages()
@@ -532,7 +530,7 @@ struct BeigeBoxCommand {
                                 // A guest that is drawing is run a little at a time, to see
                                 // the moment it stops.
                                 let piece = redraw.isDrawing ? min(left, 1024) : left
-                                let from = m.cpu.elapsedCycles, wasHolding = redraw.isHolding
+                                let from = m.cpu.elapsedCycles
                                 try m.run(piece)
                                 left -= piece
                                 if m.resetCount != resets {
@@ -545,10 +543,9 @@ struct BeigeBoxCommand {
                                     networkFrames = m.heathrow.ethernet.framesSent &+ m.heathrow.ethernet.framesReceived
                                     commandsAtStart = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
                                         &+ UInt64(m.heathrow.mesh.cdbCount)
-                                    deadline = ProcessInfo.processInfo.systemUptime
+                                    clockPacing.restart(at: ProcessInfo.processInfo.systemUptime)
                                     redraw.reset()
                                     presentation.reset()
-                                    heldCycles = 0
                                     pictureDue = false
                                     drawn = m.video.drawCount &+ UInt64(m.video.rectangleCount)
                                     shared.publish(m.video.displayState(), drew: true)
@@ -561,7 +558,6 @@ struct BeigeBoxCommand {
                                 let wroteVideo = seen != drawn
                                 let finished = redraw.ran(from: from, to: to, wrote: wroteVideo)
                                 drawn = seen
-                                if wasHolding || redraw.isHolding { heldCycles += to - from }
                                 pictureDue = pictureDue || wroteVideo || finished
                                 let host = ProcessInfo.processInfo.systemUptime
                                 if presentation.due(at: host, wrote: pictureDue, settled: !redraw.isDrawing) {
@@ -648,37 +644,11 @@ struct BeigeBoxCommand {
                         audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25
                     }
                     let now = ProcessInfo.processInfo.systemUptime
-                    // While the guest plays sound it is kept to real time, busy or not: its
-                    // sound chip runs on the host's clock (AudioOutput), and a guest left to
-                    // run ahead of that would hear its own sound slowed down. Nothing waits
-                    // for the sound itself any more.
-                    let sounding = now < audioActiveUntil
-                    let interacting = inputWasActive || m.cuda.inputNeedsPacing || shared.inputCount != inputs
-                    if interacting {
-                        // A physical click/key hold must not become seconds of guest time.
-                        // Pace even during redraws and Turbo, through the release packet.
-                        deadline = max(deadline, started) + Double(elapsedGuest) / rate
-                        shared.rest(upTo: deadline - now, unlessInputChangedSince: inputs)
-                    } else if turbo || (!sounding && (!resting || diskWorking || heldCycles >= elapsedGuest)) {
-                        // Disk work may burst at full speed; reset the deadline so pacing
-                        // resumes without catch-up when the disk activity window expires.
-                        // A redraw the window is waiting for is likewise done as fast as the
-                        // host can do it: the wait is what the user sees. A guest that draws
-                        // without a pause is hurried only until its first picture (FrameHold).
-                        deadline = now
-                    } else {
-                        // Bound catch-up after host stalls. Unlike a duty budget, time
-                        // spent executing is subtracted, not multiplied into more sleep.
-                        // Guest time spent on a held redraw is not slept for.
-                        deadline = max(deadline, started - 0.03) + Double(elapsedGuest - min(heldCycles, elapsedGuest)) / rate
-                        let wait = deadline - now
-                        if wait > 0 {
-                            if sounding {
-                                Thread.sleep(forTimeInterval: wait)
-                            } else {
-                                shared.rest(upTo: wait, unlessInputChangedSince: inputs)
-                            }
-                        }
+                    // The CPU time base advances with guest cycles, not CUDA RTC reads.
+                    // Account for every cycle, even during Turbo, disk work and redraws.
+                    let wait = clockPacing.wait(cycles: elapsedGuest, rate: rate, started: started, now: now)
+                    if wait > 0 {
+                        shared.rest(upTo: wait, unlessInputChangedSince: inputs)
                     }
                     if m.poweredOff {
                         log("SHUTDOWN: guest switched the machine off (CUDA power-down command) after \(m.cpu.retired / 1_000_000)M instructions; quitting")
@@ -743,7 +713,7 @@ struct BeigeBoxCommand {
                         + String(format: "Guest time %.1fs in %.1fs of host time (guest/wall %.3f%@)",
                                  Double(guestCycles) / rate, hostSeconds,
                                  Double(guestCycles) / rate / hostSeconds,
-                                 turbo ? ", unthrottled" : ""))
+                                 turbo ? ", Turbo 2" : ""))
                 }
             }
             emulation.qualityOfService = .userInteractive

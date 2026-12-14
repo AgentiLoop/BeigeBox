@@ -52,6 +52,89 @@ final class Rage128MachineTests: XCTestCase {
         XCTAssertEqual(machine.rage128Pro?.vram[0], 0)
         XCTAssertNil(machine.rage128Pro?.displayState())
     }
+    func testDisplaySelectionOwnsStateMemoryAndActivity() throws {
+        let machine = try machine()
+        XCTAssertEqual(machine.displayCard, .mach64)
+        XCTAssertEqual(machine.displayMemory.pointer, machine.video.vram)
+        XCTAssertEqual(machine.displayMemory.size, ATIRage.vramSize)
+        machine.video.setFirmwareMode(width: 640, height: 480, depth: 32)
+        let onboard = machine.displayState()
+        try machine.attachRage128Pro()
+        XCTAssertEqual(machine.displayState(), onboard)
+        try machine.selectDisplay(.rage128Pro)
+        let card = try XCTUnwrap(machine.rage128Pro)
+        XCTAssertNil(machine.displayState())
+        XCTAssertEqual(machine.displayMemory.pointer, card.vram)
+        XCTAssertEqual(machine.displayMemory.size, ATIRage128Pro.vramSize)
+        try card.setFirmwareMode(width: 800, height: 600, depth: 16)
+        XCTAssertEqual(machine.displayState()?.width, 800)
+        XCTAssertEqual(machine.displayDrawCount, card.drawCount)
+        try machine.selectDisplay(.rage128Pro)
+        XCTAssertTrue(machine.rage128Pro === card)
+        machine.reset()
+        XCTAssertEqual(machine.displayCard, .rage128Pro)
+        XCTAssertEqual(machine.displayMemory.pointer, card.vram)
+        XCTAssertNil(machine.displayState())
+        try machine.selectDisplay(.mach64)
+        XCTAssertEqual(machine.displayMemory.pointer, machine.video.vram)
+    }
+
+    func testDisplaySelectionAttachesOnceAndFailureLeavesDefaultSelected() throws {
+        let machine = try machine()
+        try machine.selectDisplay(.rage128Pro)
+        XCTAssertNotNil(machine.rage128Pro)
+        XCTAssertEqual(try config(machine), 0x5046_1002)
+        let occupied = try self.machine()
+        try occupied.grackle.attachPCIConfiguration(device: Machine.rage128ProSlot, configuration: occupied.heathrow)
+        XCTAssertThrowsError(try occupied.selectDisplay(.rage128Pro))
+        XCTAssertEqual(occupied.displayCard, .mach64)
+        XCTAssertNil(occupied.rage128Pro)
+    }
+
+    func testFirmwareModesPitchByteOrderAndValidation() throws {
+        let machine = try mapped()
+        try machine.selectDisplay(.rage128Pro)
+        let card = try XCTUnwrap(machine.rage128Pro)
+        let base = framebuffer + UInt32(ATIRage128Pro.vramSize)
+        for depth in [8, 15, 16, 24, 32] {
+            try card.setFirmwareMode(width: 640, height: 480, depth: depth)
+            let state = try XCTUnwrap(machine.displayState())
+            XCTAssertEqual([state.width, state.height, state.depth, state.pitch],
+                           [640, 480, [8, 15, 16, 24, 32].firstIndex(of: depth)! + 2, 640 * (depth == 15 ? 2 : depth / 8)])
+            XCTAssertEqual(state.start, 0)
+            XCTAssertEqual(state.palette[255 * 3], 255)
+            try machine.bus.write(base, value: 0x1122_3344)
+            let expected: [UInt8] = depth == 32 ? [0x44, 0x33, 0x22, 0x11]
+                : [15, 16].contains(depth) ? [0x22, 0x11, 0x44, 0x33] : [0x11, 0x22, 0x33, 0x44]
+            XCTAssertEqual(Array(UnsafeBufferPointer(start: card.vram, count: 4)), expected)
+            XCTAssertEqual(try machine.bus.read(base), 0x1122_3344)
+        }
+        let before = machine.displayState(), count = machine.displayDrawCount
+        for (width, height, depth) in [(0, 480, 32), (641, 480, 32), (640, 0, 32), (2056, 480, 32), (640, 2049, 32), (640, 480, 4)] {
+            XCTAssertThrowsError(try card.setFirmwareMode(width: width, height: height, depth: depth))
+            XCTAssertEqual(machine.displayState(), before)
+            XCTAssertEqual(machine.displayDrawCount, count)
+        }
+    }
+
+    func testFirmwarePaletteBoundsAndSelectedActivity() throws {
+        let machine = try machine()
+        try machine.selectDisplay(.rage128Pro)
+        let card = try XCTUnwrap(machine.rage128Pro)
+        try card.setFirmwareMode(width: 640, height: 480, depth: 8)
+        let before = machine.displayDrawCount
+        try card.setFirmwarePalette(start: 255, colors: [12, 34, 56])
+        XCTAssertEqual(Array(try XCTUnwrap(machine.displayState()).palette.suffix(3)), [12, 34, 56])
+        XCTAssertGreaterThan(machine.displayDrawCount, before)
+        let state = machine.displayState(), count = machine.displayDrawCount
+        for (start, colors): (Int, [UInt8]) in [(-1, []), (257, []), (256, [1, 2, 3]), (0, [1, 2])] {
+            XCTAssertThrowsError(try card.setFirmwarePalette(start: start, colors: colors))
+            XCTAssertEqual(machine.displayState(), state)
+            XCTAssertEqual(machine.displayDrawCount, count)
+        }
+    }
+
+
 
     func testDuplicateAttachmentPreservesOriginalCardAndRoutes() throws {
         let machine = try mapped()

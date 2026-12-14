@@ -141,7 +141,7 @@ final class MetalRectangleTests: XCTestCase {
             video.registers[0x188 / 4] = 143
             video.engineWrite(0x110)
         }
-        XCTAssertEqual(gpu.gpuRectangleCount, 2)
+        XCTAssertEqual(gpu.gpuRectangleCount, 1) // fill on GPU; ordered copy on CPU
         XCTAssertEqual(gpu.registers, cpu.registers)
         XCTAssertEqual(Array(UnsafeBufferPointer(start: gpu.vram, count: 1_000_000)),
                        Array(UnsafeBufferPointer(start: cpu.vram, count: 1_000_000)))

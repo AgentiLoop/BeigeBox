@@ -207,7 +207,13 @@ final class JITDifferentialTests: XCTestCase {
             }
             instructions += [x(destination, 0, 0, 19), spr(339, destination, 1), spr(467, destination, 1)]
         }
-        for field: UInt32 in 0..<8 { instructions.append(x(field << 2, 0, 0, 512)) }
+        for field: UInt32 in 0..<8 {
+            instructions.append(x(field << 2, 0, 0, 512))
+            instructions += [x(field << 2, 5, 6, 0), x(field << 2, 5, 6, 32)]
+            for immediate in [0, 1, 0x7FFF, 0x8000, 0xFFFF] {
+                instructions += [d(10, field << 2, 5, immediate), d(11, field << 2, 5, immediate)]
+            }
+        }
         for mask: UInt32 in [0, 1, 0x55, 0x80, 0xAA, 0xFF] {
             instructions.append(31 << 26 | 5 << 21 | mask << 12 | 144 << 1)
         }

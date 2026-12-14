@@ -75,8 +75,11 @@ commands finish synchronously; status tracks incomplete packets.
   perspective interpolation. Perspective mode requires RHW in the vertex.
 - Restricted combiners: texture/input copy, modulation, saturated addition,
   and texture-alpha RGB decal. Color inputs are texture and diffuse color;
-  alpha inputs are texture alpha and diffuse or constant alpha. Disabled alpha
-  combination passes texture alpha. Disabled RGB combination is rejected.
+  alpha inputs are texture alpha and diffuse or constant alpha. Disabled RGB
+  and alpha combination pass the respective texture channels through.
+  Modulation additionally accepts complemented texture RGB and/or alpha,
+  computing input * (1 - texture). Complement selectors with other operations
+  remain rejected; channel results use the model's existing nearest rounding.
 - Texture combination happens before alpha testing, depth, and blending.
 - Finite S/T within +/-8192, image bounds, and overlap with color or writable
   depth targets are checked before drawing. Overlap checks conservatively
@@ -84,7 +87,8 @@ commands finish synchronously; status tracks incomplete packets.
 
 These are model semantics, not hardware-oracle results. Exact filtering,
 rounding, subtexel placement, and native-driver compatibility remain unverified.
-Implementation: `Sources/BeigeBoxCore/ATIRage128Pro.swift:379–467, 503–658`.
+Implementation: `Sources/BeigeBoxCore/ATIRage128Pro.swift`, particularly
+`textureState`, `textureColor`, and `drawPrimitive`.
 It produces VRAM pixels and `DisplayState`, not a timed display.
 
 ## Deliberate limitations
@@ -138,6 +142,12 @@ These line ranges describe the inspected local copies, not every revision.
 Look for `R128_PRIM_TEX_CNTL_C`, `R128_TEX_SIZE_PITCH_C`, the primary texture
 packet in `R128CCEPrepareComposite`, and `VTX_OUT` in other revisions.
 
+The combiner increment additionally uses Mesa 7.11 `r128_texstate.c`:
+`r128UpdateTextureEnv` maps GL_REPLACE to RGB bypass, and the
+`COLOR_COMB_MODULATE_NTEX` / `ALPHA_COMB_MODULATE_NTEX` definitions select
+complemented texture factors. These support the accepted encodings, not
+hardware-exact rounding. Extended Pro blend operations remain unsupported.
+
 These references support register encodings and selected driver patterns, not
 exact sampling precision, hardware rasterization, or Mac-driver compatibility.
 
@@ -146,23 +156,25 @@ https://bitsavers.computerhistory.org/components/ati/Rage_128/RRG-G04500-C_RAGE_
 https://raw.githubusercontent.com/notaz/mesa/mesa-7.11/src/mesa/drivers/dri/r128/server/r128_reg.h
 https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_reg.h
 https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_exa_render.c
+https://raw.githubusercontent.com/notaz/mesa/mesa-7.11/src/mesa/drivers/dri/r128/r128_texstate.c
 ```
 
 This is an original Swift implementation, not an imported emulator backend.
 
 ## Verification
 
-`Tests/BeigeBoxCoreTests/ATIRage128ProTests.swift` has 33 tests: PCI/aperture/
-scanout, rectangles, untextured triangles, and nine new texture tests covering
+`Tests/BeigeBoxCoreTests/ATIRage128ProTests.swift` has 36 tests: PCI/aperture/
+scanout, rectangles, untextured triangles, and twelve texture tests covering
 pixel colors, addressing, bilinear filtering, rectangular images, formats,
 VRAM boundaries, affine/perspective differences, extreme RHW, combiners,
 alpha/depth/blending order, rejection atomicity, aliases, and parser recovery.
+The three combiner additions cover RGB bypass with independent alpha selection,
+complemented RGB/alpha modulation, constant alpha, zero/full-scale endpoints,
+and unsupported selectors/operations with recovery.
 
-On December 14, 2026:
-
-- `swift test --filter ATIRage128ProTests`: 33 tests, zero failures.
-- `swift test --filter 'ATIRage128ProTests|ATIEngineTests|ATIDisplayTests|PCIConfigurationTests|MetalScanoutTests'`:
-  84 tests, 2 skipped, zero failures.
+On December 14, 2026, the graphics regression command
+`swift test --filter 'ATIRage128ProTests|ATIEngineTests|ATIDisplayTests|PCIConfigurationTests|MetalScanoutTests'`
+executed 87 tests with 2 skipped and zero failures after the combiner additions.
 
 These are model regressions, not hardware-oracle, guest-boot, native-driver,
 or performance tests. Builds reported Sendable-capture and linked-library

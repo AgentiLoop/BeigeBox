@@ -233,6 +233,30 @@ func testPrintCompiledShortBlockThroughput() throws {
 
     
 
+    func testPrintCompiledByteReversedMemoryThroughput() throws {
+        for (name, xo): (String, UInt32) in [("lhbrx", 790), ("stwbrx", 662), ("sthbrx", 918)] {
+            let instruction = UInt32(31 << 26 | 3 << 21 | 4 << 11) | xo << 1
+            let machine = try machine([UInt32](repeating: instruction, count: 15) + [0x4BFF_FFC4])
+            machine.cpu.gpr[3] = 0xA1B2_C3D4
+            machine.cpu.gpr[4] = 0x1000
+            try machine.bus.write(0x1000, value: 0x89AB_CDEF)
+            guard machine.cpu.enableJIT() else { throw XCTSkip("JIT unavailable") }
+            let steps = 8_000_000
+            try machine.run(steps / 10)
+            var samples: [Double] = []
+            for _ in 0..<7 {
+                let started = ProcessInfo.processInfo.systemUptime
+                try machine.run(steps)
+                samples.append(Double(steps) / (ProcessInfo.processInfo.systemUptime - started) / 1e6)
+            }
+            print("THROUGHPUT compiled \(name) median \(samples.sorted()[3]) M steps/s; samples \(samples)")
+            XCTAssertEqual(machine.cpu.gpr[3], xo == 790 ? 0xAB89 : 0xA1B2_C3D4)
+            XCTAssertEqual(try machine.bus.read(0x1000), xo == 790 ? 0x89AB_CDEF : xo == 662 ? 0xD4C3_B2A1 : 0xD4C3_CDEF)
+            XCTAssertEqual(machine.cpu.retired, 56_800_000)
+            XCTAssertEqual(machine.cpu.elapsedCycles, machine.cpu.retired)
+        }
+    }
+
     /// Skipped guest time, which is what a rested guest costs the host.
     func testPrintIdleThroughput() throws {
         let machine = try machine([0x4800_0000])

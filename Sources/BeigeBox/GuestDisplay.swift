@@ -156,13 +156,14 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private let idle: Bool
     private let traceFrames = ProcessInfo.processInfo.environment["BEIGEBOX_FRAME_TRACE"] == "1"
 
-    init(device: MTLDevice, shared: GuestFrame, video: ATIRage, settings: LaunchSettings, idle: Bool = false) throws {
+    init(device: MTLDevice, shared: GuestFrame, video: ATIRage, settings: LaunchSettings, idle: Bool = false, machine: Machine? = nil) throws {
         self.idle = idle
         self.device = device
         self.shared = shared
         self.startedWith = settings
         self.settings = settings
-        let scanout = try MetalScanout(device: device, video: video)
+        let memory = machine?.displayMemory ?? (pointer: video.vram, size: ATIRage.vramSize)
+        let scanout = try MetalScanout(device: device, vram: memory.pointer, size: memory.size)
         self.scanout = scanout
         super.init()
         let traceFrames = self.traceFrames
@@ -629,6 +630,9 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
                          item("Boot Arguments…", #selector(chooseBootArgs))])
         _ = top("View", [item("Display (Applies on Next Start)", nil)] + displayItems() + [
                          .separator(),
+                         submenu("Video Card (Applies on Next Start)", [
+                             item("Onboard Mach64", #selector(setVideoCard(_:)), value: "mach64"),
+                             item("Rage 128 Pro (Experimental)", #selector(setVideoCard(_:)), value: "rage128p")]),
                          item("Graphics (Applies on Next Start)", nil)]
                          + LaunchSettings.graphicsModes.map { item($0.1, #selector(setGraphics(_:)), value: $0.0) })
         _ = top("Debug", [item(Self.nextStart, nil),
@@ -704,6 +708,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         case #selector(setMemory(_:)): check(menuItem.tag == settings.ramMiB)
         case #selector(setTurbo(_:)): check(menuItem.tag == settings.turboLevel)
         case #selector(setSpeed(_:)): check(value == settings.cpuSpeed)
+        case #selector(setVideoCard(_:)): check(value == (settings.other["--video-card"] ?? "mach64"))
         case #selector(setGraphics(_:)): check(value == settings.graphics)
         case #selector(setDisplay(_:)): check(value == settings.display)
         case #selector(toggleJIT): check(settings.jit)
@@ -779,6 +784,11 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     }
 
     @objc private func reset() { shared.paused = false; shared.resetWanted = true; shared.noteInput() }
+
+    @objc private func setVideoCard(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String else { return }
+        change { $0.other["--video-card"] = value }
+    }
 
     private func change(_ edit: (inout LaunchSettings) -> Void) {
         edit(&settings)

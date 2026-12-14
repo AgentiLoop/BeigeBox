@@ -204,6 +204,17 @@ public final class Machine {
             let startCycles = cpu.elapsedCycles
             var executed = 0
             while executed < slice {
+                // Doze/nap stop execution while the time base and devices keep running.
+                let enabled = cpu.msr & PowerPC750.msrEE != 0
+                if cpu.msr & PowerPC750.msrPOW != 0 && cpu.hid0 & 0x00C0_0000 != 0,
+                   !(enabled && (cpu.externalInterrupt || cpu.decrementerPending)) {
+                    let divider = cpu.usesCoreClock ? PowerPC750.cyclesPerTimeBaseTick : UInt64(cpu.timeBaseDivider)
+                    let untilTimer = enabled ? max(1, UInt64(cpu.decrementer) * divider) : UInt64(slice)
+                    let waiting = min(slice - executed, Int(clamping: untilTimer))
+                    cpu.skipTime(waiting)
+                    executed += waiting
+                    continue
+                }
                 if (routines || compiled), let host = cpu.codeAtPC() {
                     if routines,
                        guestRoutines.mayStart(with: UInt32(bigEndian: UnsafeRawPointer(host).load(as: UInt32.self))) {

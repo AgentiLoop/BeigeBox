@@ -688,8 +688,10 @@ struct BeigeBoxCommand {
                     let interacting = m.cuda.inputNeedsPacing || typed || shared.inputCount != inputs
                     let sounding = now < audioActiveUntil
                     let wait: Double
-                    if !interacting && !sounding && (turbo || !resting || diskWorking) {
-                        // Restore active-work bursts without carrying a sleep debt into idle.
+                    let activeBurst = turbo || diskWorking || now < ioActiveUntil
+                        || wrote > 0 || rectangles > 0 || redraw.isDrawing
+                    if !interacting && !sounding && activeBurst {
+                        // Burst for drawing and I/O, not merely because a quiet guest writes RAM.
                         clockPacing.restart(at: now)
                         wait = 0
                     } else {

@@ -326,6 +326,46 @@ final class JITDifferentialTests: XCTestCase {
         }
     }
 
+    func testCachedBlocksObserveEveryRewrittenByte() throws {
+        for translated in [false, true] {
+            for length in 1...16 {
+                let original = d(14, 5, 5, 1)
+                let code = [UInt32](repeating: original, count: length) + [0]
+                let interpreted = try machine(code, seed: 42, translated: translated, compiled: false)
+                let compiled = try machine(code, seed: 42, translated: translated, compiled: true)
+                guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+                // Populate both full and counted entries before changing the guest bytes.
+                for count in [length, 1] {
+                    for machine in [interpreted, compiled] {
+                        machine.cpu.pc = Self.programAt
+                        try machine.run(count)
+                    }
+                }
+                for index in 0..<length {
+                    for byte in 0..<4 {
+                        let replacement = original ^ (UInt32(1) << (byte * 8))
+                        for count in [length, 1] {
+                            for machine in [interpreted, compiled] {
+                                try machine.bus.write(Self.programAt + UInt32(index * 4), value: replacement)
+                                machine.cpu.pc = Self.programAt
+                                try machine.run(count)
+                            }
+                            XCTAssertEqual(differences(interpreted, compiled), [],
+                                           "length \(length), word \(index), byte \(byte), slice \(count), translated \(translated)")
+                        }
+                        // Restore and execute so the next mutation starts with cached original code.
+                        for machine in [interpreted, compiled] {
+                            try machine.bus.write(Self.programAt + UInt32(index * 4), value: original)
+                            machine.cpu.pc = Self.programAt
+                            try machine.run(length)
+                        }
+                        XCTAssertEqual(differences(interpreted, compiled), [])
+                    }
+                }
+            }
+        }
+    }
+
     func testCompiledBlocksMatchTheInterpreterInRealMode() throws {
         try compare(seeds: 0..<400, translated: false)
     }

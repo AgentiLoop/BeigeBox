@@ -116,6 +116,38 @@ final class ATADiskTests: XCTestCase {
         XCTAssertEqual(stored, [0x01, 0x01])
     }
 
+    func testWideWritesPreserveSectorBoundariesAndBusyDelay() throws {
+        let c = try channel()
+        c.completionDelay = 200
+        let bytes = (0..<1024).map { UInt8(truncatingIfNeeded: $0 * 37) }
+        start(c, 0x30, lba: 5, sectors: 2)
+        for sector in 0..<2 {
+            // Mix word and doubleword accesses, including a final single word.
+            let base = sector * 512
+            c.write(register: 0, width: 2, value: UInt32(bytes[base]) << 8 | UInt32(bytes[base + 1]))
+            for offset in stride(from: base + 2, to: base + 510, by: 4) {
+                let value = UInt32(bytes[offset]) << 24 | UInt32(bytes[offset + 1]) << 16
+                    | UInt32(bytes[offset + 2]) << 8 | UInt32(bytes[offset + 3])
+                c.write(register: 0, width: 4, value: value)
+            }
+            c.write(register: 0, width: 2, value: UInt32(bytes[base + 510]) << 8 | UInt32(bytes[base + 511]))
+            XCTAssertEqual(c.read(register: 22, width: 1), 0x80)
+            XCTAssertEqual(c.devices[0]?.image?.read(UInt64(5 + sector) * 512, 512), Array(bytes[base..<(base + 512)]))
+            c.write(register: 0, width: 4, value: 0xFFFFFFFF) // ignored while busy
+            c.tick(200)
+        }
+        XCTAssertEqual(c.read(register: 22, width: 1), 0x50)
+        XCTAssertEqual(try BlockImage(url: url, readOnly: true).read(5 * 512, 1024), bytes)
+
+        start(c, 0xC5, lba: 8, sectors: 3)
+        for _ in 0..<(3 * 128) { c.write(register: 0, width: 4, value: 0x12345678) }
+        XCTAssertEqual(c.read(register: 22, width: 1), 0x80)
+        c.tick(200)
+        XCTAssertEqual(c.read(register: 22, width: 1), 0x50)
+        XCTAssertEqual(try BlockImage(url: url, readOnly: true).read(8 * 512, 3 * 512),
+                       (0..<(3 * 128)).flatMap { _ in [UInt8](arrayLiteral: 0x12, 0x34, 0x56, 0x78) })
+    }
+
     func testWriteMultipleInterruptsOncePerBlock() throws {
         let c = try channel()
         var interrupts = 0

@@ -60,17 +60,29 @@ Wrong-source, existing-destination, and in-place application refusal checks pass
 Temporary verification images were removed. This is byte-for-byte reconstruction
 validation, not a claim that OS installation or subsequent hard-disk boot completed.
 
-## Future app Patches menu (not implemented)
+## App: Media Patches
 
-- List catalog entries by title, description, and validation status.
-- Select a source image and identify compatible patches using size and SHA-256.
-- Display prerequisites and ordered stages; distinguish boot preparation from fixes.
-- Show what changes and the known validation limits before applying.
-- Always save a new image; never overwrite original media or an attached guest disk.
-- Verify payload, expected bytes, and result hashes with the same rules as `apply.py`.
-- Offer the verified output for attachment only after successful completion.
-- Keep patch records and payloads together, and add future media fixes here rather
-  than leaving them only in temporary scripts or modified ISOs.
+The **Media Patches** menu lists the saved catalog entries. Choose a patch to see its
+validation status, required source hash, and any prerequisite patch. Apply the direct-boot
+preparation first, then select its output for the legacy destination-check fix.
+
+Choose a source image and a new output filename. The native Swift applicator runs in the
+background, showing verification/copy progress. It validates the source, payload, expected
+instruction bytes, and final output hash; existing destinations (including symlinks) and
+in-place changes are refused. Handled failures remove the incomplete output.
+
+After successful verification, choose Done, Show in Finder, or explicitly Insert CD/DVD.
+Nothing is attached automatically. Quit/termination during application can leave an
+incomplete output; do not use it. Restart with a new output filename.
+
+The packaged app includes its catalog in Contents/Resources/patches. Development builds
+read the repository's patches directory. Add future manifests and payloads here and rebuild
+the app to update the packaged menu. The app does not require Python.
+
+Native verification: all seven MediaPatchTests passed, including exact reconstruction of
+both Tiger stages, unchanged source bytes, wrong-source refusal, existing/in-place/symlink
+refusal, invalid ranges, corrupt payload hash, and cleanup after expected-byte/result-hash
+failure.
 
 Do not add full ISO/disk images to this catalog. The captured direct-boot payload is
 binary media data; preserving it locally does not establish permission to redistribute

@@ -8,9 +8,9 @@ window. This increment does not replace the existing `ATIRage` mach64 card.
 There is no user-selectable Rage 128 Pro option yet, and no Tiger boot or
 native ATI driver compatibility has been demonstrated.
 
-The device now executes a synchronous subset of Rage 128 drawing commands into
-VRAM, including untextured 3D triangles. This is software emulation of the guest
-engine, not host-GPU acceleration, complete OpenGL support, or Quartz Extreme.
+The device executes synchronous 2D rectangles and untextured or single-textured
+3D triangles into VRAM. This is software emulation of the guest engine, not
+host-GPU acceleration, complete OpenGL support, or Quartz Extreme.
 
 ## Implemented subset
 
@@ -23,53 +23,68 @@ engine, not host-GPU acceleration, complete OpenGL support, or Quartz Extreme.
   BAR; MM_INDEX/MM_DATA indirect register access; PCI configuration readback.
 - Linear CRTC display state for indexed 8-bit, RGB555, RGB565, 24-bit, and
   32-bit pixels, including pitch, offset, palette, and display-disable checks.
-- Palette data word transfers with read/write auto-increment and six/eight-bit
-  component access. Partial palette-data transfers are explicitly unsupported.
-- Reset clears configuration, scanout, engine registers, and incomplete PM4
+- Palette word transfers with auto-increment and six/eight-bit components.
+  Partial palette-data transfers are explicitly unsupported.
+- Reset clears configuration, scanout, engine registers, and partial PM4
   packets while preserving VRAM.
 
 ### 2D rectangle engine
 
 Register-driven solid fills and VRAM-to-VRAM copies support indexed 8-bit,
-RGB555, RGB565, and 32-bit pixels. The engine implements ternary raster operations,
-write masks, destination scissoring, surface offsets/pitches, coordinate aliases,
-and directional overlapping copies. Source-dependent operations require a color
+RGB555, RGB565, and 32-bit pixels, ternary raster operations, write masks,
+destination scissors, surface offsets/pitches, coordinate aliases, and
+directional overlapping copies. Source-dependent operations require a color
 VRAM source; brush-dependent operations require a solid brush. Width writes at
 DST_WIDTH, DST_HEIGHT_WIDTH, or DST_WIDTH_HEIGHT trigger drawing.
 
-Surface bounds are checked before drawing. Unsupported brush/source modes,
-tiled surfaces, auxiliary clipping, and color comparison fail explicitly.
-Accepted operations finish synchronously; GUI_STAT reports 64 free FIFO slots.
+Surface bounds are checked first. Unsupported brush/source modes, tiled
+surfaces, auxiliary clipping, and color comparison fail explicitly. Accepted
+operations finish synchronously; GUI_STAT reports 64 free FIFO slots.
 
-### PM4 and untextured 3D
+### PM4 and triangles
 
 PM4_BUFFER_CNTL accepts disabled mode or 192-word PIO mode (0x10000000).
-32-bit writes to PM4_FIFO_DATA_EVEN/ODD feed a bounded command parser:
+32-bit FIFO writes feed packet 0 sequential/repeated register writes, packet 1
+two-register writes, packet 2 padding, packet 3 NOP, and 3D_RNDR_GEN_PRIM
+(0x2500) inline vertices. Formats 8/9 contain float X/Y/Z, optional RHW, and
+packed ARGB diffuse color; formats 0x88/0x89 append float S/T.
 
-- Packet 0 sequential or repeated writes to supported engine/context registers.
-- Packet 1 writes to two supported registers.
-- Packet 2 padding and packet 3 NOP.
-- Packet 3 3D_RNDR_GEN_PRIM (0x2500), with inline vertex formats 8/9:
-  float X/Y/Z, optional RHW, packed ARGB diffuse color.
+Triangle lists, fans, and strips support flat/Gouraud shading, face culling,
+scissoring, top-left coverage, RGB555/RGB565/32-bit color targets, and plane
+masks. Linear 16/24-bit depth supports comparisons and optional writes; the
+unused high depth byte is preserved. Alpha testing precedes depth writes.
+Clamped additive blending supports factor encodings 0 through 10.
 
-Triangle lists, fans, and strips use flat or Gouraud shading, face culling,
-scissoring, and a top-left pixel-coverage rule. Color targets support RGB555,
-RGB565, and 32-bit pixels with a plane mask. Linear 16-bit and 24-bit depth
-buffers support comparisons and optional writes; the unused high byte of a
-24-bit depth pixel is preserved. Alpha testing precedes depth writes. Additive
-clamped blending supports factor encodings 0 through 10.
+Screen coordinates must be finite within +/-8192; Z is normalized to [0, 1].
+RHW must be finite and positive. All vertices and affected surface bounds are
+validated before any triangle in a primitive packet changes VRAM. Rejected
+complete packets are discarded; reset/mode changes discard partial packets.
+Register packets validate destinations first but do not roll back earlier
+triggers if a later write fails. Packets are capped at 4096 words. Accepted
+commands finish synchronously; status tracks incomplete packets.
 
-The model accepts finite screen coordinates within +/-8192 and normalized Z
-in [0, 1]. Optional RHW must be finite and positive; no texturing is performed.
-A complete primitive packet's vertices and affected surface bounds are validated
-before any of its triangles alter VRAM. Rejected complete packets are discarded
-so the next command can proceed; reset or mode changes discard partial packets.
-Register packets are validated for allowed destinations before execution, but
-are not transactions that roll back earlier drawing triggers if a later write
-fails. Packets are capped at 4096 total words. Status tracks incomplete packets;
-accepted complete drawing commands execute immediately.
+### Single-texture subset
 
-Implementation: `Sources/BeigeBoxCore/ATIRage128Pro.swift`.
+- One linear, tightly packed, power-of-two image, up to 1024 by 1024 pixels.
+  Formats: ARGB1555, RGB565, ARGB8888, ARGB4444; 32-byte-aligned VRAM base.
+- Mipmapping must be disabled and all eleven level offsets must name the same
+  image. Pitch/height exponents specify width/height; size is their maximum.
+- Equal nearest or bilinear minification/magnification filters. Normalized S/T
+  coordinates support repeat, mirror, and clamp-to-edge on each axis.
+- Affine interpolation with perspective disabled, otherwise RHW-weighted
+  perspective interpolation. Perspective mode requires RHW in the vertex.
+- Restricted combiners: texture/input copy, modulation, saturated addition,
+  and texture-alpha RGB decal. Color inputs are texture and diffuse color;
+  alpha inputs are texture alpha and diffuse or constant alpha. Disabled alpha
+  combination passes texture alpha. Disabled RGB combination is rejected.
+- Texture combination happens before alpha testing, depth, and blending.
+- Finite S/T within +/-8192, image bounds, and overlap with color or writable
+  depth targets are checked before drawing. Overlap checks conservatively
+  include the triangles' bounding address ranges.
+
+These are model semantics, not hardware-oracle results. Exact filtering,
+rounding, subtexel placement, and native-driver compatibility remain unverified.
+Implementation: `Sources/BeigeBoxCore/ATIRage128Pro.swift:379–467, 503–658`.
 It produces VRAM pixels and `DisplayState`, not a timed display.
 
 ## Deliberate limitations
@@ -83,68 +98,72 @@ There are no AGP/PM capabilities, interrupt source, expansion ROM, NDRV, PLL,
 DDC/EDID transport, VGA ports, hardware cursor, overlay, gamma correction,
 interlace, tiled scanout, or raster timing.
 
-The drawing subset does not implement textures, stencil operations, fog,
-dithering, antialiasing, points/lines, indexed vertices, DMA/ring-buffer fetching,
-PM4 microcode execution, context save/restore, host-data blits, or patterned
-brushes. Nonzero 3D window offsets are rejected. Context-register alias behavior
-and exact hardware rounding/coverage remain unverified. The linear depth model
-is not a substitute for tiled depth support used by native drivers.
+Drawing does not support mipmaps, multitexturing, border colors, paletted or
+compressed textures, stencil, fog, dithering, antialiasing, points/lines,
+indexed vertices, DMA/ring fetching, PM4 microcode, context save/restore,
+host-data blits, or patterned brushes. Nonzero 3D window offsets are rejected.
+Context aliases and hardware rounding/coverage remain unverified; linear depth
+is not a substitute for native-driver tiled depth.
 
-Offset locking and nonzero OFFSET_CNTL prevent display-state publication rather
-than pretending those modes work. Register-aperture endian switching and indirect
-VRAM transfers fail explicitly. Unsupported accesses must not be replaced with
-fake command completion just to make a driver run.
+Offset locking and nonzero OFFSET_CNTL prevent display-state publication.
+Register-aperture endian switching and indirect VRAM transfers fail explicitly.
+Unsupported accesses must not become fake command completion merely to let a
+driver run.
 
 Remaining integration work:
 
 1. Connect an opt-in card to machine PCI routing, display ownership, reset,
-   firmware, and renderer allocation without changing the existing default.
-2. Implement and validate a Mac firmware display/ROM path and native driver
-   initialization, including PLL, monitor discovery, cursor, and interrupts.
-3. Extend drawing and command submission against guest driver traces and hardware
-   references, including textures, tiled depth, and DMA.
-4. Boot and exercise the intended guest OS before claiming compatibility.
-   PCI identification, model-level triangle tests, and host Metal scanout do not
-   establish working guest OpenGL or Quartz Extreme.
+   firmware, and renderer allocation without changing the current default.
+2. Implement/validate a Mac firmware display path and native-driver setup,
+   including PLL, monitor discovery, cursor, and interrupts.
+3. Extend submission/rendering against traces and references, including tiled
+   depth, DMA, mipmaps, and additional texture stages.
+4. Boot and exercise the intended guest before claiming compatibility.
+   Model-level pixel tests do not establish guest OpenGL or Quartz Extreme.
 
 ## Register and command references
 
-ATI Technologies, *RAGE 128 PRO Register Reference Guide*,
-P/N RRG-G04500-C, revision 1.01, January 2000, chapters 2–3 (archival reference;
-retrieval of this PDF during the acceleration work was unsuccessful).
+ATI Technologies, *RAGE 128 PRO Register Reference Guide*, RRG-G04500-C,
+revision 1.01, January 2000, is an archival reference; PDF retrieval during
+this work was unsuccessful.
 
-The acceleration work used the ATI/Precision Insight Mesa 7.11 register header
-and X.Org's Rage 128 driver packet emission as primary source references.
-X.Org emits vertex format, primitive control, then inline vertices for packet
-0x2500 (`r128_exa_render.c`, lines 670–702). Depth normalization, pitch units,
-and exact hardware rasterization still require independent validation.
+Earlier acceleration work used the ATI/Precision Insight Mesa 7.11 register
+header and X.Org's Rage 128 driver packet emission as primary references.
+For the texture increment, the downloaded NetBSD xsrc copies were inspected:
+`r128_reg.h` lines 1279–1408 define texture controls, combiner selectors, and
+size/offset fields. `r128_exa_render.c` lines 557–594 select disabled alpha
+combination for a source with alpha and write identical primary level offsets;
+lines 641–661 emit source coordinates normalized by image dimensions.
+These line ranges describe the inspected local copies, not every revision.
+Look for `R128_PRIM_TEX_CNTL_C`, `R128_TEX_SIZE_PITCH_C`, the primary texture
+packet in `R128CCEPrepareComposite`, and `VTX_OUT` in other revisions.
+
+These references support register encodings and selected driver patterns, not
+exact sampling precision, hardware rasterization, or Mac-driver compatibility.
 
 ```text
 https://bitsavers.computerhistory.org/components/ati/Rage_128/RRG-G04500-C_RAGE_128_PRO_Register_Reference_Guide_Rev_1.01_200001.pdf
 https://raw.githubusercontent.com/notaz/mesa/mesa-7.11/src/mesa/drivers/dri/r128/server/r128_reg.h
-https://raw.githubusercontent.com/freedesktop-unofficial-mirror/xorg__driver__xf86-video-r128/master/src/r128_exa_render.c
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_reg.h
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_exa_render.c
 ```
 
 This is an original Swift implementation, not an imported emulator backend.
 
 ## Verification
 
-`Tests/BeigeBoxCoreTests/ATIRage128ProTests.swift` contains 24 tests covering
-PCI/aperture/scanout behavior, rectangle pixels and overlap, and MMIO-submitted
-PM4 triangles. The ten PM4 tests check flat/Gouraud pixels, color formats,
-plane masks, depth occlusion/read-only depth, alpha/blending order, culling,
-scissoring, fans/strips/shared edges, register packet formats, partial packets,
-malformed commands, surface bounds, and reset/recovery.
+`Tests/BeigeBoxCoreTests/ATIRage128ProTests.swift` has 33 tests: PCI/aperture/
+scanout, rectangles, untextured triangles, and nine new texture tests covering
+pixel colors, addressing, bilinear filtering, rectangular images, formats,
+VRAM boundaries, affine/perspective differences, extreme RHW, combiners,
+alpha/depth/blending order, rejection atomicity, aliases, and parser recovery.
 
 On December 14, 2026:
 
-- `swift test --filter ATIRage128ProTests` built successfully and executed
-  24 tests with zero failures.
-- `swift test --filter 'ATI|PCIConfigurationTests|MetalScanoutTests'` executed
-  79 tests with 3 skipped and zero failures.
+- `swift test --filter ATIRage128ProTests`: 33 tests, zero failures.
+- `swift test --filter 'ATIRage128ProTests|ATIEngineTests|ATIDisplayTests|PCIConfigurationTests|MetalScanoutTests'`:
+  84 tests, 2 skipped, zero failures.
 
-These are model-level regression tests, not hardware-oracle, guest-boot,
-native-driver, or performance tests.
-
-Builds reported Sendable-capture and linked-library deployment-target warnings
-outside the changed files.
+These are model regressions, not hardware-oracle, guest-boot, native-driver,
+or performance tests. Builds reported Sendable-capture and linked-library
+deployment-target warnings outside the changed files.

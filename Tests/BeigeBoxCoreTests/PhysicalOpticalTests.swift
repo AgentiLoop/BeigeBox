@@ -146,6 +146,116 @@ final class PhysicalOpticalTests: XCTestCase {
         XCTAssertThrowsError(try read(0, 2048))
     }
 
+    func testCacheReusesAlignedReadsAndPreservesBytes() throws {
+        var cache = PhysicalOpticalMedia.ReadCache()
+        let bytes = (0..<8192).map { UInt8(truncatingIfNeeded: $0 / 7) }
+        var reads = 0
+        func backing(_ offset: UInt64, _ count: Int) throws -> [UInt8] {
+            reads += 1
+            XCTAssertEqual(offset % 2048, 0)
+            XCTAssertEqual(count % 2048, 0)
+            return Array(bytes[Int(offset)..<(Int(offset) + count)])
+        }
+        for _ in 0..<1000 {
+            XCTAssertEqual(try cache.read(size: 8192, offset: 1536, count: 1024, present: true, backing: backing), Array(bytes[1536..<2560]))
+            XCTAssertEqual(try cache.read(size: 8192, offset: 3584, count: 512, present: true, backing: backing), Array(bytes[3584..<4096]))
+        }
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(try cache.read(size: 8192, offset: 4095, count: 2, present: true, backing: backing), Array(bytes[4095..<4097]))
+        XCTAssertEqual(try cache.read(size: 8192, offset: 7680, count: 512, present: true, backing: backing), Array(bytes[7680...]))
+        XCTAssertEqual(reads, 3)
+        print("Optical cache: 2000 repeated/subsector requests, 1 backing read (uncached: 2000)")
+    }
+
+    func testCacheRemovalErrorsAndBounds() throws {
+        var cache = PhysicalOpticalMedia.ReadCache()
+        var reads = 0, fail = false, short = false
+        func backing(_ offset: UInt64, _ count: Int) throws -> [UInt8] {
+            reads += 1
+            if fail { throw OpticalMediaError.readFailure }
+            return [UInt8](repeating: 0xA5, count: short ? count - 1 : count)
+        }
+        _ = try cache.read(size: 8192, offset: 0, count: 512, present: true, backing: backing)
+        XCTAssertThrowsError(try cache.read(size: 8192, offset: 0, count: 512, present: false, backing: backing)) {
+            XCTAssertEqual($0 as? OpticalMediaError, .notReady)
+        }
+        _ = try cache.read(size: 8192, offset: 0, count: 512, present: true, backing: backing)
+        XCTAssertEqual(reads, 2, "removal must invalidate cached sectors")
+        fail = true
+        for _ in 0..<2 {
+            XCTAssertThrowsError(try cache.read(size: 8192, offset: 2048, count: 512, present: true, backing: backing))
+        }
+        fail = false; short = true
+        XCTAssertThrowsError(try cache.read(size: 8192, offset: 2048, count: 512, present: true, backing: backing))
+        short = false
+        _ = try cache.read(size: 8192, offset: 2048, count: 512, present: true, backing: backing)
+        XCTAssertEqual(reads, 6, "failed and short reads must not populate the cache")
+        XCTAssertEqual(try cache.read(size: 8192, offset: 8192, count: 0, present: true, backing: backing), [])
+        for (offset, count): (UInt64, Int) in [(8192, 1), (.max, 1), (0, -1), (0, 32 * 1024 * 1024 + 1)] {
+            XCTAssertThrowsError(try cache.read(size: 8192, offset: offset, count: count, present: true, backing: backing))
+        }
+        XCTAssertEqual(reads, 6)
+    }
+
+    func testCacheEvictionAndOversizedBypass() throws {
+        var cache = PhysicalOpticalMedia.ReadCache()
+        var reads = 0
+        func backing(_ offset: UInt64, _ count: Int) throws -> [UInt8] {
+            reads += 1
+            return [UInt8](repeating: UInt8(truncatingIfNeeded: offset / 2048), count: count)
+        }
+        func read(_ offset: UInt64, _ count: Int = 512) throws -> [UInt8] {
+            try cache.read(size: 64 * 1024 * 1024, offset: offset, count: count, present: true, backing: backing)
+        }
+        for sector in 0..<33 { _ = try read(UInt64(sector * 2048)) }
+        _ = try read(32 * 2048)
+        XCTAssertEqual(reads, 33)
+        _ = try read(0)
+        XCTAssertEqual(reads, 34, "the oldest of more than 32 entries is evicted")
+        cache = PhysicalOpticalMedia.ReadCache(); reads = 0
+        _ = try read(0, 3 * 1024 * 1024)
+        _ = try read(3 * 1024 * 1024, 2 * 1024 * 1024)
+        _ = try read(0)
+        XCTAssertEqual(reads, 3, "cached payloads must stay within 4 MiB")
+        for _ in 0..<2 { _ = try read(1, 32 * 1024 * 1024) }
+        _ = try read(0)
+        XCTAssertEqual(reads, 5, "oversized reads bypass without evicting the cache")
+    }
+
+    func testCacheWithRawMode1Backing() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var raw = [UInt8](repeating: 0, count: 4704)
+        for sector in 0..<2 {
+            let start = sector * 2352
+            for index in 1...10 { raw[start + index] = 0xFF }
+            raw[start + 15] = 1
+            for index in 16..<2064 { raw[start + index] = UInt8(truncatingIfNeeded: index + sector) }
+        }
+        try Data(raw).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try FileHandle(forUpdating: url)
+        defer { try? file.close() }
+        var cache = PhysicalOpticalMedia.ReadCache(), reads = 0
+        func backing(_ offset: UInt64, _ count: Int) throws -> [UInt8] {
+            reads += 1
+            return try PhysicalOpticalMedia.readData(descriptor: file.fileDescriptor, size: 4096, offset: offset, count: count, deviceBlock: 2352)
+        }
+        let expected = Array(raw[1552..<2064]) + Array(raw[2368..<2880])
+        for _ in 0..<2 {
+            XCTAssertEqual(try cache.read(size: 4096, offset: 1536, count: 1024, present: true, backing: backing), expected)
+        }
+        XCTAssertEqual(reads, 1)
+        cache = PhysicalOpticalMedia.ReadCache()
+        raw[15] = 2
+        try file.seek(toOffset: 0); try file.write(contentsOf: Data(raw))
+        for _ in 0..<2 {
+            XCTAssertThrowsError(try cache.read(size: 4096, offset: 0, count: 512, present: true, backing: backing))
+        }
+        XCTAssertEqual(reads, 3)
+        try file.truncate(atOffset: 2351)
+        XCTAssertThrowsError(try cache.read(size: 4096, offset: 0, count: 512, present: true, backing: backing))
+    }
+
     func testInsertedOpticalDiscWhenRequested() throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_TEST_OPTICAL"] else {
             throw XCTSkip("Set BEIGEBOX_TEST_OPTICAL to test a physical data disc")

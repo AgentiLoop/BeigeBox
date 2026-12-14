@@ -154,6 +154,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private var starting = false, launched = false
     /// The app's window before Start: no machine runs behind it.
     private let idle: Bool
+    private let traceFrames = ProcessInfo.processInfo.environment["BEIGEBOX_FRAME_TRACE"] == "1"
 
     init(device: MTLDevice, shared: GuestFrame, video: ATIRage, settings: LaunchSettings, idle: Bool = false) throws {
         self.idle = idle
@@ -164,7 +165,16 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         let scanout = try MetalScanout(device: device, video: video)
         self.scanout = scanout
         super.init()
-        shared.captures { scanout.capture($0) }
+        let traceFrames = self.traceFrames
+        shared.captures { state in
+            let start = traceFrames ? ProcessInfo.processInfo.systemUptime : 0
+            let captured = scanout.capture(state)
+            if traceFrames {
+                print(String(format: "VIDEO capture host=%.6f duration_ms=%.3f success=%d",
+                             start, (ProcessInfo.processInfo.systemUptime - start) * 1000, captured ? 1 : 0))
+            }
+            return captured
+        }
     }
 
 
@@ -217,8 +227,16 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         window.makeFirstResponder(view)
         self.window = window
         self.view = view
+        let traceFrames = self.traceFrames
         shared.needsDisplay = { [weak view] in
-            DispatchQueue.main.async { view?.needsDisplay = true }
+            let requested = traceFrames ? ProcessInfo.processInfo.systemUptime : 0
+            DispatchQueue.main.async {
+                if traceFrames {
+                    print(String(format: "VIDEO request host=%.6f main_queue_ms=%.3f",
+                                 requested, (ProcessInfo.processInfo.systemUptime - requested) * 1000))
+                }
+                view?.needsDisplay = true
+            }
         }
         // The guest's shut-down and the status in the title still have to be noticed while
         // nothing is being drawn; four times a second is enough for both.
@@ -310,6 +328,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     /// Draw one host frame: hand the GPU the frame last captured, with the CRTC registers
     /// and the colour table it was captured with. The processor touches no pixels here.
     func draw(in view: MTKView) {
+        let start = traceFrames ? ProcessInfo.processInfo.systemUptime : 0
         let enabled = shared.take().state != nil && !shared.poweredOff
         guard let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
               let command = scanout.queue.makeCommandBuffer() else { return }
@@ -325,6 +344,14 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
             pass.colorAttachments[0].clearColor = view.clearColor
             guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
             encoder.endEncoding()
+        }
+        if traceFrames {
+            let submitted = ProcessInfo.processInfo.systemUptime
+            print(String(format: "VIDEO draw host=%.6f encode_ms=%.3f", start, (submitted - start) * 1000))
+            drawable.addPresentedHandler { presented in
+                print(String(format: "VIDEO presented draw_host=%.6f presented_host=%.6f submit_to_present_ms=%.3f",
+                             start, presented.presentedTime, (presented.presentedTime - submitted) * 1000))
+            }
         }
         command.present(drawable)
         command.commit()

@@ -199,7 +199,7 @@ final class DirectBootTests: XCTestCase {
                         21: ["#address-cells", "#size-cells", "bus-range", "compatible", "device_type", "name", "ranges"]]
         for handle in 1...21 {
             try machine.bus.write(0x4000, value: 0)
-            for name in expected[handle]! {
+            for name in try XCTUnwrap(expected[handle]) {
                 XCTAssertEqual(try service("nextprop", [UInt32(handle), 0x4000, 0x4000],
                                            machine: machine, client: client), 1)
                 let bytes = try (0...name.utf8.count).map {
@@ -224,7 +224,7 @@ final class DirectBootTests: XCTestCase {
         let buffer = UInt32(machine.bus.ramSize - 32)
         try machine.bus.write(buffer - 1, width: 1, value: 0xA5)
         XCTAssertEqual(try service("nextprop", [1, 0, buffer], machine: machine, client: client), 1)
-        XCTAssertEqual(try machine.bus.read(buffer, width: 1), UInt32(Character("#").asciiValue!))
+        XCTAssertEqual(try machine.bus.read(buffer, width: 1), 0x23)
         XCTAssertEqual(try machine.bus.read(buffer - 1, width: 1), 0xA5)
         for (offset, byte) in (Array("missing".utf8) + [0]).enumerated() {
             try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
@@ -1014,7 +1014,7 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try service("read", [handles[0], 0x8000, 4], machine: machine, client: client), .max)
         XCTAssertEqual(try service("seek", [handles[0], 0, 0], machine: machine, client: client), .max)
         let reopened = try interpret("\" /boot-disk:1\" open-dev", returns: 2, machine: machine, client: client)[1]
-        XCTAssertGreaterThan(reopened, handles.last!)
+        XCTAssertGreaterThan(reopened, try XCTUnwrap(handles.last))
         XCTAssertEqual(try service("read", [reopened, 0x8000, 4], machine: machine, client: client), 4)
         XCTAssertEqual(try machine.bus.read(0x8000), 0xFEED_FACE)
     }

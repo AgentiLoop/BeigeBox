@@ -161,6 +161,32 @@ func testPrintCompiledArithmeticAndMemoryThroughput() throws {
         XCTAssertEqual(machine.cpu.retired, 142_000_000)
     }
 
+func testPrintCompiledCRMoveAndLogicThroughput() throws {
+        for (name, instruction, expected): (String, UInt32, UInt32) in [
+            ("mcrf", 19 << 26 | 28 << 16, 0x9596_3C79),
+            ("crxor", 19 << 26 | 31 << 11 | 193 << 1, 0xA596_3C79)
+        ] {
+            let machine = try machine([UInt32](repeating: instruction, count: 15) + [0x4BFF_FFC4])
+            machine.cpu.cr = 0xA596_3C79
+            machine.cpu.xer = 0xE000_007F
+            guard machine.cpu.enableJIT() else { throw XCTSkip("JIT unavailable") }
+            let steps = 20_000_000
+            try machine.run(steps / 10)
+            var samples: [Double] = []
+            for _ in 0..<7 {
+                let started = ProcessInfo.processInfo.systemUptime
+                try machine.run(steps)
+                samples.append(Double(steps) / (ProcessInfo.processInfo.systemUptime - started) / 1e6)
+            }
+            print("THROUGHPUT compiled \(name) median \(samples.sorted()[3]) M steps/s; samples \(samples)")
+            XCTAssertEqual(machine.cpu.cr, expected)
+            XCTAssertEqual(machine.cpu.xer, 0xE000_007F)
+            XCTAssertEqual(machine.cpu.retired, 142_000_000)
+        }
+    }
+
+    
+
     /// Skipped guest time, which is what a rested guest costs the host.
     func testPrintIdleThroughput() throws {
         let machine = try machine([0x4800_0000])

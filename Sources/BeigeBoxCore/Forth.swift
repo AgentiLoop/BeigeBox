@@ -68,7 +68,10 @@ final class Forth {
         // A session-local subset, not persistent NVRAM. Reads use temporary guest storage.
         for name in ["boot-command", "boot-file"] {
             primitive(name) { f in
-                try f.pushString(f.configuration[name]!, persistent: false)
+                guard let value = f.configuration[name] else {
+                    throw Fault(code: -13, description: "unsupported configuration variable: \(name)")
+                }
+                try f.pushString(value, persistent: false)
             }
         }
         primitive("setenv") { f in
@@ -551,10 +554,10 @@ final class Forth {
 /// Package-local byte-stream methods. The dispatcher supplies my-self.
     func streamMethods(read: @escaping (UInt32, UInt32, UInt32) -> UInt32,
                        seek: @escaping (UInt32, UInt64) -> UInt32) -> [String: UInt32] {
-        let instanceID = dictionary["my-self"]!
+        let instanceID = dictionary["my-self"]
         words.append(.primitive { f in
             let count = try f.pop(), address = try f.pop()
-            guard case .value(let handle) = f.words[instanceID] else {
+            guard let instanceID, case .value(let handle) = f.words[instanceID] else {
                 throw Fault(code: -9, description: "invalid current instance")
             }
             try f.push(read(handle, address, count))
@@ -562,7 +565,7 @@ final class Forth {
         let readToken = UInt32(words.count)
         words.append(.primitive { f in
             let high = try f.pop(), low = try f.pop()
-            guard case .value(let handle) = f.words[instanceID] else {
+            guard let instanceID, case .value(let handle) = f.words[instanceID] else {
                 throw Fault(code: -9, description: "invalid current instance")
             }
             try f.push(seek(handle, UInt64(high) << 32 | UInt64(low)))

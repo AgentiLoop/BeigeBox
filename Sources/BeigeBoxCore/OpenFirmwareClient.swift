@@ -284,6 +284,7 @@ public final class OpenFirmwareClient {
             packagePaths[path] = 6
             properties[19]?["screen"] = text(path)
             properties[6]?["name"] = text("pci1002,5046")
+            properties[6]?["compatible"] = text("pci1002,5046")
             properties[6]?["vendor-id"] = cell(0x1002)
             properties[6]?["device-id"] = cell(UInt32(ATIRage128Pro.deviceID))
             properties[6]?["class-code"] = cell(0x038000)

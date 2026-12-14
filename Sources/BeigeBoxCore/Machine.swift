@@ -220,7 +220,7 @@ public final class Machine {
         var remaining = count
         // Compiled blocks stand in for the interpreter only when nothing watches single
         // instructions or device accesses.
-        let compiled = cpu.jit != nil && perInstruction == nil && bus.accessHook == nil && cpu.hostCall == nil
+        let compiled = cpu.jit != nil && perInstruction == nil && bus.accessHook == nil
         let drives = driveChannels, dma = dmaChannels
         // Host routines, like compiled blocks, stand aside for whoever watches instructions.
         let routines = perInstruction == nil && !guestRoutines.enabled.isEmpty
@@ -240,8 +240,9 @@ public final class Machine {
                     executed += waiting
                     continue
                 }
-                if (routines || compiled), let host = cpu.codeAtPC() {
-                    if routines,
+                if (routines || compiled), (cpu.hostCall == nil || cpu.pc != cpu.hostCallAddress),
+                   let host = cpu.codeAtPC() {
+                    if routines, cpu.hostCall == nil,
                        guestRoutines.mayStart(with: UInt32(bigEndian: UnsafeRawPointer(host).load(as: UInt32.self))) {
                         let count = guestRoutines.run(self, host: host, budget: slice - executed)
                         if count > 0 { executed += count; continue }

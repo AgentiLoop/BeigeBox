@@ -89,6 +89,38 @@ final class MetalWindowCopyTests: XCTestCase {
         }
     }
 
+    func testWindowCopyBenchmark() throws {
+        guard ProcessInfo.processInfo.environment["BEIGEBOX_COPY_BENCHMARK"] != nil else {
+            throw XCTSkip("Opt-in release copy benchmark")
+        }
+        let video = ATIRage()
+        let gpu = try XCTUnwrap(MetalRectangle(pointer: video.vram, size: ATIRage.vramSize))
+        video.vram.update(repeating: 0x73, count: ATIRage.vramSize)
+        for (width, rows, sourceStride, destinationStride) in [(2172, 390, 5120, 2816), (5120, 960, 5120, 5120)] {
+            for accelerated in [false, true] {
+                var samples: [Double] = []
+                for _ in 0..<7 {
+                    let start = ProcessInfo.processInfo.systemUptime
+                    for _ in 0..<30 {
+                        if accelerated {
+                            XCTAssertTrue(gpu.draw(destination: 0x4B0C00, destinationStride: destinationStride,
+                                                   source: 0xC00, sourceStride: sourceStride,
+                                                   rowBytes: width, rows: rows, color: 0, pixelBytes: 4))
+                        } else {
+                            for row in 0..<rows {
+                                memmove(video.vram + 0x4B0C00 + row * destinationStride,
+                                        video.vram + 0xC00 + row * sourceStride, width)
+                            }
+                        }
+                    }
+                    samples.append((ProcessInfo.processInfo.systemUptime - start) / 30 * 1000)
+                }
+                XCTAssertEqual(video.vram[0x4B0C00 + (rows - 1) * destinationStride + width - 1], 0x73)
+                print("COPY BENCH \(width)x\(rows) GPU \(accelerated) median \(samples.sorted()[3]) ms/copy")
+            }
+        }
+    }
+
     func testWindowSizedCopiesMatchOrderedRows() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("No Metal device") }
         let video = ATIRage()

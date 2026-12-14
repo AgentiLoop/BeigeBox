@@ -37,9 +37,10 @@ public final class BlockImage {
               UInt64(count) <= size - offset else { throw OpticalMediaError.readFailure }
         var bytes = [UInt8](repeating: 0, count: count)
         try bytes.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
             var done = 0
             while done < count {
-                let n = pread(handle.fileDescriptor, buffer.baseAddress! + done, count - done, off_t(offset) + off_t(done))
+                let n = pread(handle.fileDescriptor, base + done, count - done, off_t(offset) + off_t(done))
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw OpticalMediaError.readFailure }
                 done += n
@@ -52,23 +53,25 @@ public final class BlockImage {
         if bytes.count != count { bytes = [UInt8](repeating: 0, count: count) }
         guard count > 0 else { return }
         bytes.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
             var done = 0
             while offset < size && done < count {
-                let n = pread(handle.fileDescriptor, buffer.baseAddress! + done, count - done, off_t(offset) + off_t(done))
+                let n = pread(handle.fileDescriptor, base + done, count - done, off_t(offset) + off_t(done))
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { break }
                 done += n
             }
-            if done < count { memset(buffer.baseAddress! + done, 0, count - done) }
+            if done < count { memset(base + done, 0, count - done) }
         }
     }
 
     public func write(_ offset: UInt64, _ bytes: [UInt8]) {
         guard !readOnly, offset <= size, UInt64(bytes.count) <= size - offset else { return }
         bytes.withUnsafeBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
             var done = 0
             while done < bytes.count {
-                let n = pwrite(handle.fileDescriptor, buffer.baseAddress! + done, bytes.count - done, off_t(offset) + off_t(done))
+                let n = pwrite(handle.fileDescriptor, base + done, bytes.count - done, off_t(offset) + off_t(done))
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { break }
                 done += n
@@ -266,7 +269,7 @@ public final class ATAChannel {
     }
 
     func reset() {
-        for k in 0..<2 { status[k] = devices[k] == nil ? 0 : (devices[k]!.kind == .cdrom ? 0x00 : 0x50) }
+        for k in 0..<2 { status[k] = devices[k].map { $0.kind == .cdrom ? 0x00 : 0x50 } ?? 0 }
         error = 0x01
         deviceHead = 0xA0
         setSignature(devices[0])
@@ -370,10 +373,11 @@ public final class ATAChannel {
             pendingRead = (lba, sectors)
             nextReadBlock(d, multiple: op == 0xC4 ? d.multipleCount : 1)
         case 0x30, 0x31, 0xC5, 0xCA:
-            pendingWrite = (lba, count == 0 ? 256 : Int(count))
+            let sectors = count == 0 ? 256 : Int(count)
+            pendingWrite = (lba, sectors)
             writeMultiple = op == 0xC5 ? d.multipleCount : 1; writtenInBlock = 0
             buffer.removeAll(keepingCapacity: true); bufferIndex = 0
-            buffer.reserveCapacity(min(writeMultiple, pendingWrite!.sectors) * 512)
+            buffer.reserveCapacity(min(writeMultiple, sectors) * 512)
             status[selected] = 0x58 // DRQ for first block (no interrupt before first data on PIO out)
         case 0x91:
             // INITIALIZE DEVICE PARAMETERS: sectors to a track in the count register, the

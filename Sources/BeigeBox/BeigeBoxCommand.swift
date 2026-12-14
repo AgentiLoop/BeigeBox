@@ -336,7 +336,7 @@ struct BeigeBoxCommand {
         } else if let cd = options["--cdrom"] {
             try machine.attach(.cdrom, image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath), channel: cdChannel)
             print("IDE\(cdChannel) master: CD-ROM \(cd)")
-        } else {
+        } else if options["--direct-boot"] == nil || options["--disk"] == nil || physicalCD != nil {
             let channel = machine.heathrow.ide[cdChannel]
             channel.devices[0] = ATADevice(cdrom: physicalCD)
             channel.write(register: 22, width: 1, value: 4)

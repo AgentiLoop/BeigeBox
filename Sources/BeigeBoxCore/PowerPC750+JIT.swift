@@ -659,13 +659,27 @@ final class JITEngine {
         case 31:
             let spr = ((i >> 16) & 31) | ((i >> 11) & 31) << 5
             switch xo {
-            case 467 where spr == 8 || spr == 9: // mtlr, mtctr
+            case 467 where spr == 1 || spr == 8 || spr == 9: // mtxer, mtlr, mtctr
                 a.ldr(8, 19, d * 4)
-                a.str(8, 19, spr == 8 ? Self.lrOffset : Self.ctrOffset)
+                if spr == 1 { a.movImm(9, 0xE000_007F); a.andReg(8, 8, 9) }
+                a.str(8, 19, spr == 1 ? Self.xerOffset : spr == 8 ? Self.lrOffset : Self.ctrOffset)
                 return true
-            case 339 where spr == 8 || spr == 9: // mflr, mfctr
-                a.ldr(8, 19, spr == 8 ? Self.lrOffset : Self.ctrOffset)
+            case 339 where spr == 1 || spr == 8 || spr == 9: // mfxer, mflr, mfctr
+                a.ldr(8, 19, spr == 1 ? Self.xerOffset : spr == 8 ? Self.lrOffset : Self.ctrOffset)
                 a.str(8, 19, d * 4)
+                return true
+            case 512: // mcrxr
+                a.ldr(8, 19, Self.xerOffset)
+                a.lsrImm(9, 8, 28)
+                a.movImm(10, 0x0FFF_FFFF)
+                a.andReg(8, 8, 10)
+                a.str(8, 19, Self.xerOffset)
+                let shift = UInt32(28 - (d >> 2) * 4)
+                a.ldr(8, 19, Self.crOffset)
+                a.movImm(10, ~(UInt32(15) << shift))
+                a.andReg(8, 8, 10)
+                a.orrLsl(8, 8, 9, shift)
+                a.str(8, 19, Self.crOffset)
                 return true
             case 371 where spr == 268 || spr == 269: // mftb, mftbu
                 a.movX(0, 20)

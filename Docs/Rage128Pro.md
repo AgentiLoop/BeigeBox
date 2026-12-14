@@ -73,13 +73,14 @@ commands finish synchronously; status tracks incomplete packets.
   coordinates support repeat, mirror, and clamp-to-edge on each axis.
 - Affine interpolation with perspective disabled, otherwise RHW-weighted
   perspective interpolation. Perspective mode requires RHW in the vertex.
-- Restricted combiners: texture/input copy, modulation, saturated addition,
-  and texture-alpha RGB decal. Color inputs are texture and diffuse color;
-  alpha inputs are texture alpha and diffuse or constant alpha. Disabled RGB
-  and alpha combination pass the respective texture channels through.
-  Modulation additionally accepts complemented texture RGB and/or alpha,
-  computing input * (1 - texture). Complement selectors with other operations
-  remain rejected; channel results use the model's existing nearest rounding.
+- Restricted combiners: texture/input copy, 1x/2x/4x modulation, saturated
+  addition, and texture-alpha RGB decal. Color inputs are texture and diffuse
+  color; alpha inputs are texture alpha and diffuse or constant alpha.
+  Disabled RGB and alpha combination pass the respective texture channels
+  through. Modulation accepts complemented texture RGB and/or alpha, computing
+  scale * input * (1 - texture). RGB and alpha scales are independent.
+  Complement selectors with other operations remain rejected. The model scales
+  the channel product before nearest rounding and clamps the result to 255.
 - Texture combination happens before alpha testing, depth, and blending.
 - Finite S/T within +/-8192, image bounds, and overlap with color or writable
   depth targets are checked before drawing. Overlap checks conservatively
@@ -148,6 +149,12 @@ The combiner increment additionally uses Mesa 7.11 `r128_texstate.c`:
 complemented texture factors. These support the accepted encodings, not
 hardware-exact rounding. Extended Pro blend operations remain unsupported.
 
+The scaled-modulation increment uses `R128_COMB_MODULATE2X`,
+`R128_COMB_MODULATE4X`, and their `R128_COMB_ALPHA_` counterparts in the
+NetBSD xsrc `r128_reg.h`: operation values 4 and 5 in independent RGB/alpha
+fields. Scaling before nearest rounding and saturation is a model policy;
+hardware-exact arithmetic remains unverified.
+
 These references support register encodings and selected driver patterns, not
 exact sampling precision, hardware rasterization, or Mac-driver compatibility.
 
@@ -163,19 +170,21 @@ This is an original Swift implementation, not an imported emulator backend.
 
 ## Verification
 
-`Tests/BeigeBoxCoreTests/ATIRage128ProTests.swift` has 36 tests: PCI/aperture/
-scanout, rectangles, untextured triangles, and twelve texture tests covering
+`Tests/BeigeBoxCoreTests/ATIRage128ProTests.swift` has 39 tests: PCI/aperture/
+scanout, rectangles, untextured triangles, and fifteen texture tests covering
 pixel colors, addressing, bilinear filtering, rectangular images, formats,
 VRAM boundaries, affine/perspective differences, extreme RHW, combiners,
 alpha/depth/blending order, rejection atomicity, aliases, and parser recovery.
-The three combiner additions cover RGB bypass with independent alpha selection,
+Combiner tests cover RGB bypass with independent alpha selection,
 complemented RGB/alpha modulation, constant alpha, zero/full-scale endpoints,
-and unsupported selectors/operations with recovery.
+and unsupported selectors/operations with recovery. Three scaled-modulation
+tests additionally cover independent 2x/4x scales, complements, constant alpha,
+scaling before rounding, saturation, and unsupported-state rejection/recovery.
 
 On December 14, 2026, the graphics regression command
 `swift test --filter 'ATIRage128ProTests|ATIEngineTests|ATIDisplayTests|PCIConfigurationTests|MetalScanoutTests'`
-executed 87 tests with 2 skipped and zero failures after the combiner additions.
+executed 90 tests with 2 skipped and zero failures after the scaled-modulation additions.
 
 These are model regressions, not hardware-oracle, guest-boot, native-driver,
-or performance tests. Builds reported Sendable-capture and linked-library
+or performance tests. Earlier builds reported Sendable-capture and linked-library
 deployment-target warnings outside the changed files.

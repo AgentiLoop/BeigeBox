@@ -62,3 +62,28 @@ public struct FrameHold {
         limit = longest
     }
 }
+
+/// Prefer settled redraws, but bound continuous drawing by host display slots.
+public struct FramePresentation {
+    private let interval: Double
+    private var next = 0.0
+    private var dirtySince: Double?
+
+    public init(interval: Double = 1.0 / 60.0) { self.interval = interval }
+
+    public mutating func due(at now: Double, wrote: Bool, settled: Bool) -> Bool {
+        if wrote && dirtySince == nil { dirtySince = now }
+        guard now >= next else { return false }
+        if !settled {
+            guard let dirtySince, next > 0 || now - dirtySince >= interval else { return false }
+        }
+        next = (now / interval).rounded(.down) * interval + interval
+        dirtySince = nil
+        return true
+    }
+
+    public mutating func reset() {
+        next = 0
+        dirtySince = nil
+    }
+}

@@ -1118,7 +1118,7 @@ final class DirectBootTests: XCTestCase {
         let machine = try machine()
         let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
         let handle = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
-        for (address, count): (UInt32, UInt32) in [(.max, 4), (UInt32(machine.bus.ramSize - 1), 4), (0x8000, 0x10_0001)] {
+        for (address, count): (UInt32, UInt32) in [(.max, 4), (UInt32(machine.bus.ramSize - 1), 4), (0x8000, UInt32(machine.bus.ramSize))] {
             XCTAssertEqual(try service("read", [handle, address, count], machine: machine, client: client), .max)
         }
         for args: [UInt32] in [[handle, 1, 0], [handle, 0, UInt32(original.count + 1)]] {
@@ -1137,6 +1137,48 @@ final class DirectBootTests: XCTestCase {
                        [UInt32(bitPattern: -13)])
         XCTAssertTrue(client.consoleOutput.isEmpty)
         XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    func testBootDiskReadsAcrossHostChunksAndStopsAtEOF() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var image = try Data(contentsOf: url)
+        let payload = (0..<(0x20_0000 + 17)).map { UInt8(truncatingIfNeeded: $0) }
+        let start = image.count
+        image.append(contentsOf: payload)
+        try image.write(to: url)
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let handle = try interpret("\" /boot-disk\" open-dev", returns: 2, machine: machine, client: client)[1]
+        XCTAssertEqual(try service("seek", [handle, 0, UInt32(start)], machine: machine, client: client), 0)
+        let address: UInt32 = 0x100_0000
+        XCTAssertEqual(try service("read", [handle, address, UInt32(payload.count + 10)], machine: machine, client: client), UInt32(payload.count))
+        XCTAssertEqual(Array(machine.bus.ram[Int(address)..<(Int(address) + payload.count)]), payload)
+        XCTAssertEqual(try service("read", [handle, address, 1], machine: machine, client: client), 0)
+        XCTAssertEqual(try Data(contentsOf: url), image)
+    }
+
+    func testHFSBootPathIncludesPartitionAndKernel() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var image = [UInt8](try Data(contentsOf: url))
+        image.replaceSubrange(516..<520, with: be32(2))
+        var entry = [UInt8](repeating: 0, count: 512)
+        entry[0] = 0x50; entry[1] = 0x4D
+        entry.replaceSubrange(4..<8, with: be32(2))
+        entry.replaceSubrange(8..<12, with: be32(4))
+        entry.replaceSubrange(12..<16, with: be32(1))
+        entry.replaceSubrange(48..<80, with: field("Apple_HFS", 32))
+        image.replaceSubrange(1024..<1536, with: entry)
+        try Data(image).write(to: url)
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let result = try interpret("\" bootpath\" 2 get-package-property", returns: 4, machine: machine, client: client)
+        XCTAssertEqual(result[0], 0)
+        XCTAssertEqual(result[1], 0)
+        let expected = Array("/boot-disk:2,\\mach_kernel".utf8) + [0]
+        XCTAssertEqual(result[2], UInt32(expected.count))
+        XCTAssertEqual(try (0..<expected.count).map { UInt8(try machine.cpu.load(result[3] + UInt32($0), 1)) }, expected)
     }
 
     func testBootDiskMalformedCallsPreserveResultsAndPosition() throws {

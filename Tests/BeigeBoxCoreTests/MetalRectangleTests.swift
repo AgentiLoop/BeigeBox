@@ -8,6 +8,31 @@ final class MetalRectangleTests: XCTestCase {
         return try XCTUnwrap(MetalRectangle(pointer: video.vram, size: ATIRage.vramSize))
     }
 
+    func testRasterThroughput() throws {
+        guard ProcessInfo.processInfo.environment["BEIGEBOX_GPU_BENCHMARK"] == "1" else {
+            throw XCTSkip("Set BEIGEBOX_GPU_BENCHMARK=1 for GPU timing")
+        }
+        let video = ATIRage(), gpu = try backend(video)
+        for (width, height) in [(543, 390), (1920, 1080)] {
+            var op = ATIRage.Rectangle()
+            op.width = width; op.height = height; op.destinationPitch = width
+            op.right = width - 1; op.bottom = height - 1; op.bytes = 4
+            op.foregroundSource = 1; op.backgroundSource = 0
+            op.foregroundColor = 0x12345678; op.backgroundColor = 0xABCDEF01
+            op.foregroundMix = 5; op.backgroundMix = 6; op.writeMask = 0xA55AC33C
+            op.monoPattern = 0xA731895EE1693C87
+            video.vram.update(repeating: 0x96, count: width * height * 4)
+            for _ in 0..<5 { XCTAssertTrue(gpu.draw(op)) }
+            var timings: [Double] = []
+            for _ in 0..<7 {
+                let start = ProcessInfo.processInfo.systemUptime
+                for _ in 0..<20 { XCTAssertTrue(gpu.draw(op)) }
+                timings.append((ProcessInfo.processInfo.systemUptime - start) * 1000 / 20)
+            }
+            print("GPU raster \(width)x\(height): median \(timings.sorted()[3]) ms/rectangle (7 batches of 20)")
+        }
+    }
+
     func testFillsMatchCPUForEveryPixelWidthAndRowDirection() throws {
         let video = ATIRage(), length = 16384
         let gpu = try backend(video)

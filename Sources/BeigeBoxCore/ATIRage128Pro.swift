@@ -38,6 +38,8 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         config = [UInt8](repeating: 0, count: 256)
         registers = [UInt32](repeating: 0, count: 0x800)
         pll = [UInt32](repeating: 0, count: 10)
+        cursorLocked = false
+        activeCursor = [UInt32](repeating: 0, count: 3)
         registers[0x50 / 4] = 0x0400_0000
         registers[0xF8 / 4] = UInt32(Self.vramSize)
         palette = [UInt8](repeating: 0, count: 768)
@@ -181,6 +183,22 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         0x165C, 0x1660, 0x16C0, 0x16C4, 0x16C8, 0x16CC, 0x16D0,
         0x16E0, 0x16E4, 0x16E8, 0x16EC, 0x16F0, 0x16F4
     ]
+
+
+    private var cursorLocked = false
+    private var activeCursor = [UInt32](repeating: 0, count: 3)
+
+    // CUR_LOCK is shared by the three geometry registers. Reads expose pending
+    // values; scanout retains the last unlocked group. No raster timing is modeled.
+    private func writeCursor(_ offset: Int, _ word: UInt32) {
+        let mask: UInt32 = offset == 0x260 ? 0x01FF_FFF0
+            : offset == 0x264 ? 0x07FF_07FF : 0x003F_003F
+        put(offset, word & mask)
+        cursorLocked = word & 0x8000_0000 != 0
+        if !cursorLocked {
+            activeCursor = [reg(0x260), reg(0x264), reg(0x268)]
+        }
+    }
 
     private func reg(_ offset: Int) -> UInt32 { registers[offset / 4] }
     private func put(_ offset: Int, _ value: UInt32) { registers[offset / 4] = value }
@@ -703,6 +721,9 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         if offset == 0x1740 { return 64 } // All accepted commands complete synchronously.
         if (0xF00..<0x1000).contains(offset) { return configWord(UInt32(offset - 0xF00)) }
         switch offset {
+        case 0x260, 0x264, 0x268:
+            return reg(offset) | (cursorLocked ? 0x8000_0000 : 0)
+        case 0x26C, 0x270: return reg(offset)
         case 0x08: return reg(offset)
         case 0x0C: return pll[try pllIndex()]
         case 0x00, 0x10, 0x14, 0x18, 0x1C, 0x50, 0x54, 0x58, 0xE0, 0xF8,
@@ -780,6 +801,8 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         }
         let word = merge(try registerWord(base), offset: offset & 3, width: width, value: value)
         switch base {
+        case 0x260, 0x264, 0x268: writeCursor(base, word)
+        case 0x26C, 0x270: put(base, word & 0x00FF_FFFF)
         case 0x00: registers[0] = word & 0x87FF_FFFC
         case 0x08:
             guard word & ~0x3BF == 0 else { throw unsupported(base) }
@@ -828,11 +851,11 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         drawCount &+= 1
     }
 
-    /// Linear, noninterlaced scanout only. No cursor, tiling, offset-lock timing,
-    /// gamma correction, or VGA emulation is represented by this initial state.
+    /// Linear, noninterlaced scanout with a monochrome cursor. No tiling,
+    /// raster timing, gamma correction, or VGA emulation is represented.
     public func displayState() -> DisplayState? {
         let control = registers[0x50 / 4]
-        guard control & 0x0700_0000 == 0x0300_0000, control & 0x000F_0003 == 0,
+        guard control & 0x0700_0000 == 0x0300_0000, control & 0x000E_0003 == 0,
               registers[0x54 / 4] & 0x400 == 0, registers[0x228 / 4] == 0,
               registers[0x224 / 4] & 0x8000_0000 == 0 else { return nil }
         let depth = Int(control >> 8 & 7)
@@ -847,6 +870,18 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         guard state.pitch >= state.width * bytes,
               state.start + (state.height - 1) * state.pitch + state.width * bytes <= Self.vramSize else { return nil }
         state.palette = palette // Stored as eight-bit values even during six-bit DAC access.
+        state.cursorPlanar = true
+        state.cursorVisible = control & 0x10000 != 0
+        state.cursorBase = Int(activeCursor[0])
+        state.cursorLeft = Int(activeCursor[1] >> 16)
+        state.cursorTop = Int(activeCursor[1] & 0x7FF)
+        state.cursorSkipX = Int(activeCursor[2] >> 16)
+        state.cursorSkipY = Int(activeCursor[2] & 63)
+        state.cursorColor0 = reg(0x26C) << 8
+        state.cursorColor1 = reg(0x270) << 8
+        // CUR_OFFSET already includes the guest's adjustment for clipped top rows.
+        if state.cursorVisible,
+           state.cursorBase + (64 - state.cursorSkipY) * 16 > Self.vramSize { return nil }
         return state
     }
 }

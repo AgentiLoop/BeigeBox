@@ -92,11 +92,11 @@ public final class OpenFirmwareClient {
                                                   "/mac-io": 13, "/packages": 14,
                                                   "/packages/obp-tftp": 15, "/packages/mac-parts": 16,
                                                   "/options": 17, "/mmu": 18, "/aliases": 19, "/mac-io/nvram": 20, "/pci": 21,
-                                                  "/PowerPC,750": 22, "/mac-io/ata-4": 23]
+                                                  "/PowerPC,750": 22, "/mac-io/ata-4": 23, "/mac-io/ata-3": 24]
     /// The mac-io controller is PCI device 16; its on-chip devices remain its children.
     private var parents: [UInt32: UInt32] = [2: 1, 3: 1, 4: 1, 5: 1, 6: 21,
                                              7: 13, 8: 13, 9: 13, 10: 13, 11: 13, 12: 13, 13: 21, 14: 1,
-                                             15: 14, 16: 14, 17: 1, 18: 1, 19: 1, 20: 13, 21: 1, 22: 1, 23: 13]
+                                             15: 14, 16: 14, 17: 1, 18: 1, 19: 1, 20: 13, 21: 1, 22: 1, 23: 13, 24: 13]
     /// Where this firmware puts the mac-io controller. A firmware assignment, not a
     /// measured board reset: `boot` programs the same value into Heathrow's BAR, and
     /// the /mac-io node publishes it as AAPL,address.
@@ -243,6 +243,10 @@ public final class OpenFirmwareClient {
                  "compatible": Array("heathrow-ata".utf8),
                  "reg": cell(0x2_1000) + cell(0x1000) + cell(0x8C00) + cell(0x100),
                  "interrupts": cell(14) + cell(12), "AAPL,interrupts": cell(14) + cell(12)],
+            24: ["name": text("ata-3"), "device_type": text("ata"),
+                 "compatible": Array("heathrow-ata".utf8),
+                 "reg": cell(0x2_0000) + cell(0x1000) + cell(0x8B00) + cell(0x100),
+                 "interrupts": cell(13) + cell(11), "AAPL,interrupts": cell(13) + cell(11)],
             // IEEE 1275-1994 3.3: the standard home of support packages. Mac OS X
             // Server 1.2's loader selects it with find-device before it reads anything
             // and gives up when it is not there.

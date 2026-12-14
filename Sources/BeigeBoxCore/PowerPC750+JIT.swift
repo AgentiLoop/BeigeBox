@@ -766,13 +766,11 @@ final class JITEngine {
                 case 28, 476: a.andReg(8, 8, 9)
                 case 60: a.bicReg(8, 8, 9)
                 case 124, 444: a.orrReg(8, 8, 9)
-                case 284, 316: a.eorReg(8, 8, 9)
-                default: // orc
-                    a.movImm(10, .max)
-                    a.eorReg(9, 9, 10)
-                    a.orrReg(8, 8, 9)
+                case 284: a.emit(0x4A29_0108) // eon w8, w8, w9
+                case 316: a.eorReg(8, 8, 9)
+                default: a.emit(0x2A29_0108) // orn w8, w8, w9 (orc)
                 }
-                if xo == 124 || xo == 284 || xo == 476 {
+                if xo == 124 || xo == 476 {
                     a.movImm(10, .max)
                     a.eorReg(8, 8, 10)
                 }

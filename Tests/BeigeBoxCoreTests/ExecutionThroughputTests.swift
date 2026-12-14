@@ -211,6 +211,28 @@ func testPrintCompiledCRMoveAndLogicThroughput() throws {
         }
     }
 
+func testPrintCompiledShortBlockThroughput() throws {
+        for length in 1...4 {
+            let branch = UInt32(0x4800_0000) | (UInt32(truncatingIfNeeded: -(length - 1) * 4) & 0x03FF_FFFC)
+            let machine = try machine([UInt32](repeating: 0x3863_0001, count: length - 1) + [branch])
+            guard machine.cpu.enableJIT() else { throw XCTSkip("JIT unavailable") }
+            let steps = 24_000_000
+            try machine.run(steps / 10)
+            var samples: [Double] = []
+            for _ in 0..<7 {
+                let started = ProcessInfo.processInfo.systemUptime
+                try machine.run(steps)
+                samples.append(Double(steps) / (ProcessInfo.processInfo.systemUptime - started) / 1e6)
+            }
+            print("THROUGHPUT compiled \(length)-instruction blocks median \(samples.sorted()[3]) M steps/s; samples \(samples)")
+            XCTAssertEqual(machine.cpu.retired, 170_400_000)
+            XCTAssertEqual(machine.cpu.gpr[3], UInt32(170_400_000 / length * (length - 1)))
+            XCTAssertEqual(machine.cpu.jitCounts.instructions, machine.cpu.retired)
+        }
+    }
+
+    
+
     /// Skipped guest time, which is what a rested guest costs the host.
     func testPrintIdleThroughput() throws {
         let machine = try machine([0x4800_0000])

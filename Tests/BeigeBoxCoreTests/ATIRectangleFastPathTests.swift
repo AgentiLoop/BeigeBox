@@ -72,7 +72,7 @@ final class ATIRectangleFastPathTests: XCTestCase {
             video.registers[0x188 / 4] = 2048
             video.registers[0x2A0 / 4] = 0
             video.registers[0x2AC / 4] = 0
-            video.registers[0x2B0 / 4] = 0x7FFF
+            video.registers[0x2B0 / 4] = 0x3FFF
             let start = ATIRage.vramSize - 16
             for k in 0..<16 { video.vram[start + k] = UInt8(k + 1) }
             video.engineWrite(0x110)

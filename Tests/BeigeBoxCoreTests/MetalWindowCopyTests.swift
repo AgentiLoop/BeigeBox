@@ -3,6 +3,48 @@ import Metal
 @testable import BeigeBoxCore
 
 final class MetalWindowCopyTests: XCTestCase {
+    func testPumaDragSavesPixelsWithNegativeScissorOrigins() throws {
+        for accelerated in [false, true] {
+            let video = ATIRage()
+            if accelerated {
+                guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("No Metal device") }
+                XCTAssertTrue(video.enableMetalDrawing())
+            }
+            func set(_ offset: Int, _ value: UInt32) {
+                video.registers[offset / 4] = value
+                video.engineWrite(offset)
+            }
+            for pixel in 0..<(1280 * 960) {
+                let color = UInt32(pixel) &* 0x10203 | 0xFF000000
+                UnsafeMutableRawPointer(video.vram + 0xC00 + pixel * 4).storeBytes(of: color.littleEndian, as: UInt32.self)
+            }
+            // Puma's first screen-to-offscreen copy during a Finder window drag.
+            set(0x100, 0x16096180)
+            set(0x180, 0x28000180)
+            set(0x2D0, 0x60606)
+            set(0x1B4, 0)
+            set(0x2D8, 0x300)
+            set(0x2D4, 0x70003)
+            set(0x2C8, .max)
+            set(0x2A8, 0x1FFFFFFF)
+            set(0x2B4, 0x3FFFFFFF)
+            set(0x130, 3)
+            set(0x18C, 0x01700092)
+            set(0x190, 0x21F)
+            set(0x10C, 0x0076002E)
+            set(0x118, 0x021F0186)
+            let mismatch = (0..<(543 * 390)).first { pixel in
+                let x = pixel % 543, y = pixel / 543
+                let sourcePixel = (146 + y) * 1280 + 368 + x
+                let expected = UInt32(sourcePixel) &* 0x10203 | 0xFF000000
+                let destination = 0x4B0C00 + ((46 + y) * 704 + 118 + x) * 4
+                return UnsafeRawPointer(video.vram + destination).load(as: UInt32.self).littleEndian != expected
+            }
+            XCTAssertNil(mismatch, "GPU \(accelerated), first mismatch \(String(describing: mismatch))")
+            XCTAssertTrue(video.unsupportedDraws.isEmpty)
+        }
+    }
+
     func testPumaBlitCopiesCPUWrittenOffscreenSurface() throws {
         for accelerated in [false, true] {
             let video = ATIRage()

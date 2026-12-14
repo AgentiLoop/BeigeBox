@@ -90,7 +90,7 @@ extension ATIRage {
         case 0x198: set(0x194, v & 0x7FFF); set(0x190, (v >> 16) & 0x1FFF)
         case 0x1A4: set(0x1A0, v & 0x7FFF); set(0x19C, (v >> 16) & 0x1FFF)
         case 0x1B0: set(0x1AC, v & 0x7FFF); set(0x1A8, (v >> 16) & 0x1FFF)
-        case 0x2A8: set(0x2A0, v & 0x1FFF); set(0x2A4, (v >> 16) & 0x1FFF)
+        case 0x2A8: set(0x2A0, v & 0x3FFF); set(0x2A4, (v >> 16) & 0x3FFF)
         case 0x2B4: set(0x2AC, v & 0x7FFF); set(0x2B0, (v >> 16) & 0x7FFF)
         // Mac OS 8.5 scroll copies use these reversed-halfword aliases, not 0x10C/0x118.
         case 0x2E8: set(0x104, v & 0x1FFF); set(0x108, (v >> 16) & 0x7FFF) // DST_X_Y
@@ -147,8 +147,11 @@ extension ATIRage {
         op.width = Int(register(0x110) & 0x1FFF); op.height = Int(register(0x114) & 0x7FFF)
         op.xStep = direction & 1 != 0 ? 1 : -1; op.yStep = direction & 2 != 0 ? 1 : -1
         op.destination = Int(register(0x100) & engineOffsetMask) * 8; op.destinationPitch = Int(register(0x100) >> 22) * 8
-        op.left = Int(register(0x2A0) & 0x1FFF); op.right = Int(register(0x2A4) & 0x1FFF)
-        op.top = Int(register(0x2AC) & 0x7FFF); op.bottom = Int(register(0x2B0) & 0x7FFF)
+        // RAGE LT PRO Register Reference: signed 14-bit horizontal and 15-bit vertical scissors.
+        op.left = Int(Int32(bitPattern: register(0x2A0) << 18) >> 18)
+        op.right = Int(Int32(bitPattern: register(0x2A4) << 18) >> 18)
+        op.top = Int(Int32(bitPattern: register(0x2AC) << 17) >> 17)
+        op.bottom = Int(Int32(bitPattern: register(0x2B0) << 17) >> 17)
         op.writeMask = register(0x2C8)
         op.firstPixelAtLSB = widths & 0x0100_0000 != 0
         op.backgroundSource = sources & 7; op.foregroundSource = (sources >> 8) & 7

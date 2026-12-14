@@ -219,6 +219,7 @@ extension ATIRage {
         guard op.width > 0, op.height > 0 else { return }
         if op.usesHost { hostTransfer = op; return }
         if fastRectangle(op) { finish(op); return }
+        if metalRectangles?.draw(op) == true { finish(op); return }
         for row in 0..<op.height {
             for column in 0..<op.width { plot(op, column: column, row: row, host: 0) }
         }

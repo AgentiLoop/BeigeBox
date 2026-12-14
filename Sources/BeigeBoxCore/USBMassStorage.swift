@@ -56,9 +56,10 @@ public final class USBStorageImage: USBStorageMedium {
         try validate(offset, count)
         var bytes = [UInt8](repeating: 0, count: count)
         try bytes.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
             var done = 0
             while done < count {
-                let n = pread(descriptor, buffer.baseAddress! + done, count - done, off_t(offset) + off_t(done))
+                let n = pread(descriptor, base + done, count - done, off_t(offset) + off_t(done))
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw USBStorageError.io }
                 done += n
@@ -71,9 +72,10 @@ public final class USBStorageImage: USBStorageMedium {
         guard !readOnly else { throw USBStorageError.readOnly }
         try validate(offset, bytes.count)
         try bytes.withUnsafeBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
             var done = 0
             while done < bytes.count {
-                let n = pwrite(descriptor, buffer.baseAddress! + done, bytes.count - done, off_t(offset) + off_t(done))
+                let n = pwrite(descriptor, base + done, bytes.count - done, off_t(offset) + off_t(done))
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw USBStorageError.io }
                 done += n

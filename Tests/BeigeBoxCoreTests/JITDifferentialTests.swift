@@ -127,6 +127,133 @@ final class JITDifferentialTests: XCTestCase {
         return machine
     }
 
+    func testByteReversedMemoryCompilesAcrossAliasesAndSlices() throws {
+        for translated in [false, true] {
+            let interpreted = try machine([0], seed: 42, translated: translated, compiled: false)
+            let compiled = try machine([0], seed: 42, translated: translated, compiled: true)
+            guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+            for xo: UInt32 in [534, 790, 662, 918] {
+                for (r, ra, rb): (UInt32, UInt32, UInt32) in [
+                    (4, 1, 2), (0, 1, 2), (1, 1, 2), (2, 1, 2),
+                    (4, 0, 2), (4, 1, 1), (1, 1, 1), (0, 0, 0)
+                ] {
+                    let code = [d(14, 20, 20, 1), x(r, ra, rb, xo), d(14, 21, 21, 1), UInt32(0x4800_0000)]
+                    for machine in [interpreted, compiled] {
+                        for (index, word) in code.enumerated() {
+                            try machine.bus.write(Self.programAt + UInt32(index * 4), value: word)
+                        }
+                    }
+                    // Rewriting a cached block deliberately interprets one instruction.
+                    // Start fresh for each opcode/operand combination, then exercise caching.
+                    compiled.cpu.disableJIT()
+                    guard compiled.cpu.enableJIT() else { return XCTFail("could not re-enable JIT") }
+                    for address: UInt32 in [0x40000, 0x40001, 0x40FFE, 0x40FFF] {
+                        for value: UInt32 in [0, 0xFFFF_FFFF, 0xA1B2_C3D4, 0x8000_0001] {
+                            for count in [1, 2, 4, 2, 4] { // Partial, full, and cached entries.
+                                for machine in [interpreted, compiled] {
+                                    for index in 0..<32 { machine.cpu.gpr[index] = UInt32(index) }
+                                    machine.cpu.gpr[0] = 0xDEAD_BEEF
+                                    machine.cpu.gpr[Int(r)] = value
+                                    if ra == rb && ra != 0 {
+                                        machine.cpu.gpr[Int(ra)] = address / 2
+                                    } else {
+                                        if ra != 0 { machine.cpu.gpr[Int(ra)] = 16 }
+                                        machine.cpu.gpr[Int(rb)] = ra == 0 ? address : address - 16
+                                    }
+                                    let ea = (ra == 0 ? 0 : machine.cpu.gpr[Int(ra)]) &+ machine.cpu.gpr[Int(rb)]
+                                    try machine.bus.write(ea, value: 0x89AB_CDEF)
+                                    machine.cpu.pc = Self.programAt
+                                }
+                                let source = interpreted.cpu.gpr[Int(r)]
+                                let ea = (ra == 0 ? 0 : interpreted.cpu.gpr[Int(ra)]) &+ interpreted.cpu.gpr[Int(rb)]
+                                let before = compiled.cpu.jitCounts.instructions
+                                try interpreted.run(count)
+                                try compiled.run(count)
+                                XCTAssertEqual(compiled.cpu.jitCounts.instructions, before + UInt64(count), "XO \(xo) fell back")
+                                XCTAssertEqual(differences(interpreted, compiled), [],
+                                               "XO \(xo), r/ra/rb \(r)/\(ra)/\(rb), address \(hex(ea)), slice \(count)")
+                                if count >= 2 {
+                                    if xo == 534 || xo == 790 {
+                                        XCTAssertEqual(compiled.cpu.gpr[Int(r)], xo == 534 ? 0xEFCD_AB89 : 0xAB89)
+                                    } else {
+                                        let expected = xo == 662 ? source.byteSwapped
+                                            : UInt32(UInt16(truncatingIfNeeded: source).byteSwapped) << 16 | 0xCDEF
+                                        XCTAssertEqual(try compiled.bus.read(ea), expected)
+                                        XCTAssertEqual(compiled.cpu.gpr[Int(r)], source)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testByteReversedMemoryFaultsMatchTheInterpreter() throws {
+        for translated in [false, true] {
+            for xo: UInt32 in [534, 790, 662, 918] {
+                for address: UInt32 in [0x7000_0000, 0x1FFFF] {
+                    let code = [d(14, 20, 20, 1), x(4, 0, 2, xo), d(14, 21, 21, 1), UInt32(0x4800_0000)]
+                    let interpreted = try machine(code, seed: 42, translated: translated, compiled: false)
+                    let compiled = try machine(code, seed: 42, translated: translated, compiled: true)
+                    guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+                    var errors: [String] = []
+                    for machine in [interpreted, compiled] {
+                        machine.cpu.gpr[2] = address
+                        machine.cpu.gpr[4] = 0xA1B2_C3D4
+                        if translated {
+                            // Only the first 128 KiB is mapped: 0x1FFFF straddles a missing page.
+                            machine.cpu.dbat = [0x0000_0002, 0x0000_0002] + [UInt32](repeating: 0, count: 6)
+                        }
+                        do { try machine.run(2); errors.append("") }
+                        catch { errors.append("\(error)") }
+                    }
+                    XCTAssertEqual(errors[0], errors[1])
+                    XCTAssertEqual(differences(interpreted, compiled), [], "XO \(xo), address \(hex(address)), translated \(translated)")
+                    XCTAssertEqual(compiled.cpu.exceptionCounts, interpreted.cpu.exceptionCounts)
+                    if translated {
+                        XCTAssertEqual(compiled.cpu.srr0, Self.programAt + 4)
+                        XCTAssertEqual(compiled.cpu.pc, 0x300)
+                    } else if address == 0x7000_0000 {
+                        XCTAssertFalse(errors[0].isEmpty)
+                        XCTAssertEqual(compiled.cpu.pc, Self.programAt + 4)
+                    }
+                }
+            }
+        }
+    }
+
+    func testByteReversedStoresInvalidateTheRunningBlock() throws {
+        for translated in [false, true] {
+            for xo: UInt32 in [662, 918] {
+                for target in [1, 7, 15] {
+                    let original = d(14, 5, 5, 1), replacement = d(14, 5, 5, 7)
+                    let code = [x(4, 0, 2, xo)] + [UInt32](repeating: original, count: 15) + [0x4800_0000]
+                    let interpreted = try machine(code, seed: 42, translated: translated, compiled: false)
+                    let compiled = try machine(code, seed: 42, translated: translated, compiled: true)
+                    guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+                    // Prime full and counted entries with a store outside the code, then patch
+                    // a later instruction while each cached entry is running.
+                    for count in [16, 1, 16, 8] {
+                        for machine in [interpreted, compiled] {
+                            try machine.bus.write(Self.programAt + UInt32(target * 4), value: original)
+                            machine.cpu.pc = Self.programAt
+                            machine.cpu.gpr[5] = 0
+                            machine.cpu.gpr[2] = count == 16 && machine.cpu.retired == 0 || count == 1
+                                ? 0x40000 : Self.programAt + UInt32(target * 4) + (xo == 918 ? 2 : 0)
+                            machine.cpu.gpr[4] = xo == 662 ? replacement.byteSwapped : 0xDEAD_0700
+                            try machine.run(count)
+                        }
+                        XCTAssertEqual(differences(interpreted, compiled), [], "XO \(xo), target \(target), slice \(count)")
+                    }
+                    XCTAssertEqual(try compiled.bus.read(Self.programAt + UInt32(target * 4)), replacement)
+                    XCTAssertGreaterThan(compiled.cpu.jitCounts.instructions, 0)
+                }
+            }
+        }
+    }
+
     func testHostCallsBoundCachedBlocksAtEveryInstruction() throws {
         let code = [UInt32](repeating: d(14, 5, 5, 1), count: 16) + [0x4800_0000]
         for translated in [false, true] {

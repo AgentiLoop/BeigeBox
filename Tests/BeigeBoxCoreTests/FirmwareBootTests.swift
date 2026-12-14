@@ -48,6 +48,54 @@ final class FirmwareBootTests: XCTestCase {
         XCTAssertEqual(heathrow.nvram, original)
     }
 
+    func testVerboseBootPreservesPumaScriptAndOtherSettings() throws {
+        let heathrow = Heathrow()
+        try heathrow.configureFirmwareBoot(device: "ide0/@0:9", file: "kernel", command: "0 bootr -s")
+        // Install an nvramrc in the free string area, as the installer does.
+        let script = Array(": bootr 0d word count ;".utf8)
+        let start = word(heathrow.nvram, 0x1808) - script.count
+        heathrow.nvram.replaceSubrange(start..<start + script.count, with: script)
+        let descriptor = 0x1800 + 52 + 8 * 4
+        heathrow.nvram[descriptor] = UInt8(start >> 8)
+        heathrow.nvram[descriptor + 1] = UInt8(truncatingIfNeeded: start)
+        heathrow.nvram[descriptor + 2] = 0
+        heathrow.nvram[descriptor + 3] = UInt8(script.count)
+        heathrow.nvram[0x1400] = 0xAB
+        let original = heathrow.nvram
+        for enabled in [true, true, false, false] {
+            try heathrow.configureVerboseBoot(enabled)
+            XCTAssertEqual(string(heathrow.nvram, 9), enabled ? "0 bootr -s -v" : "0 bootr -s")
+            for index in 0..<9 { XCTAssertEqual(string(heathrow.nvram, index), string(original, index)) }
+            XCTAssertEqual(Array(heathrow.nvram[..<0x1800]), Array(original[..<0x1800]))
+            XCTAssertEqual(Array(heathrow.nvram[0x180C..<0x1834]), Array(original[0x180C..<0x1834]))
+            let sum = stride(from: 0x1800, to: 0x2000, by: 2).reduce(0) { $0 + word(heathrow.nvram, $1) }
+            XCTAssertEqual(sum % 0xFFFF, 0)
+        }
+    }
+
+    func testVerboseBootFileArgumentsAndInvalidNVRAM() throws {
+        let heathrow = Heathrow()
+        XCTAssertThrowsError(try heathrow.configureVerboseBoot(true))
+        try heathrow.configureFirmwareBoot(device: "ide1/@0:9", file: "kernel -v -s rd=sd0")
+        try heathrow.configureVerboseBoot(false)
+        XCTAssertEqual(string(heathrow.nvram, 1), "kernel -s rd=sd0")
+        XCTAssertEqual(string(heathrow.nvram, 9), "boot")
+        try heathrow.configureVerboseBoot(true)
+        XCTAssertEqual(string(heathrow.nvram, 1), "kernel -s rd=sd0 -v")
+        heathrow.nvram[0x1834] = 0xFF
+        let malformed = heathrow.nvram
+        XCTAssertThrowsError(try heathrow.configureVerboseBoot(true))
+        XCTAssertEqual(heathrow.nvram, malformed)
+    }
+
+    func testVerboseBootRejectsFullNVRAMWithoutChanges() throws {
+        let heathrow = Heathrow()
+        try heathrow.configureFirmwareBoot(device: "d", file: String(repeating: "x", count: 1934))
+        let original = heathrow.nvram
+        XCTAssertThrowsError(try heathrow.configureVerboseBoot(true))
+        XCTAssertEqual(heathrow.nvram, original)
+    }
+
     func testLocalROMStartupRAMTestSwitch() throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["BEIGEBOX_RAM_TEST_ROM"] else {

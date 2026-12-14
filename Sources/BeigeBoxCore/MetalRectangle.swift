@@ -26,13 +26,9 @@ final class MetalRectangle {
                   v[address] = uchar(p[4] >> ((column % p[5]) * 8));
               }
               uint mixPixel(uint code, uint d, uint s) {
-                  switch (code) {
-                      case 0: return ~d; case 1: return 0; case 2: return ~0u; case 3: return d;
-                      case 4: return ~s; case 5: return d ^ s; case 6: return ~d ^ s; case 7: return s;
-                      case 8: return ~d | ~s; case 9: return d | ~s; case 10: return ~d | s;
-                      case 11: return d | s; case 12: return d & s; case 13: return ~d & s;
-                      case 14: return d & ~s; default: return ~d & ~s;
-                  }
+                  uint low = ((code & 1) != 0 ? ~d : 0u) | ((code & 2) != 0 ? d : 0u);
+                  uint high = ((code & 4) != 0 ? ~d : 0u) | ((code & 8) != 0 ? d : 0u);
+                  return (low & ~s) | (high & s);
               }
               kernel void rectangleRaster(device uchar *v [[buffer(0)]],
                                           constant uint *p [[buffer(1)]], uint2 i [[thread_position_in_grid]]) {
@@ -93,12 +89,16 @@ final class MetalRectangle {
               let command = queue.makeCommandBuffer(),
               let encoder = command.makeComputeCommandEncoder() else { return false }
         let pattern = op.monoPattern ?? 0
+        // Four-bit truth tables indexed by (source bit, destination bit), in ATI mix order.
+        let mixTruth: UInt64 = 0x1248EDB7C963AF05
+        let foregroundMix = UInt32((mixTruth >> (min(op.foregroundMix, 15) * 4)) & 15)
+        let backgroundMix = UInt32((mixTruth >> (min(op.backgroundMix, 15) * 4)) & 15)
         var parameters: [UInt32] = [UInt32(start), UInt32(truncatingIfNeeded: stride), UInt32(columns), UInt32(rows),
             UInt32(op.bytes), UInt32(x), UInt32(y), UInt32(truncatingIfNeeded: op.yStep),
             op.monoPattern == nil ? 0 : 1, UInt32(truncatingIfNeeded: pattern), UInt32(pattern >> 32),
             op.firstPixelAtLSB ? 1 : 0, op.foregroundSource == 0 ? op.backgroundColor : op.foregroundColor,
             op.backgroundSource == 0 ? op.backgroundColor : op.foregroundColor,
-            op.foregroundMix, op.backgroundMix, op.writeMask, op.compareFunction,
+            foregroundMix, backgroundMix, op.writeMask, op.compareFunction,
             op.compareSource ? 1 : 0, op.compareColor, op.compareMask]
         encoder.setComputePipelineState(raster)
         encoder.setBuffer(memory, offset: 0, index: 0)

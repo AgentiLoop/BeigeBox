@@ -713,6 +713,73 @@ final class ATIRage128ProTests: XCTestCase {
         XCTAssertEqual(card.drawCount, 1)
     }
 
+    func testPM4TextureScaledModulationIndependentChannels() throws {
+        let card = try configured()
+        try rendering(card)
+        try texture(card, widthLog: 0, heightLog: 0, colors: [0x4080_4020])
+        for (rgb, alpha, expected): (UInt32, UInt32, UInt32) in [
+            (4, 4, 0x4040_4040), (5, 5, 0x8181_8180),
+            (4, 5, 0x8140_4040), (5, 4, 0x4081_8180)
+        ] {
+            try set(card, 0x1CB4, rgb | 4 << 4 | 4 << 10 | alpha << 14 | 6 << 18 | 2 << 25)
+            try texturePoint(card, s: 0, t: 0, color: 0x8040_80FF)
+            XCTAssertEqual(pixel(card, 1, 1), expected)
+        }
+        try set(card, 0x1CB4, 4 | 5 << 4 | 4 << 10 | 5 << 14 | 7 << 18 | 2 << 25)
+        try texturePoint(card, s: 0, t: 0, color: 0x8040_80FF)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFF40_C0FF)
+        try set(card, 0x1D34, 0x3300_0000)
+        for (op, expected): (UInt32, UInt32) in [(4, 0x4C40_C0FF), (5, 0x997F_FFFF)] {
+            try set(card, 0x1CB4, op | 5 << 4 | 4 << 10 | op << 14 | 7 << 18 | 1 << 25)
+            try texturePoint(card, s: 0, t: 0, color: 0x8040_80FF)
+            XCTAssertEqual(pixel(card, 1, 1), expected)
+        }
+    }
+
+    func testPM4TextureScaledModulationRoundingAndSaturation() throws {
+        let card = try configured()
+        try rendering(card)
+        for (op, input): (UInt32, UInt32) in [(4, 0x4040_4040), (5, 0x2020_2020)] {
+            for (raw, color, expected): (UInt32, UInt32, UInt32) in [
+                (0x0101_0101, input, 0x0101_0101),
+                (0, .max, 0), (.max, 0, 0), (.max, .max, .max)
+            ] {
+                try texture(card, widthLog: 0, heightLog: 0, colors: [raw])
+                try set(card, 0x1CB4, op | 4 << 4 | 4 << 10 | op << 14 | 6 << 18 | 2 << 25)
+                try texturePoint(card, s: 0, t: 0, color: color)
+                XCTAssertEqual(pixel(card, 1, 1), expected)
+            }
+            for (raw, expected): (UInt32, UInt32) in [(0, .max), (.max, 0)] {
+                try texture(card, widthLog: 0, heightLog: 0, colors: [raw])
+                try set(card, 0x1CB4, op | 5 << 4 | 4 << 10 | op << 14 | 7 << 18 | 2 << 25)
+                try texturePoint(card, s: 0, t: 0)
+                XCTAssertEqual(pixel(card, 1, 1), expected)
+            }
+        }
+    }
+
+    func testPM4TextureScaledModulationRejectsUnsupportedStateAndRecovers() throws {
+        let card = try configured()
+        try rendering(card)
+        try texture(card, widthLog: 0, heightLog: 0, colors: [0x4080_4020])
+        let valid: UInt32 = 4 | 4 << 4 | 4 << 10 | 5 << 14 | 6 << 18 | 2 << 25
+        let invalidRGB = [UInt32(7), 8, 10, 11, 12, 13, 14, 15].map { valid & ~UInt32(15) | $0 }
+        let invalidAlpha = (UInt32(7)...15).map { valid & ~UInt32(15 << 14) | $0 << 14 }
+        for state in invalidRGB + invalidAlpha + [valid | 0x100, valid | 0x8000_0000,
+            valid & ~UInt32(15 << 4) | 8 << 4, valid & ~UInt32(15 << 18) | 8 << 18] {
+            try set(card, 0x1CB4, state)
+            XCTAssertThrowsError(try texturePoint(card, s: 0, t: 0))
+            XCTAssertEqual(pixel(card, 1, 1), 0)
+            XCTAssertEqual(card.drawCount, 0)
+            XCTAssertEqual(card.vram[8194], 0x80)
+            XCTAssertEqual(try get(card, 0x07B8), 192)
+        }
+        try set(card, 0x1CB4, valid)
+        try texturePoint(card, s: 0, t: 0, color: 0x8040_80FF)
+        XCTAssertEqual(pixel(card, 1, 1), 0x8140_4040)
+        XCTAssertEqual(card.drawCount, 1)
+    }
+
     func testPM4TextureAlphaTestPrecedesDepthAndBlending() throws {
         let card = try configured()
         try rendering(card)

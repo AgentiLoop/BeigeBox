@@ -461,10 +461,9 @@ final class GuestView: MTKView {
     }
 
     private func moveMouse(_ event: NSEvent) {
-        guard captured, bounds.width > 0, bounds.height > 0 else { return }
-        let scale = min(bounds.width / guestSize.width, bounds.height / guestSize.height)
-        remainder.x += event.deltaX / scale
-        remainder.y += event.deltaY / scale
+        guard captured else { return }
+        remainder.x += event.deltaX
+        remainder.y += event.deltaY
         let dx = Int(remainder.x), dy = Int(remainder.y)
         remainder.x -= CGFloat(dx)
         remainder.y -= CGFloat(dy)

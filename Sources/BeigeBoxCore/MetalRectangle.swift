@@ -35,9 +35,9 @@ final class MetalRectangle {
                   }
               }
               kernel void rectangleRaster(device uchar *v [[buffer(0)]],
-                                          constant uint *p [[buffer(1)]], uint i [[thread_position_in_grid]]) {
-                  if (i >= p[2] * p[3]) return;
-                  uint row = i / p[2], column = i % p[2];
+                                          constant uint *p [[buffer(1)]], uint2 i [[thread_position_in_grid]]) {
+                  if (i.x >= p[2] || i.y >= p[3]) return;
+                  uint row = i.y, column = i.x;
                   uint address = p[0] + row * p[1] + column * p[4];
                   uint x = p[5] + column, y = p[6] + row * p[7];
                   bool fg = true;
@@ -46,14 +46,18 @@ final class MetalRectangle {
                       fg = ((bits >> (p[11] != 0 ? x & 7 : 7 - (x & 7))) & 1) != 0;
                   }
                   uint s = fg ? p[12] : p[13], old = 0;
-                  for (uint k = 0; k < p[4]; ++k) old |= uint(v[address + k]) << (k * 8);
+                  if (p[4] == 4 && (address & 3) == 0) old = *((device uint *)(v + address));
+                  else if (p[4] == 2 && (address & 1) == 0) old = *((device ushort *)(v + address));
+                  else for (uint k = 0; k < p[4]; ++k) old |= uint(v[address + k]) << (k * 8);
                   if (p[17] == 1) return;
                   if (p[17] == 4 || p[17] == 5) {
                       bool equal = ((p[18] != 0 ? s : old) & p[20]) == (p[19] & p[20]);
                       if (p[17] == 5 ? equal : !equal) return;
                   }
                   uint value = (old & ~p[16]) | (mixPixel(fg ? p[14] : p[15], old, s) & p[16]);
-                  for (uint k = 0; k < p[4]; ++k) v[address + k] = uchar(value >> (k * 8));
+                  if (p[4] == 4 && (address & 3) == 0) *((device uint *)(v + address)) = value;
+                  else if (p[4] == 2 && (address & 1) == 0) *((device ushort *)(v + address)) = ushort(value);
+                  else for (uint k = 0; k < p[4]; ++k) v[address + k] = uchar(value >> (k * 8));
               }
               """, options: nil),
               let function = library.makeFunction(name: "rectangleFill"),
@@ -99,8 +103,8 @@ final class MetalRectangle {
         encoder.setComputePipelineState(raster)
         encoder.setBuffer(memory, offset: 0, index: 0)
         encoder.setBytes(&parameters, length: parameters.count * 4, index: 1)
-        encoder.dispatchThreads(MTLSize(width: columns * rows, height: 1, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: raster.threadExecutionWidth, height: 1, depth: 1))
+        encoder.dispatchThreads(MTLSize(width: columns, height: rows, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: raster.threadExecutionWidth, height: 4, depth: 1))
         encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()

@@ -130,8 +130,8 @@ public final class PowerPC750 {
     /// A host call at one guest address: reaching `hostCallAddress` runs `hostCall` on the
     /// host and returns to the link register, which is how the Open Firmware client interface
     /// is entered (OpenFirmwareClient). The default address is 1 — never word-aligned, so no
-    /// pc the interpreter accepts can equal it. Compiled blocks stand aside while a host call
-    /// is installed (Machine.run), because a block would run straight through the address.
+    /// pc the interpreter accepts can equal it. Compiled blocks stop before this address;
+    /// Machine.run lets the interpreter perform the callback without fetching guest code.
     public var hostCallAddress: UInt32 = 1
     public var hostCall: ((PowerPC750) -> Void)?
     public var softwareDrawing = false

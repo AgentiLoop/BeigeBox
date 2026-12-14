@@ -555,6 +555,44 @@ final class JITDifferentialTests: XCTestCase {
         }
     }
 
+    func testShortBlocksRevalidateAtPageEndsAndAfterLengthChanges() throws {
+        for translated in [false, true] {
+            let interpreted = try machine([0], seed: 42, translated: translated, compiled: false)
+            let compiled = try machine([0], seed: 42, translated: translated, compiled: true)
+            guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+            for address: UInt32 in [0x3FF8, 0x3FFC] {
+                let add = d(14, 5, 5, 1)
+                // First-word changes grow and shrink the block; second-word changes leave
+                // its cached first word intact. The last address ends exactly at a page.
+                let programs: [[UInt32]] = [
+                    [0x4800_0000, 0x4800_0000],
+                    [add, 0x4800_0000],
+                    [add, d(14, 6, 6, 7)],
+                    [add, d(14, 6, 6, -1)],
+                    [0x4800_0000, d(14, 6, 6, -1)],
+                    [add, 0x4800_0000]
+                ]
+                for (index, code) in programs.enumerated() {
+                    for machine in [interpreted, compiled] {
+                        for (offset, word) in code.enumerated() {
+                            try machine.bus.write(address + UInt32(offset * 4), value: word)
+                        }
+                        try machine.bus.write(address + 8, value: 0)
+                    }
+                    for count in [1, 2, 1, 2] {
+                        for machine in [interpreted, compiled] {
+                            machine.cpu.pc = address
+                            try machine.run(count)
+                        }
+                        XCTAssertEqual(differences(interpreted, compiled), [],
+                                       "address \(hex(address)), program \(index), slice \(count), translated \(translated)")
+                    }
+                }
+            }
+            XCTAssertGreaterThan(compiled.cpu.jitCounts.instructions, 0)
+        }
+    }
+
     func testCompiledBlocksMatchTheInterpreterInRealMode() throws {
         try compare(seeds: 0..<400, translated: false)
     }

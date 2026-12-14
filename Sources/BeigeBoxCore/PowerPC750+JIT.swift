@@ -368,6 +368,31 @@ final class JITEngine {
                 a.cmpImm(22, UInt32(words.count))
                 a.bCond(ARM64Assembler.eq, limits[limits.count - 1].label)
             }
+            if !counting && (instruction >> 26 == 14 || instruction >> 26 == 15) {
+                let destination = Int((instruction >> 21) & 31)
+                let source = Int((instruction >> 16) & 31)
+                var end = words.count, constant: UInt32 = 0
+                while end < most {
+                    let candidate = Self.word(host, end)
+                    let op = candidate >> 26
+                    guard (op == 14 || op == 15), Int((candidate >> 21) & 31) == destination else { break }
+                    if end != words.count && (destination == 0 || Int((candidate >> 16) & 31) != destination) { break }
+                    let immediate = candidate & 0xFFFF
+                    constant &+= op == 15 ? immediate << 16 : UInt32(bitPattern: Int32(Int16(bitPattern: UInt16(immediate))))
+                    end += 1
+                }
+                if end > words.count + 1 {
+                    // No flags, faults or intermediate exits: materialize only the final value.
+                    if source == 0 { a.movImm(8, constant) }
+                    else { a.ldr(8, 19, source * 4); add(&a, 8, constant) }
+                    a.str(8, 19, destination * 4)
+                    while words.count < end {
+                        words.append(Self.word(host, words.count))
+                        address &+= 4
+                    }
+                    continue
+                }
+            }
             guard let goesOn = emit(instruction, index: words.count, pc: address, &a, &stubs, leave) else { break }
             words.append(instruction)
             address &+= 4

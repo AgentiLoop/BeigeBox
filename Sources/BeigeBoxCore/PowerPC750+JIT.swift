@@ -42,6 +42,7 @@ struct ARM64Assembler {
     // Condition codes.
     static let eq: UInt32 = 0, lo: UInt32 = 3, hi: UInt32 = 8, lt: UInt32 = 11, gt: UInt32 = 12
 
+    private(set) var callsHelper = false
     private var forwardedStore: (register: UInt32, offset: Int)?
 
     mutating func label() -> Int { labels.append(-1); return labels.count - 1 }
@@ -86,7 +87,7 @@ struct ARM64Assembler {
     mutating func lsrImm(_ rd: UInt32, _ rn: UInt32, _ shift: UInt32) { emit(0x5300_0000 | shift << 16 | 31 << 10 | rn << 5 | rd) }
     mutating func sxth(_ rd: UInt32, _ rn: UInt32) { emit(0x1300_3C00 | rn << 5 | rd) }
     mutating func csel(_ rd: UInt32, _ rn: UInt32, _ rm: UInt32, _ condition: UInt32) { emit(0x1A80_0000 | rm << 16 | condition << 12 | rn << 5 | rd) }
-    mutating func blr(_ rn: UInt32) { emit(0xD63F_0000 | rn << 5) }
+    mutating func blr(_ rn: UInt32) { callsHelper = true; emit(0xD63F_0000 | rn << 5) }
 
     mutating func b(_ label: Int) { fixups.append((code.count, label, 26)); emit(0x1400_0000) }
     mutating func bCond(_ condition: UInt32, _ label: Int) { fixups.append((code.count, label, 19)); emit(0x5400_0000 | condition) }
@@ -352,14 +353,7 @@ final class JITEngine {
         var words: [UInt32] = []
         var limits: [(label: Int, index: Int, pc: UInt32)] = []
         let leave = a.label()
-        // x19 = the register block, x20 = the processor, x21 = an effective address kept
-        // across a helper call, w22 = the limit.
-        a.emit(0xA9BF_7BFD) // stp x29, x30, [sp, #-16]!
-        a.emit(0xA9BF_53F3) // stp x19, x20, [sp, #-16]!
-        a.emit(0xA9BF_5BF5) // stp x21, x22, [sp, #-16]!
-        a.movX(19, 0)
-        a.movX(20, 1)
-        if counting { a.movReg(22, 2) }
+        // Emit the body first so only blocks that call helpers need a stack frame.
         var address = pc, ended = false
         while words.count < most && !ended {
             let instruction = Self.word(host, words.count)
@@ -395,12 +389,27 @@ final class JITEngine {
             }
         }
         a.bind(leave)
-        a.emit(0xA8C1_5BF5) // ldp x21, x22, [sp], #16
-        a.emit(0xA8C1_53F3) // ldp x19, x20, [sp], #16
-        a.emit(0xA8C1_7BFD) // ldp x29, x30, [sp], #16
+        var entry = ARM64Assembler()
+        // x19 = register block, x20 = processor, x21 = effective address, w22 = limit.
+        if a.callsHelper {
+            entry.emit(0xA9BF_7BFD) // stp x29, x30, [sp, #-16]!
+            entry.emit(0xA9BF_53F3) // stp x19, x20, [sp, #-16]!
+            entry.emit(0xA9BF_5BF5) // stp x21, x22, [sp, #-16]!
+            entry.movX(20, 1)
+            a.emit(0xA8C1_5BF5) // ldp x21, x22, [sp], #16
+            a.emit(0xA8C1_53F3) // ldp x19, x20, [sp], #16
+            a.emit(0xA8C1_7BFD) // ldp x29, x30, [sp], #16
+        } else {
+            // Leaf bodies reserve x14/x15 to preserve the caller's registers without memory.
+            entry.movX(14, 19)
+            a.movX(19, 14)
+            if counting { entry.movX(15, 22); a.movX(22, 15) }
+        }
+        entry.movX(19, 0)
+        if counting { entry.movReg(22, 2) }
         a.emit(0xD65F_03C0) // ret
         a.resolve()
-        return (a.code, words)
+        return (entry.code + a.code, words)
     }
 
     /// Put `words` and then `code` into executable memory; the result is where the code is.

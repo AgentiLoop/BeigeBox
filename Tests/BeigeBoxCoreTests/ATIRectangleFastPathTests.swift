@@ -83,6 +83,50 @@ final class ATIRectangleFastPathTests: XCTestCase {
         }
     }
 
+    func testFillBenchmark() throws {
+        guard ProcessInfo.processInfo.environment["BEIGEBOX_FILL_BENCHMARK"] != nil else {
+            throw XCTSkip("Opt-in release fill benchmark")
+        }
+        let video = ATIRage()
+        let gpu = try XCTUnwrap(MetalRectangle(pointer: video.vram, size: ATIRage.vramSize))
+        for (width, height) in [(320, 200), (543, 390), (1920, 1080)] {
+            for (code, bytes): (UInt32, Int) in [(2, 1), (4, 2), (6, 4)] {
+                configure(video, code: code, direction: 3, source: 1, x: 0, y: 0, width: width, height: height)
+                let pitch = (width + 7) / 8 * 8
+                video.registers[0x100 / 4] = UInt32(pitch / 8) << 22
+                video.registers[0x2A0 / 4] = 0
+                video.registers[0x2AC / 4] = 0
+                video.registers[0x2A4 / 4] = UInt32(width - 1)
+                video.registers[0x2B0 / 4] = UInt32(height - 1)
+                for mode in ["engine", "pattern", "GPU"] {
+                    var samples: [Double] = []
+                    for _ in 0..<7 {
+                        let start = DispatchTime.now().uptimeNanoseconds
+                        for _ in 0..<20 {
+                            if mode == "engine" {
+                                video.engineWrite(0x110)
+                            } else if mode == "GPU" {
+                                XCTAssertTrue(gpu.draw(destination: 0, destinationStride: pitch * bytes,
+                                                       source: nil, sourceStride: 0, rowBytes: width * bytes,
+                                                       rows: height, color: 0xA1B2C3D4, pixelBytes: bytes))
+                            } else {
+                                var pattern: UInt32 = bytes == 2 ? 0xC3D4C3D4 : 0xA1B2C3D4
+                                for row in 0..<height {
+                                    let pointer = video.vram + row * pitch * bytes
+                                    if bytes == 1 { memset(pointer, 0xD4, width) }
+                                    else { memset_pattern4(pointer, &pattern, width * bytes) }
+                                }
+                            }
+                        }
+                        samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 20e6)
+                    }
+                    XCTAssertEqual(video.vram[(height - 1) * pitch * bytes + (width - 1) * bytes], 0xD4)
+                    print("FILL BENCH \(width)x\(height)x\(bytes) \(mode): \(samples.sorted()[3]) ms/fill")
+                }
+            }
+        }
+    }
+
     func testFullHDFillAndCopyCost() {
         let video = ATIRage()
         configure(video, code: 6, direction: 3, source: 1, x: 0, y: 0, width: 1920, height: 1080)

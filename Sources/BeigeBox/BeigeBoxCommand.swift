@@ -689,7 +689,25 @@ struct BeigeBoxCommand {
                     // Account for every cycle, even during Turbo, disk work and redraws.
                     let wait = clockPacing.wait(cycles: elapsedGuest, rate: rate, started: started, now: now)
                     if wait > 0 {
-                        shared.rest(upTo: wait, unlessInputChangedSince: inputs)
+                        let deadline = now + wait
+                        var host = ProcessInfo.processInfo.systemUptime
+                        while host < deadline && shared.inputCount == inputs && !shared.stop && !shared.paused {
+                            // Deliver a pending picture at its slot even while guest time is paced.
+                            // Keep the remaining wait: presenting must not accelerate guest clocks.
+                            if let delay = presentation.pendingDelay(at: host) {
+                                if delay > 0 {
+                                    shared.rest(upTo: min(delay, deadline - host), unlessInputChangedSince: inputs)
+                                }
+                                host = ProcessInfo.processInfo.systemUptime
+                                if presentation.due(at: host, wrote: pictureDue, settled: !redraw.isDrawing) {
+                                    shared.publish(m.video.displayState(), drew: pictureDue)
+                                    pictureDue = false
+                                }
+                            } else {
+                                shared.rest(upTo: deadline - host, unlessInputChangedSince: inputs)
+                            }
+                            host = ProcessInfo.processInfo.systemUptime
+                        }
                     }
                     if m.poweredOff {
                         log("SHUTDOWN: guest switched the machine off (CUDA power-down command) after \(m.cpu.retired / 1_000_000)M instructions; quitting")

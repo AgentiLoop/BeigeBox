@@ -203,7 +203,8 @@ struct BeigeBoxCommand {
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         // The time base ticks 16,705,000 times a guest second; the instructions the guest
         // runs between two ticks are its speed.
-        guard let perTick = ["1": UInt32(2), "1.5": 3, "2": 4, "4.5": 9, "8": 16][options["--cpu-speed"] ?? "1"] else {
+        let ticksBySpeed: [String: UInt32] = ["1": 2, "1.5": 3, "2": 4, "4.5": 9, "8": 16]
+        guard let perTick = ticksBySpeed[options["--cpu-speed"] ?? "1"] else {
             throw EmulationError.configuration("--cpu-speed requires 1|1.5|2|4.5|8")
         }
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024, instructionsPerTimeBaseTick: perTick)

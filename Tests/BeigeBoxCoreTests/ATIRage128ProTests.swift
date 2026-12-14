@@ -321,6 +321,209 @@ final class ATIRage128ProTests: XCTestCase {
         XCTAssertEqual(try get(card, 0x143C), 0)
     }
 
+    private func rendering(_ card: ATIRage128Pro, depth: UInt32 = 6) throws {
+        try set(card, 0x0704, 0x1000_0000)
+        try set(card, 0x071C, 0x13E) // Both faces solid, flat shading, 3D.
+        try set(card, 0x1A00, 0x80)
+        try set(card, 0x1C80, 2 << 21)
+        try set(card, 0x1C84, 0x78CC_30DA | depth << 8)
+        try set(card, 0x1C88, 0)
+        try set(card, 0x1C8C, 0x000F_000F)
+        try set(card, 0x1CA0, 0x200)
+        try set(card, 0x1D44, .max)
+    }
+
+    private func vertex(_ x: Float, _ y: Float, _ color: UInt32, z: Float = 0.5,
+                        rhw: Bool = false) -> [UInt32] {
+        [x.bitPattern, y.bitPattern, z.bitPattern] + (rhw ? [Float(1).bitPattern] : []) + [color]
+    }
+
+    private func submit(_ card: ATIRage128Pro, _ words: [UInt32]) throws {
+        for (index, word) in words.enumerated() { try set(card, index & 1 == 0 ? 0x1000 : 0x1004, word) }
+    }
+
+    private func primitive(_ card: ATIRage128Pro, _ vertices: [[UInt32]], kind: UInt32 = 4,
+                           rhw: Bool = false) throws {
+        let payload = [UInt32(rhw ? 9 : 8), UInt32(vertices.count) << 16 | 0x30 | kind] + vertices.flatMap { $0 }
+        try submit(card, [0xC000_2500 | UInt32(payload.count - 1) << 16] + payload)
+    }
+
+    private func triangle(_ card: ATIRage128Pro, color: UInt32, z: Float = 0.5) throws {
+        try primitive(card, [vertex(0, 0, color, z: z), vertex(8, 0, color, z: z), vertex(0, 8, color, z: z)])
+    }
+
+    func testPM4FlatTriangleAndGouraudPixels() throws {
+        let card = try configured()
+        try rendering(card)
+        let vertices = [vertex(0, 0, 0xFFFF_0000), vertex(8, 0, 0xFF00_FF00), vertex(0, 8, 0xFF00_00FF)]
+        try primitive(card, vertices)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFFFF_0000)
+        XCTAssertEqual(pixel(card, 7, 7), 0)
+        try set(card, 0x071C, 0x413E) // OpenGL provoking vertex.
+        try primitive(card, vertices)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFF00_00FF)
+        try set(card, 0x071C, 0x15E)
+        try primitive(card, vertices)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFF9F_3030)
+        XCTAssertEqual(card.drawCount, 3)
+        XCTAssertEqual(try get(card, 0x07B8), 192)
+    }
+
+    func testPM4TriangleColorFormatsAndPlaneMask() throws {
+        for (depth, expected): (UInt32, UInt32) in [(3, 0x7C00), (4, 0xF800), (6, 0xFFFF_0000)] {
+            let card = try configured()
+            try rendering(card, depth: depth)
+            try triangle(card, color: 0xFFFF_0000)
+            let bytes = depth == 6 ? 4 : 2
+            XCTAssertEqual(pixel(card, 1, 1, bytes: bytes), expected)
+            try set(card, 0x1D44, 0xFF)
+            try triangle(card, color: 0xFF00_00FF)
+            XCTAssertEqual(pixel(card, 1, 1, bytes: bytes), (expected & ~0xFF) | (depth == 6 ? 255 : 31))
+        }
+    }
+
+    func testPM4DepthOcclusionAndReadOnlyDepth() throws {
+        for zFormat: UInt32 in [0, 2] {
+            let card = try configured()
+            try rendering(card)
+            try set(card, 0x1C90, 4096)
+            try set(card, 0x1C94, 2)
+            try set(card, 0x1C98, zFormat | 0x10)
+            try set(card, 0x1C9C, 3)
+            for i in 4096..<5120 { card.vram[i] = 255 }
+            try triangle(card, color: 0xFFFF_0000, z: 0.5)
+            try triangle(card, color: 0xFF00_00FF, z: 0.75)
+            XCTAssertEqual(pixel(card, 1, 1), 0xFFFF_0000)
+            try triangle(card, color: 0xFF00_FF00, z: 0.25)
+            XCTAssertEqual(pixel(card, 1, 1), 0xFF00_FF00)
+            let bytes = zFormat == 0 ? 2 : 4
+            let address = 4096 + 17 * bytes
+            let z = (0..<bytes).reduce(UInt32(0)) { $0 | UInt32(card.vram[address + $1]) << ($1 * 8) }
+            XCTAssertEqual(z, zFormat == 0 ? 0x4000 : 0xFF40_0000)
+            try set(card, 0x1C9C, 1)
+            try triangle(card, color: 0xFFFF_FFFF, z: 0.125)
+            XCTAssertEqual(pixel(card, 1, 1), 0xFFFF_FFFF)
+            XCTAssertEqual((0..<bytes).reduce(UInt32(0)) { $0 | UInt32(card.vram[address + $1]) << ($1 * 8) }, z)
+        }
+    }
+
+    func testPM4AlphaTestPrecedesDepthAndBlending() throws {
+        let card = try configured()
+        try rendering(card)
+        try triangle(card, color: 0xFF00_00FF)
+        try set(card, 0x1C90, 4096)
+        try set(card, 0x1C94, 2)
+        try set(card, 0x1C98, 0x70)
+        try set(card, 0x1C9C, 0x603)
+        try set(card, 0x1CA0, 0x0554_0280) // Alpha > 128, SRC_ALPHA / ONE_MINUS_SRC_ALPHA.
+        try triangle(card, color: 0x80FF_0000)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFF00_00FF)
+        XCTAssertEqual(card.vram[4096 + 35], 0)
+        try set(card, 0x1CA0, 0x0454_0280) // Alpha >= 128.
+        try triangle(card, color: 0x80FF_0000)
+        XCTAssertEqual(pixel(card, 1, 1), 0xBF80_007F)
+        XCTAssertEqual(card.vram[4096 + 35], 0x80)
+    }
+
+    func testPM4CullingScissorAndReversedWinding() throws {
+        let card = try configured()
+        try rendering(card)
+        try set(card, 0x071C, 0x126) // Cull clockwise front faces.
+        try triangle(card, color: .max)
+        XCTAssertEqual(pixel(card, 1, 1), 0)
+        XCTAssertEqual(card.drawCount, 0)
+        try set(card, 0x1C88, 2 << 16 | 2)
+        try set(card, 0x1C8C, 3 << 16 | 3)
+        try primitive(card, [vertex(0, 0, .max), vertex(0, 8, .max), vertex(8, 0, .max)])
+        XCTAssertEqual(pixel(card, 2, 2), .max)
+        XCTAssertEqual(pixel(card, 1, 2), 0)
+        XCTAssertEqual(pixel(card, 2, 4), 0)
+    }
+
+    func testPM4FanStripAndSharedEdgesBlendOnce() throws {
+        for kind: UInt32 in [4, 5, 6] {
+            let card = try configured()
+            try rendering(card)
+            try set(card, 0x1C9C, 0x200)
+            try set(card, 0x1CA0, 0x0011_0200) // Additive blending exposes double-covered edges.
+            let a = vertex(0, 0, 0x1020_3040, rhw: true), b = vertex(4, 0, 0x1020_3040, rhw: true)
+            let c = vertex(4, 4, 0x1020_3040, rhw: true), d = vertex(0, 4, 0x1020_3040, rhw: true)
+            let vertices = kind == 4 ? [a, b, c, a, c, d] : kind == 5 ? [a, b, c, d] : [b, c, a, d]
+            try primitive(card, vertices, kind: kind, rhw: true)
+            for y in 0..<5 { for x in 0..<5 {
+                XCTAssertEqual(pixel(card, x, y), x < 4 && y < 4 ? 0x1020_3040 : 0)
+            } }
+        }
+    }
+
+    func testPM4RegisterPacketsAndPartialSubmission() throws {
+        let card = try configured()
+        try rendering(card)
+        try submit(card, [1 << 16 | 0x1C88 / 4, 0x0002_0002])
+        XCTAssertNotEqual(try get(card, 0x07B8) & 0x10000, 0)
+        XCTAssertEqual(try get(card, 0x1C88), 0)
+        try submit(card, [0x0005_0005])
+        XCTAssertEqual(try get(card, 0x1C88), 0x0002_0002)
+        XCTAssertEqual(try get(card, 0x1C8C), 0x0005_0005)
+        try submit(card, [0x4000_0000 | (0x1D44 / 4) << 11 | 0x1C88 / 4, 0, 0xFF])
+        try submit(card, [0x0001_8000 | 0x1D44 / 4, 0, .max])
+        try submit(card, [0x8000_0000, 0xC000_1000, 0xDEAD_BEEF])
+        try triangle(card, color: 0xFF12_3456)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFF12_3456)
+        XCTAssertEqual(pixel(card, 6, 0), 0)
+    }
+
+    func testPM4MalformedCommandsRecoverWithoutDrawing() throws {
+        let card = try configured()
+        try rendering(card)
+        XCTAssertThrowsError(try submit(card, [0xCFFF_2500]))
+        XCTAssertThrowsError(try submit(card, [0xC000_2300, 0]))
+        XCTAssertThrowsError(try submit(card, [0x1000 / 4, 0]))
+        XCTAssertThrowsError(try primitive(card, [vertex(0, 0, .max), vertex(8, 0, .max), vertex(.nan, 8, .max)]))
+        try set(card, 0x1C80, 2 << 21 | UInt32((ATIRage128Pro.vramSize - 32) / 32))
+        XCTAssertThrowsError(try triangle(card, color: .max))
+        XCTAssertEqual(card.vram[ATIRage128Pro.vramSize - 32], 0)
+        try set(card, 0x1C80, 2 << 21)
+        try set(card, 0x1C9C, 0x10) // Unsupported texture lookup must not silently draw.
+        XCTAssertThrowsError(try triangle(card, color: .max))
+        try set(card, 0x1C9C, 0)
+        XCTAssertEqual(pixel(card, 1, 1), 0)
+        XCTAssertEqual(card.drawCount, 0)
+        try triangle(card, color: .max)
+        XCTAssertEqual(pixel(card, 1, 1), .max)
+    }
+
+    func testPM4LaterInvalidTriangleDoesNotPartiallyDraw() throws {
+        let card = try configured()
+        try rendering(card)
+        try set(card, 0x1C8C, 0x001F_001F)
+        let first = [vertex(0, 0, .max), vertex(8, 0, .max), vertex(0, 8, .max)]
+        let invalid = [vertex(16, 0, .max), vertex(24, 0, .max), vertex(16, 8, .max)]
+        XCTAssertThrowsError(try primitive(card, first + invalid))
+        XCTAssertEqual(pixel(card, 1, 1), 0)
+        XCTAssertEqual(card.drawCount, 0)
+    }
+
+    func testPM4ResetAndModeChangeDiscardPartialPacket() throws {
+        let card = try configured()
+        try rendering(card)
+        try submit(card, [0xC00D_2500, 8])
+        try set(card, 0x0704, 0)
+        XCTAssertThrowsError(try submit(card, [0x8000_0000]))
+        try set(card, 0x0704, 0x1000_0000)
+        try triangle(card, color: .max)
+        try submit(card, [0xC00D_2500, 8])
+        card.reset()
+        try card.write(offset: 0x18, width: 4, value: mmio.byteSwapped)
+        try card.write(offset: 4, width: 1, value: 2)
+        try rendering(card)
+        XCTAssertEqual(try get(card, 0x07B8), 192)
+        try triangle(card, color: 0xFF12_3456)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFF12_3456)
+        XCTAssertEqual(card.drawCount, 1)
+    }
+
+
 
 
     func testResetKeepsVRAMButClearsConfigurationAndScanout() throws {

@@ -96,6 +96,54 @@ final class CudaTests: XCTestCase {
         XCTAssertEqual(try receive(), [0, 0x40, 0x2C, 0x02, 0x82])
     }
 
+func testHeldKeyAndItsReleaseNeedPacingUntilDelivered() throws {
+        try send([1, 0x01, 1])
+        _ = try receive(); _ = try readShiftRegister()
+        XCTAssertFalse(cuda.inputNeedsPacing)
+        cuda.key(0, down: true)
+        XCTAssertTrue(cuda.inputNeedsPacing)
+        XCTAssertEqual(try receive(), [0, 0x40, 0x2C, 0, 0xFF])
+        _ = try readShiftRegister()
+        XCTAssertTrue(cuda.inputNeedsPacing, "A held key still needs pacing after its queue drains")
+        cuda.key(0, down: false)
+        try waitFor("release offered") { treq }
+        XCTAssertTrue(cuda.inputNeedsPacing, "An in-flight release must still be paced")
+        XCTAssertEqual(try receive(), [0, 0x40, 0x2C, 0x80, 0xFF])
+        _ = try readShiftRegister()
+        XCTAssertFalse(cuda.inputNeedsPacing)
+    }
+
+    func testExtendedLeftClickDoesNotBecomeRightClickAndStaysPaced() throws {
+        try send([0, 0x3B, 3, 4])
+        XCTAssertEqual(try receive(), [0, 0, 0x3B])
+        _ = try readShiftRegister()
+        try send([1, 0x01, 1])
+        _ = try receive(); _ = try readShiftRegister()
+        for (button, down): (UInt8, [UInt8]) in [(1, [0, 0x80, 0x88]), (2, [0x80, 0, 0])] {
+            cuda.mouse(dx: 0, dy: 0, buttons: button)
+            XCTAssertTrue(cuda.inputNeedsPacing)
+            XCTAssertEqual(try receive(), [0, 0x40, 0x3C] + down)
+            _ = try readShiftRegister()
+            XCTAssertTrue(cuda.inputNeedsPacing)
+            cuda.mouse(dx: 0, dy: 0, buttons: 0)
+            try waitFor("mouse release offered") { treq }
+            XCTAssertTrue(cuda.inputNeedsPacing)
+            XCTAssertEqual(try receive(), [0, 0x40, 0x3C, 0x80, 0x80, 0x88])
+            _ = try readShiftRegister()
+            XCTAssertFalse(cuda.inputNeedsPacing)
+        }
+    }
+
+    func testResetClearsInputPacing() {
+        cuda.key(0x36, down: true)
+        cuda.mouse(dx: 0, dy: 0, buttons: 1)
+        XCTAssertTrue(cuda.inputNeedsPacing)
+        cuda.reset()
+        XCTAssertFalse(cuda.inputNeedsPacing)
+    }
+
+    
+
     private func seconds(_ packet: [UInt8]) -> UInt32 { packet.dropFirst(3).reduce(0) { $0 << 8 | UInt32($1) } }
 
     /// Mac OS on this machine never asks CUDA for the time: it takes it from the packets CUDA

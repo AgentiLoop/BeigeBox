@@ -165,12 +165,38 @@ struct LaunchSettings: Codable, Equatable {
 
     private static let key = "LaunchSettings"
 
+    private static func absolutePath(_ path: String) -> String {
+        let expanded = (path as NSString).expandingTildeInPath
+        var base = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        if !expanded.hasPrefix("/"), base.path == "/", Bundle.main.bundleURL.pathExtension == "app" {
+            let build = Bundle.main.bundleURL.deletingLastPathComponent()
+            let project = build.deletingLastPathComponent()
+            if build.lastPathComponent == ".build",
+               FileManager.default.fileExists(atPath: project.appendingPathComponent("Package.swift").path) {
+                base = project
+            }
+        }
+        return URL(fileURLWithPath: expanded, relativeTo: base).standardizedFileURL.path
+    }
+
+    private var absolutePaths: LaunchSettings {
+        var settings = self
+        settings.rom = rom.map(Self.absolutePath)
+        settings.disk = disk.map(Self.absolutePath)
+        settings.cdrom = cdrom.map(Self.absolutePath)
+        settings.physicalCD = physicalCD.map(Self.absolutePath)
+        settings.nvram = nvram.map(Self.absolutePath)
+        settings.serial = serial.map(Self.absolutePath)
+        if let usb = other["--usb-storage"] { settings.other["--usb-storage"] = Self.absolutePath(usb) }
+        return settings
+    }
+
     static var saved: LaunchSettings? {
-        UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(LaunchSettings.self, from: $0) }
+        UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(LaunchSettings.self, from: $0) }?.absolutePaths
     }
 
     func save() {
-        if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: Self.key) }
+        if let data = try? JSONEncoder().encode(absolutePaths) { UserDefaults.standard.set(data, forKey: Self.key) }
     }
 
     /// Start BeigeBox again with these settings, then call `started` (which quits this one).

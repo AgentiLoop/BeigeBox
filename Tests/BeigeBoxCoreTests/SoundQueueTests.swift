@@ -18,7 +18,11 @@ final class SoundQueueTests: XCTestCase {
         var left = [Float](repeating: 9, count: frames), right = [Float](repeating: 9, count: frames)
         left.withUnsafeMutableBufferPointer { l in
             right.withUnsafeMutableBufferPointer { r in
-                _ = queue.render(frames: frames, left: l.baseAddress!, right: r.baseAddress!)
+                guard let left = l.baseAddress, let right = r.baseAddress else {
+                    XCTFail("Missing sound buffer")
+                    return
+                }
+                _ = queue.render(frames: frames, left: left, right: right)
             }
         }
         XCTAssertEqual(left, right.map { -$0 }, "both channels, and nothing left unwritten")
@@ -52,12 +56,12 @@ final class SoundQueueTests: XCTestCase {
 
     /// A block may come as much as the lead late — the emulation thread sleeps between
     /// passes, and draws — without a frame of silence inside the sound.
-    func testBlocksThatComeLateWithinTheLeadLeaveNoGap() {
+    func testBlocksThatComeLateWithinTheLeadLeaveNoGap() throws {
         var queue = SoundQueue(rate: 22050, lead: lead)
         let late = [0, 700, 1400, 300, 1500, 0, 900, 1500, 1500, 100, 0, 1300]
         let arrivals = late.enumerated().map { (at: ($0.offset + 1) * 1024 + $0.element, block: block($0.offset * 1024, 1024)) }
         let heard = play(&queue, frames: 16 * 1024, arrivals: arrivals)
-        let first = heard.firstIndex { $0 != 0 }!
+        let first = try XCTUnwrap(heard.firstIndex { $0 != 0 })
         XCTAssertEqual(first, 1024 + lead)
         XCTAssertEqual(Array(heard[first..<first + 12 * 1024]), Array(1...12 * 1024))
         XCTAssertEqual([queue.rendered, queue.missing], [12 * 1024, 0])

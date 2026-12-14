@@ -135,6 +135,25 @@ final class CDDVDHotSwapTests: XCTestCase {
         send(channel, 0x28, [8: 1]); sense(channel, 3, 0x11)
     }
 
+    func testPhysicalSuperDriveThroughATAPIWhenRequested() throws {
+        guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_TEST_OPTICAL"] else {
+            throw XCTSkip("Set BEIGEBOX_TEST_OPTICAL to test an inserted CD/DVD")
+        }
+        let disc = try PhysicalOpticalMedia(path: path)
+        let expected = try disc.readBytes(0, count: 2048)
+        let drive = ATADevice(cdrom: nil), channel = ATAChannel()
+        channel.devices[0] = drive; channel.reset()
+        try channel.replaceCDMedia(disc)
+        send(channel, 0); sense(channel, 6, 0x28)
+        XCTAssertEqual(send(channel, 0x28, [8: 1]), expected)
+        try channel.replaceCDMedia(nil)
+        send(channel, 0); sense(channel, 6, 0x28)
+        send(channel, 0); sense(channel, 2, 0x3A)
+        try channel.replaceCDMedia(try PhysicalOpticalMedia(path: path))
+        send(channel, 0); sense(channel, 6, 0x28)
+        XCTAssertEqual(send(channel, 0x28, [8: 1]), expected)
+    }
+
     func testInvalidReplacementRetainsDiscAndDVDTocDoesNotOverflow() throws {
         let original = Disc(0x11), drive = ATADevice(cdrom: Disc(0x11)), channel = ATAChannel()
         try drive.replaceMedia(original)

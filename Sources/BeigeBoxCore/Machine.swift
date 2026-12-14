@@ -116,7 +116,7 @@ public final class Machine {
         heathrow.dbdma[3].inputStatus = { 0x40 }
         for (k, channel) in heathrow.ide.enumerated() {
             channel.onInterrupt = { [unowned self] asserted in self.heathrow.setInterrupt(13 + k, asserted) }
-            channel.completionDelay = max(2048, cuda.instructionsPerSecond / 5_000) // 200 µs minimum, retaining the request-start safety window
+            channel.completionDelay = max(2048, cuda.instructionsPerSecond / 20_000) // 50 µs minimum, retaining the request-start safety window
             channel.reset()
         }
         // Describe RAM as up to three SDRAM DIMMs (SPD at I²C 0xA0, 0xA2, 0xA4).

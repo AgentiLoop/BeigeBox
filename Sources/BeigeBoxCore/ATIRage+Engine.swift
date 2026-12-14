@@ -265,7 +265,7 @@ extension ATIRage {
         }
         let color = op.foregroundSource == 0 ? op.backgroundColor : op.foregroundColor
         let rows = lastRow - firstRow + 1
-        if count * rows >= 65536, let metalRectangles {
+        if !copying, count * rows >= 65536, let metalRectangles {
             let y = op.y + firstRow * op.yStep
             let destination = op.destination + (y * op.destinationPitch + x) * op.bytes
             let source = copying ? op.source + ((op.sourceY + firstRow * op.yStep) * op.sourcePitch

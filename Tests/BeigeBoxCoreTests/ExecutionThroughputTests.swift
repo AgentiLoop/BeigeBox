@@ -140,6 +140,27 @@ func testPrintCompiledArithmeticAndMemoryThroughput() throws {
         }
     }
 
+    func testPrintCompiledCompareThroughput() throws {
+        // Repeated cmpwi updates CR0, including its summary-overflow bit.
+        let machine = try machine([UInt32](repeating: 0x2C03_0001, count: 15) + [0x4BFF_FFC4])
+        machine.cpu.gpr[3] = 2
+        machine.cpu.cr = 0xA596_3C78
+        machine.cpu.xer = 0x8000_0000
+        guard machine.cpu.enableJIT() else { throw XCTSkip("JIT unavailable") }
+        let steps = 20_000_000
+        try machine.run(steps / 10)
+        var samples: [Double] = []
+        for _ in 0..<7 {
+            let started = ProcessInfo.processInfo.systemUptime
+            try machine.run(steps)
+            samples.append(Double(steps) / (ProcessInfo.processInfo.systemUptime - started) / 1e6)
+        }
+        print("THROUGHPUT compiled compare median \(samples.sorted()[3]) M steps/s; samples \(samples)")
+        XCTAssertEqual(machine.cpu.cr, 0x5596_3C78)
+        XCTAssertEqual(machine.cpu.xer, 0x8000_0000)
+        XCTAssertEqual(machine.cpu.retired, 142_000_000)
+    }
+
     /// Skipped guest time, which is what a rested guest costs the host.
     func testPrintIdleThroughput() throws {
         let machine = try machine([0x4800_0000])

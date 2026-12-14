@@ -201,6 +201,9 @@ public struct DisplayState: Sendable, Equatable {
     public var eightBitDAC = true
     public var palette = [UInt8](repeating: 0, count: 768)
     public var cursorVisible = false
+    /// Rage 128 uses an MSB-first mask followed by source (eight bytes each per row).
+    /// Its base already skips clipped top rows; cursorSkipY only reduces the height.
+    public var cursorPlanar = false
     public var cursorBase = 0, cursorLeft = 0, cursorTop = 0, cursorSkipX = 0, cursorSkipY = 0
     /// CUR_CLR0/CUR_CLR1: red in bits 31–24, green in 23–16, blue in 15–8.
     public var cursorColor0: UInt32 = 0, cursorColor1: UInt32 = 0

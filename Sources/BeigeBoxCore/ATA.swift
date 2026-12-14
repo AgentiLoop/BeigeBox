@@ -527,6 +527,7 @@ public final class ATAChannel {
 
     private func packet(_ p: [UInt8]) {
         guard let d = device else { return }
+        print("ATAPI packet: " + p.map { String(format: "%02X", $0) }.joined(separator: " "))
         buffer = []; bufferIndex = 0
         let be32 = { (k: Int) -> Int in Int(p[k]) << 24 | Int(p[k + 1]) << 16 | Int(p[k + 2]) << 8 | Int(p[k + 3]) }
         let be16 = { (k: Int) -> Int in Int(p[k]) << 8 | Int(p[k + 1]) }
@@ -608,7 +609,7 @@ public final class ATAChannel {
             let page = p[2] & 0x3F
             var body: [UInt8] = []
             if page == 0x2A || page == 0x3F {
-                body = [0x2A, 0x12, 0x03, 0, 0x71, 0x60, 0x29, 0, 0x02, 0xC2, 0, 2, 0x02, 0, 0x02, 0xC2, 0, 0, 0, 0]
+                body = [0x2A, 0x12, 0x0B, 0, 0x71, 0x60, 0x29, 0, 0x02, 0xC2, 0, 2, 0x02, 0, 0x02, 0xC2, 0, 0, 0, 0]
             }
             let data: [UInt8] = p[0] == 0x5A ? [UInt8((body.count + 6) >> 8), UInt8((body.count + 6) & 0xFF), 0x01, 0, 0, 0, 0, 0] + body
                                               : [UInt8(body.count + 3), 0x01, 0, 0] + body
@@ -617,7 +618,22 @@ public final class ATAChannel {
             var info = [UInt8](repeating: 0, count: 34)
             info[1] = 32; info[2] = 0x0E; info[3] = 1; info[4] = 1; info[5] = 1; info[6] = 1
             atapiData(info, allocation: be16(7))
-        case 0x46: atapiData([0, 0, 0, 8, 0, 0, 0, 0x08], allocation: be16(7))
+        case 0x46:
+            let profile: UInt8 = !d.mediaPresent ? 0 : (d.sectorCount > 450_000 ? 0x10 : 0x08)
+            atapiData([0, 0, 0, 4, 0, 0, 0, profile], allocation: be16(7))
+        case 0xAD: // READ DVD STRUCTURE, physical format information
+            guard d.sectorCount > 450_000, p[1] == 0, p[6] == 0, p[7] == 0 else {
+                check(0x05, 0x24); return
+            }
+            var data = [UInt8](repeating: 0, count: 2052)
+            data[0] = 0x08; data[1] = 0x02
+            data[4] = 0x01; data[5] = 0x0F; data[6] = 0x01
+            let last = UInt32(0x30000 + d.sectorCount - 1)
+            data[9] = 0x03
+            data[13] = UInt8(truncatingIfNeeded: last >> 16)
+            data[14] = UInt8(truncatingIfNeeded: last >> 8)
+            data[15] = UInt8(truncatingIfNeeded: last)
+            atapiData(data, allocation: be16(8))
         case 0xBD: atapiData([0, 6, 0, 0, 1, 0, 0, 0], allocation: be16(8)) // MECHANISM STATUS
         default: check(0x05, 0x20) // ILLEGAL REQUEST: invalid command
         }

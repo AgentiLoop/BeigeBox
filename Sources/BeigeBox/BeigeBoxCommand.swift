@@ -13,6 +13,21 @@ struct BeigeBoxCommand {
         do { try run() }
         catch {
             FileHandle.standardError.write(Data("BeigeBox: \(error)\n".utf8))
+            if Bundle.main.bundleURL.pathExtension == "app", CommandLine.arguments.contains("--display") {
+                let app = NSApplication.shared
+                app.setActivationPolicy(.regular)
+                app.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "Could not start BeigeBox"
+                alert.informativeText = "\(error)\n\nCheck the ROM and drive settings, then try Start again."
+                alert.runModal()
+                do {
+                    try runAppWindow()
+                    return
+                } catch {
+                    FileHandle.standardError.write(Data("BeigeBox: \(error)\n".utf8))
+                }
+            }
             exit(1)
         }
     }

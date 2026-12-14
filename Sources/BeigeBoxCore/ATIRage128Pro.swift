@@ -394,11 +394,15 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         for offset in Swift.stride(from: 0x1CC0, through: 0x1CE4, by: 4) {
             guard reg(offset) == UInt32(base) else { throw unsupported(offset) }
         }
+        // Mesa r128UpdateTextureEnv uses RGB bypass for GL_REPLACE and
+        // complemented texture factors for modulation (Cf * (1 - Ct)).
         guard combine & ~UInt32(0x0E3F_FCFF) == 0,
-              [UInt32(1), 2, 3, 6, 9].contains(combine & 15),
-              combine >> 4 & 15 == 4, combine >> 10 & 15 == 4,
+              [UInt32(0), 1, 2, 3, 6, 9].contains(combine & 15),
+              (combine >> 4 & 15 == 4 || (combine >> 4 & 15 == 5 && combine & 15 == 3)),
+              combine >> 10 & 15 == 4,
               [UInt32(0), 1, 2, 3, 6].contains(combine >> 14 & 15),
-              combine >> 18 & 15 == 6, [UInt32(1), 2].contains(combine >> 25 & 7) else {
+              (combine >> 18 & 15 == 6 || (combine >> 18 & 15 == 7 && combine >> 14 & 15 == 3)),
+              [UInt32(1), 2].contains(combine >> 25 & 7) else {
             throw unsupported(0x1CB4)
         }
         let texture = Texture(base: base, width: 1 << widthLog, height: 1 << heightLog,
@@ -450,7 +454,9 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private func textureColor(_ texture: Texture, sample: UInt32, diffuse: UInt32) -> UInt32 {
         var result: UInt32 = 0
         for shift in [0, 8, 16, 24] {
-            let texel = sample >> shift & 255
+            let raw = sample >> shift & 255
+            let factor = texture.combine >> (shift == 24 ? 18 : 4) & 15
+            let texel = factor == (shift == 24 ? 7 : 5) ? 255 - raw : raw
             let input = shift == 24 && texture.combine >> 25 & 7 == 1
                 ? texture.constant >> 24 : diffuse >> shift & 255
             let operation = texture.combine >> (shift == 24 ? 14 : 0) & 15

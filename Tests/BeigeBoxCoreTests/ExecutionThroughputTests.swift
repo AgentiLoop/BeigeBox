@@ -75,6 +75,23 @@ func testPrintCompiledArithmeticAndMemoryThroughput() throws {
 
     
 
+    func testPrintCompiledDependentRegisterThroughput() throws {
+        // Fifteen dependent adds and a branch fill one compiled block.
+        let machine = try machine([UInt32](repeating: 0x3863_0001, count: 15) + [0x4BFF_FFC4])
+        guard machine.cpu.enableJIT() else { throw XCTSkip("JIT unavailable") }
+        let steps = 20_000_000
+        try machine.run(steps / 10)
+        var samples: [Double] = []
+        for _ in 0..<7 {
+            let started = ProcessInfo.processInfo.systemUptime
+            try machine.run(steps)
+            samples.append(Double(steps) / (ProcessInfo.processInfo.systemUptime - started) / 1e6)
+        }
+        print("THROUGHPUT compiled dependent registers median \(samples.sorted()[3]) M steps/s; samples \(samples)")
+        XCTAssertEqual(machine.cpu.retired, 142_000_000)
+        XCTAssertEqual(machine.cpu.gpr[3], 133_125_000)
+    }
+
     /// Skipped guest time, which is what a rested guest costs the host.
     func testPrintIdleThroughput() throws {
         let machine = try machine([0x4800_0000])

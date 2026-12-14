@@ -294,7 +294,7 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         let offset = Int(address &- memoryBase)
         let bigEndian = offset >= 0x80_0000
         let local = bigEndian ? offset - 0x80_0000 : offset
-        let pictureOnly = bigEndian && local + width > 0x7F_F800 && (local >= 0x80_0000 || pictureCoversRegisterBlocks)
+        let pictureOnly = bigEndian && local + width > 0x7F_F800 && (local >= 0x80_0000 || pictureCoversRegisterBlocks || (registerBase != 0 && registers[0xB0 / 4] != UInt32(Self.memorySizeCode) && registers[0xB0 / 4] & 0xF == UInt32(Self.memorySizeCode)))
         var value: UInt32 = 0
         for k in 0..<width {
             var byteAddress = local + k
@@ -371,9 +371,10 @@ public final class ATIRage: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
         let offset = Int(address &- memoryBase)
         let bigEndian = offset >= 0x80_0000
         let local = bigEndian ? offset - 0x80_0000 : offset
-        if local >= 0x7F_F800 && local < 0x80_0000 && bigEndian && pictureCoversRegisterBlocks {
-            // The picture runs through where this half's register blocks would be, so this is
-            // picture — except host data while the engine is taking it (see the type's description).
+        if local >= 0x7F_F800 && local < 0x80_0000 && bigEndian && (pictureCoversRegisterBlocks || (registerBase != 0 && registers[0xB0 / 4] != UInt32(Self.memorySizeCode) && registers[0xB0 / 4] & 0xF == UInt32(Self.memorySizeCode))) {
+            // A driver using all 16 MiB also places offscreen surfaces across this window,
+            // even with a small scanout. Keep those pixels out of the control registers.
+            // HOST_DATA remains available while the engine is taking a transfer.
             let register = local - 0x7F_FC00
             if width == 4 && register & 3 == 0 && (0x200..<0x240).contains(register) && (hostTransfer != nil || register == hostDataTail) {
                 try writeRegisterBlock(register, width: width, value: value, swapped: true)

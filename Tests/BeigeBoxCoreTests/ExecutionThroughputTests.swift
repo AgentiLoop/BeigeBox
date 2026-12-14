@@ -92,6 +92,24 @@ func testPrintCompiledArithmeticAndMemoryThroughput() throws {
         XCTAssertEqual(machine.cpu.gpr[3], 133_125_000)
     }
 
+    func testPrintCompiledSubtractThroughput() throws {
+        // Fifteen dependent subf operations and a branch; each subtraction is 1 - r3.
+        let machine = try machine([UInt32](repeating: 0x7C63_2050, count: 15) + [0x4BFF_FFC4])
+        machine.cpu.gpr[4] = 1
+        guard machine.cpu.enableJIT() else { throw XCTSkip("JIT unavailable") }
+        let steps = 20_000_000
+        try machine.run(steps / 10)
+        var samples: [Double] = []
+        for _ in 0..<7 {
+            let started = ProcessInfo.processInfo.systemUptime
+            try machine.run(steps)
+            samples.append(Double(steps) / (ProcessInfo.processInfo.systemUptime - started) / 1e6)
+        }
+        print("THROUGHPUT compiled subtract median \(samples.sorted()[3]) M steps/s; samples \(samples)")
+        XCTAssertEqual(machine.cpu.retired, 142_000_000)
+        XCTAssertEqual(machine.cpu.gpr[3], 0)
+    }
+
     /// Skipped guest time, which is what a rested guest costs the host.
     func testPrintIdleThroughput() throws {
         let machine = try machine([0x4800_0000])

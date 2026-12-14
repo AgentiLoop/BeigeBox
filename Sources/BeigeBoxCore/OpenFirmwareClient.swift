@@ -440,7 +440,10 @@ public final class OpenFirmwareClient {
             guard UInt64(partition.bootLoad) + UInt64(code.count) <= UInt64(client.stringBase) else {
                 throw EmulationError.configuration("Boot code does not fit in RAM at \(hex(partition.bootLoad))")
             }
-            code.withUnsafeBytes { memcpy(ram + Int(partition.bootLoad), $0.baseAddress!, code.count) }
+            code.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress else { return }
+                memcpy(ram + Int(partition.bootLoad), base, code.count)
+            }
             client.memory.reserve(address: partition.bootLoad, size: UInt32(code.count))
             // Identity mapping: the image occupies the same virtual addresses.
             client.virtualMemory.reserve(address: partition.bootLoad, size: UInt32(code.count))
@@ -458,7 +461,10 @@ public final class OpenFirmwareClient {
                 client.virtualMemory.reserve(address: segment.address, size: segment.size)
                 let count = min(Int(segment.fileSize), max(0, code.count - Int(segment.offset)))
                 if count > 0 {
-                    code.withUnsafeBytes { memcpy(ram + Int(segment.address), $0.baseAddress! + Int(segment.offset), count) }
+                    code.withUnsafeBytes { bytes in
+                        guard let base = bytes.baseAddress else { return }
+                        memcpy(ram + Int(segment.address), base + Int(segment.offset), count)
+                    }
                 }
                 segments.append("\(segment.name) \(count) bytes at \(hex(segment.address)) of \(hex(segment.size))")
             }
@@ -471,7 +477,10 @@ public final class OpenFirmwareClient {
         // The argument string the client is handed, then the handler's own word: an illegal
         // instruction, so that reaching it any other way than through the host call is loud.
         let text = [UInt8](arguments.utf8) + [0]
-        text.withUnsafeBytes { memcpy(ram + Int(client.argumentsAddress), $0.baseAddress!, text.count) }
+        text.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            memcpy(ram + Int(client.argumentsAddress), base, text.count)
+        }
         for k in 0..<4 { ram[Int(handler) + k] = 0 }
 
         try machine.bus.installClientScratch()

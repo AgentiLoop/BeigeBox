@@ -578,11 +578,13 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             main.addItem(holder)
             return menu
         }
+        let hideOthers = NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
         _ = top("BeigeBox", [
             NSMenuItem(title: "About BeigeBox", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""),
             .separator(),
             NSMenuItem(title: "Hide BeigeBox", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"),
-            NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: ""),
+            hideOthers,
             NSMenuItem(title: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: ""),
             .separator(),
             NSMenuItem(title: "Quit BeigeBox", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")])

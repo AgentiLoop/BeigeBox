@@ -25,11 +25,7 @@ final class MetalRectangle {
                   uint address = p[0] + row * p[1] + column;
                   v[address] = uchar(p[4] >> ((column % p[5]) * 8));
               }
-              uint mixPixel(uint code, uint d, uint s) {
-                  uint low = ((code & 1) != 0 ? ~d : 0u) | ((code & 2) != 0 ? d : 0u);
-                  uint high = ((code & 4) != 0 ? ~d : 0u) | ((code & 8) != 0 ? d : 0u);
-                  return (low & ~s) | (high & s);
-              }
+
               kernel void rectangleRaster(device uchar *v [[buffer(0)]],
                                           constant uint *p [[buffer(1)]], uint2 i [[thread_position_in_grid]]) {
                   if (i.x >= p[2] || i.y >= p[3]) return;
@@ -50,7 +46,7 @@ final class MetalRectangle {
                       bool equal = ((p[18] != 0 ? s : old) & p[20]) == (p[19] & p[20]);
                       if (p[17] == 5 ? equal : !equal) return;
                   }
-                  uint value = (old & ~p[16]) | (mixPixel(fg ? p[14] : p[15], old, s) & p[16]);
+                  uint value = (old & (fg ? p[14] : p[15])) ^ (fg ? p[16] : p[21]);
                   if (p[4] == 4 && (address & 3) == 0) *((device uint *)(v + address)) = value;
                   else if (p[4] == 2 && (address & 1) == 0) *((device ushort *)(v + address)) = ushort(value);
                   else for (uint k = 0; k < p[4]; ++k) v[address + k] = uchar(value >> (k * 8));
@@ -89,22 +85,28 @@ final class MetalRectangle {
               let command = queue.makeCommandBuffer(),
               let encoder = command.makeComputeCommandEncoder() else { return false }
         let pattern = op.monoPattern ?? 0
-        // Four-bit truth tables indexed by (source bit, destination bit), in ATI mix order.
-        let mixTruth: UInt64 = 0x1248EDB7C963AF05
-        let foregroundMix = UInt32((mixTruth >> (min(op.foregroundMix, 15) * 4)) & 15)
-        let backgroundMix = UInt32((mixTruth >> (min(op.backgroundMix, 15) * 4)) & 15)
+        let foreground = op.foregroundSource == 0 ? op.backgroundColor : op.foregroundColor
+        let background = op.backgroundSource == 0 ? op.backgroundColor : op.foregroundColor
+        // Constant sources reduce each masked mix to (destination & andMask) ^ xorMask.
+        func masks(_ mix: UInt32, _ color: UInt32) -> (and: UInt32, xor: UInt32) {
+            let truth = UInt32((UInt64(0x1248EDB7C963AF05) >> (min(mix, 15) * 4)) & 15)
+            let zero = (truth & 1 != 0 ? ~color : 0) | (truth & 4 != 0 ? color : 0)
+            let one = (truth & 2 != 0 ? ~color : 0) | (truth & 8 != 0 ? color : 0)
+            return ((zero ^ one) | ~op.writeMask, zero & op.writeMask)
+        }
+        let foregroundMasks = masks(op.foregroundMix, foreground)
+        let backgroundMasks = masks(op.backgroundMix, background)
         var parameters: [UInt32] = [UInt32(start), UInt32(truncatingIfNeeded: stride), UInt32(columns), UInt32(rows),
             UInt32(op.bytes), UInt32(x), UInt32(y), UInt32(truncatingIfNeeded: op.yStep),
             op.monoPattern == nil ? 0 : 1, UInt32(truncatingIfNeeded: pattern), UInt32(pattern >> 32),
-            op.firstPixelAtLSB ? 1 : 0, op.foregroundSource == 0 ? op.backgroundColor : op.foregroundColor,
-            op.backgroundSource == 0 ? op.backgroundColor : op.foregroundColor,
-            foregroundMix, backgroundMix, op.writeMask, op.compareFunction,
-            op.compareSource ? 1 : 0, op.compareColor, op.compareMask]
+            op.firstPixelAtLSB ? 1 : 0, foreground, background,
+            foregroundMasks.and, backgroundMasks.and, foregroundMasks.xor, op.compareFunction,
+            op.compareSource ? 1 : 0, op.compareColor, op.compareMask, backgroundMasks.xor]
         encoder.setComputePipelineState(raster)
         encoder.setBuffer(memory, offset: 0, index: 0)
         encoder.setBytes(&parameters, length: parameters.count * 4, index: 1)
         encoder.dispatchThreads(MTLSize(width: columns, height: rows, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: raster.threadExecutionWidth, height: 4, depth: 1))
+                                threadsPerThreadgroup: MTLSize(width: raster.threadExecutionWidth * 2, height: 2, depth: 1))
         encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()

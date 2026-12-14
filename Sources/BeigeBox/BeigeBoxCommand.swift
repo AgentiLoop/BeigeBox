@@ -798,15 +798,15 @@ struct BeigeBoxCommand {
             machine.heathrow.mesh.trace = { write("MESH \($0)") }
             machine.heathrow.dbdma[0].trace = { write("DMA \($0)") }
         }
-        // BEIGEBOX_ATI_LOG=PATH: writes to the ATI drawing-engine registers (0x100 and up).
+        // BEIGEBOX_ATI_LOG=PATH: writes to display-control and drawing-engine registers.
         var flushATILog: () -> Void = {}
         if let path = ProcessInfo.processInfo.environment["BEIGEBOX_ATI_LOG"], FileManager.default.createFile(atPath: path, contents: nil),
            let atiLog = FileHandle(forWritingAtPath: path) {
             var pendingLines = ""
             machine.video.trace = { offset, value in
-                guard offset >= 0x100 else { return }
-                pendingLines += "\(cpu.retired) \(String(offset, radix: 16)) \(String(value, radix: 16))\n"
-                if pendingLines.utf8.count > 60_000 { atiLog.write(Data(pendingLines.utf8)); pendingLines = "" }
+                guard offset >= 0x100 || offset <= 0x1C else { return }
+                pendingLines += "\(cpu.retired) \(String(offset, radix: 16)) \(String(value, radix: 16)) pc \(hex(cpu.pc))\n"
+                if offset <= 0x1C || pendingLines.utf8.count > 60_000 { atiLog.write(Data(pendingLines.utf8)); pendingLines = "" }
             }
             flushATILog = { atiLog.write(Data(pendingLines.utf8)); pendingLines = "" }
         }

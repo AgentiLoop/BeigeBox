@@ -34,12 +34,18 @@ extension ATIRage {
                                        vActive: Int, vBlank: Int, vFront: Int, vSync: Int,
                                        widthMM: Int, heightMM: Int) -> [UInt8] {
         func low(_ v: Int) -> UInt8 { UInt8(v & 0xFF) }
+        let horizontalHigh = UInt8((hActive >> 8) << 4 | (hBlank >> 8) & 0xF)
+        let verticalHigh = UInt8((vActive >> 8) << 4 | (vBlank >> 8) & 0xF)
+        let verticalSync = UInt8((vFront & 0xF) << 4 | vSync & 0xF)
+        let horizontalSyncHigh = (hFront >> 8) << 6 | (hSync >> 8) << 4
+        let verticalSyncHigh = (vFront >> 4) << 2 | vSync >> 4
+        let syncHigh = UInt8(horizontalSyncHigh | verticalSyncHigh)
+        let sizeHigh = UInt8((widthMM >> 8) << 4 | (heightMM >> 8) & 0xF)
         return [low(clock), low(clock >> 8),
-                low(hActive), low(hBlank), UInt8((hActive >> 8) << 4 | (hBlank >> 8) & 0xF),
-                low(vActive), low(vBlank), UInt8((vActive >> 8) << 4 | (vBlank >> 8) & 0xF),
-                low(hFront), low(hSync), UInt8((vFront & 0xF) << 4 | vSync & 0xF),
-                UInt8((hFront >> 8) << 6 | (hSync >> 8) << 4 | (vFront >> 4) << 2 | vSync >> 4),
-                low(widthMM), low(heightMM), UInt8((widthMM >> 8) << 4 | (heightMM >> 8) & 0xF),
+                low(hActive), low(hBlank), horizontalHigh,
+                low(vActive), low(vBlank), verticalHigh,
+                low(hFront), low(hSync), verticalSync, syncHigh,
+                low(widthMM), low(heightMM), sizeHigh,
                 0, 0, 0x1E]
     }
 

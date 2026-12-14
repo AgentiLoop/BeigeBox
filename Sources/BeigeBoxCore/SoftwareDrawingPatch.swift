@@ -20,8 +20,9 @@ public enum SoftwareDrawingPatch {
     public static func patch(ram: UnsafeMutablePointer<UInt8>, size: Int) -> Int {
         var start = 0, patched = 0
         while size - start >= length {
-            let match = prefix.withUnsafeBytes { bytes in
-                memmem(ram + start, size - start, bytes.baseAddress!, bytes.count)
+            let match = prefix.withUnsafeBytes { bytes -> UnsafeMutableRawPointer? in
+                guard let base = bytes.baseAddress else { return nil }
+                return memmem(ram + start, size - start, base, bytes.count)
             }
             guard let match else { break }
             let offset = UnsafeRawPointer(match) - UnsafeRawPointer(ram)

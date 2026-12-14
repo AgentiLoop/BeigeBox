@@ -265,6 +265,82 @@ final class JITDifferentialTests: XCTestCase {
         throw XCTSkip("no ARM64 compiler on this host")
         #endif
     }
+    func testNativeCRMovesAndLogicAcrossEveryOperand() throws {
+        #if arch(arm64)
+        let interpreted = try machine([0, 0, 0], seed: 1, translated: false, compiled: false)
+        let compiled = try machine([0, 0, 0], seed: 1, translated: false, compiled: true)
+        guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+        let fallback: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> Void = { raw, instruction, pc in
+            let cpu = Unmanaged<PowerPC750>.fromOpaque(raw).takeUnretainedValue()
+            cpu.state[48] &+= 1
+            cpu.pc = pc
+            try? cpu.execute(instruction)
+        }
+        UnsafeMutableRawPointer(compiled.cpu.state + JITEngine.helperSlot)
+            .storeBytes(of: unsafeBitCast(fallback, to: UInt.self), toByteOffset: 16, as: UInt.self)
+        func check(_ instruction: UInt32, values: [UInt32]) throws -> Bool {
+            for machine in [interpreted, compiled] {
+                try machine.bus.write(Self.programAt, value: instruction)
+                try machine.bus.write(Self.programAt + 4, value: instruction)
+            }
+            for value in values {
+                for count in [1, 2] { // counted slice and full block, including dependent aliases
+                    for machine in [interpreted, compiled] {
+                        machine.cpu.pc = Self.programAt
+                        machine.cpu.cr = value
+                        machine.cpu.xer = 0xE000_007F
+                    }
+                    let before = compiled.cpu.jitCounts.instructions
+                    try interpreted.run(count)
+                    try compiled.run(count)
+                    let p = interpreted.cpu, q = compiled.cpu
+                    let same = p.cr == q.cr && p.xer == q.xer && p.pc == q.pc
+                        && p.retired == q.retired && p.attemptedSteps == q.attemptedSteps
+                        && p.elapsedCycles == q.elapsedCycles && p.timeBase == q.timeBase
+                        && (0..<32).allSatisfy { p.gpr[$0] == q.gpr[$0] }
+                        && q.jitCounts.instructions == before + UInt64(count) && q.state[48] == 0
+                    if !same {
+                        XCTFail("CR opcode \(hex(instruction)), initial \(hex(value)), slice \(count): "
+                            + differences(interpreted, compiled).joined(separator: "; "))
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+        for destination: UInt32 in 0..<8 {
+            for source: UInt32 in 0..<8 {
+                let instruction = UInt32(19 << 26) | destination << 23 | source << 18
+                for field: UInt32 in 0..<16 {
+                    let shift = 28 - source * 4, mask = UInt32(15) << shift
+                    let values = [UInt32(0xA596_3C78), ~UInt32(0xA596_3C78)].map { ($0 & ~mask) | field << shift }
+                    if try !check(instruction, values: values) { return }
+                }
+            }
+        }
+        for xo: UInt32 in [33, 129, 193, 225, 257, 289, 417, 449] {
+            for destination: UInt32 in 0..<32 {
+                for left: UInt32 in 0..<32 {
+                    for right: UInt32 in 0..<32 {
+                        let instruction = UInt32(19 << 26) | destination << 21 | left << 16 | right << 11 | xo << 1
+                        let leftMask = UInt32(1) << (31 - left), rightMask = UInt32(1) << (31 - right)
+                        let values: [UInt32] = (0..<4).map { bits in
+                            var value: UInt32 = bits & 1 == 0 ? 0xA596_3C78 : ~0xA596_3C78
+                            value = (value & ~leftMask) | (bits & 1 == 0 ? 0 : leftMask)
+                            return (value & ~rightMask) | (bits & 2 == 0 ? 0 : rightMask)
+                        }
+                        if try !check(instruction, values: values) { return }
+                    }
+                }
+            }
+        }
+        XCTAssertTrue(differences(interpreted, compiled).isEmpty)
+        #else
+        throw XCTSkip("no ARM64 compiler on this host")
+        #endif
+    }
+
+
 
     func testRegisterForwardingEncodingAndInvalidation() throws {
         #if arch(arm64)

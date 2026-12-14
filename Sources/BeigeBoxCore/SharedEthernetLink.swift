@@ -55,7 +55,7 @@ public final class SharedEthernetLink: EthernetLink {
                 sockets.append(pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0))
                 var timeout: UInt32 = 50
                 slirp_pollfds_fill_socket(stack, &timeout, { fd, events, opaque in
-                    let core = SharedEthernetLink.core(opaque)
+                    guard let core = SharedEthernetLink.core(opaque) else { return -1 }
                     var mask: Int16 = 0
                     if events & Int32(SLIRP_POLL_IN) != 0 { mask |= Int16(POLLIN) }
                     if events & Int32(SLIRP_POLL_OUT) != 0 { mask |= Int16(POLLOUT) }
@@ -84,7 +84,8 @@ public final class SharedEthernetLink: EthernetLink {
                 if stopping { lock.unlock(); break }
                 sockets = waiting
                 slirp_pollfds_poll(stack, result < 0 ? 1 : 0, { index, opaque in
-                    let events = SharedEthernetLink.core(opaque).sockets[Int(index)].revents
+                    guard let core = SharedEthernetLink.core(opaque) else { return 0 }
+                    let events = core.sockets[Int(index)].revents
                     var mask: Int32 = 0
                     if events & Int16(POLLIN) != 0 { mask |= Int32(SLIRP_POLL_IN) }
                     if events & Int16(POLLOUT) != 0 { mask |= Int32(SLIRP_POLL_OUT) }
@@ -110,14 +111,15 @@ public final class SharedEthernetLink: EthernetLink {
     // libslirp retains this table, so it must not point at an initializer's stack.
     private let callbacks = UnsafeMutablePointer<SlirpCb>.allocate(capacity: 1)
 
-    private static func core(_ opaque: UnsafeMutableRawPointer?) -> Core {
-        Unmanaged<Core>.fromOpaque(opaque!).takeUnretainedValue()
+    private static func core(_ opaque: UnsafeMutableRawPointer?) -> Core? {
+        guard let opaque else { return nil }
+        return Unmanaged<Core>.fromOpaque(opaque).takeUnretainedValue()
     }
 
     public init() throws {
         callbacks.initialize(to: SlirpCb())
         callbacks.pointee.send_packet = { bytes, count, opaque in
-            let core = SharedEthernetLink.core(opaque)
+            guard let core = SharedEthernetLink.core(opaque) else { return -1 }
             core.packetLock.lock(); defer { core.packetLock.unlock() }
             if core.packets.count < 256, let bytes {
                 core.packets.append(Array(UnsafeRawBufferPointer(start: bytes, count: count)))
@@ -129,16 +131,17 @@ public final class SharedEthernetLink: EthernetLink {
         }
         callbacks.pointee.clock_get_ns = { _ in Int64(DispatchTime.now().uptimeNanoseconds) }
         callbacks.pointee.timer_new = { callback, timerOpaque, opaque in
+            guard let core = SharedEthernetLink.core(opaque) else { return nil }
             let timer = Timer(callback, timerOpaque)
             let pointer = Unmanaged.passUnretained(timer).toOpaque()
-            SharedEthernetLink.core(opaque).timers[pointer] = timer
+            core.timers[pointer] = timer
             return pointer
         }
         callbacks.pointee.timer_free = { timer, opaque in
-            if let timer { SharedEthernetLink.core(opaque).timers.removeValue(forKey: timer) }
+            if let timer { SharedEthernetLink.core(opaque)?.timers.removeValue(forKey: timer) }
         }
         callbacks.pointee.timer_mod = { timer, deadline, opaque in
-            if let timer { SharedEthernetLink.core(opaque).timers[timer]?.deadline = deadline }
+            if let timer { SharedEthernetLink.core(opaque)?.timers[timer]?.deadline = deadline }
         }
         callbacks.pointee.register_poll_socket = { _, _ in }
         callbacks.pointee.unregister_poll_socket = { _, _ in }

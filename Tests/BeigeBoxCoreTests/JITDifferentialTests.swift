@@ -187,6 +187,10 @@ final class JITDifferentialTests: XCTestCase {
                     instructions += [x(destination, 5, 6, xo, rc: rc), x(destination, 5, 6, xo | 512, rc: rc)]
                 }
                 for xo: UInt32 in [11, 75] { instructions.append(x(destination, 5, 6, xo, rc: rc)) }
+                for xo: UInt32 in [28, 60, 124, 284, 316, 412, 444, 476] {
+                    instructions.append(x(5, destination, 6, xo, rc: rc))
+                    instructions.append(x(5, destination, 5, xo, rc: rc))
+                }
                 for xo: UInt32 in [24, 26, 536, 792, 922, 954] { instructions.append(x(5, destination, 6, xo, rc: rc)) }
                 for shift: UInt32 in [0, 1, 15, 31] { instructions.append(x(5, destination, shift, 824, rc: rc)) }
                 for op: UInt32 in [20, 21, 23] {

@@ -678,12 +678,8 @@ final class JITEngine {
             case 0: // mcrf
                 a.ldr(8, 19, Self.crOffset)
                 a.lsrImm(9, 8, UInt32(28 - (ra >> 2) * 4))
-                a.movImm(10, 15)
-                a.andReg(9, 9, 10)
                 let shift = UInt32(28 - (d >> 2) * 4)
-                a.movImm(10, ~(UInt32(15) << shift))
-                a.andReg(8, 8, 10)
-                a.orrLsl(8, 8, 9, shift)
+                a.emit(0x3300_0D28 | ((32 - shift) & 31) << 16) // bfm w8, w9, #(-shift mod 32), #3
                 a.str(8, 19, Self.crOffset)
                 return true
             case 33, 129, 193, 225, 257, 289, 417, 449: // CR logical operations
@@ -700,12 +696,11 @@ final class JITEngine {
                     a.eorReg(10, 10, 11)
                     a.orrReg(9, 9, 10)
                 }
-                a.movImm(10, 1)
-                if xo == 33 || xo == 225 || xo == 289 { a.eorReg(9, 9, 10) }
-                a.andReg(9, 9, 10)
-                a.movImm(10, ~(UInt32(1) << (31 - d)))
-                a.andReg(8, 8, 10)
-                a.orrLsl(8, 8, 9, UInt32(31 - d))
+                if xo == 33 || xo == 225 || xo == 289 {
+                    a.movImm(10, 1)
+                    a.eorReg(9, 9, 10)
+                }
+                a.emit(0x3300_0128 | (UInt32(d + 1) & 31) << 16) // bfm w8, w9, #(-(31-d) mod 32), #0
                 a.str(8, 19, Self.crOffset)
                 return true
             case 16, 528: // bclr, bcctr

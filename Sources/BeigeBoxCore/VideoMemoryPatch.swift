@@ -35,7 +35,10 @@ public enum VideoMemoryPatch {
         guard videoMemory > 0x80_0000, videoMemory <= 0x100_0000 else { return [] }
         var found: [Int] = [], from = 0
         while size - from >= signature.count,
-              let match = signature.withUnsafeBytes({ memmem(ram + from, size - from, $0.baseAddress!, $0.count) }) {
+              let match = signature.withUnsafeBytes({ bytes -> UnsafeMutableRawPointer? in
+                  guard let base = bytes.baseAddress else { return nil }
+                  return memmem(ram + from, size - from, base, bytes.count)
+              }) {
             let at = UnsafeRawPointer(match) - UnsafeRawPointer(ram)
             for k in 0..<4 { ram[at + 20 + k] = UInt8(truncatingIfNeeded: videoMemory >> ((3 - k) * 8)) }
             ram[at + 32 + 5] = code
@@ -64,7 +67,10 @@ public enum VideoMemoryPatch {
         guard (0..<8).contains(memoryType), bandwidths[memoryType] < bandwidth else { return [] }
         var found: [Int] = [], from = 0
         while size - from >= bandwidthSignature.count,
-              let match = bandwidthSignature.withUnsafeBytes({ memmem(ram + from, size - from, $0.baseAddress!, $0.count) }) {
+              let match = bandwidthSignature.withUnsafeBytes({ bytes -> UnsafeMutableRawPointer? in
+                  guard let base = bytes.baseAddress else { return nil }
+                  return memmem(ram + from, size - from, base, bytes.count)
+              }) {
             let at = UnsafeRawPointer(match) - UnsafeRawPointer(ram)
             for k in 0..<4 { ram[at + memoryType * 4 + k] = UInt8(truncatingIfNeeded: bandwidth >> UInt32((3 - k) * 8)) }
             found.append(at)

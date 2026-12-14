@@ -36,6 +36,25 @@ public final class MemoryBus {
     public let rom: [UInt8]
     let romPointer: UnsafeMutablePointer<UInt8>
     public private(set) var writeGeneration: UInt64 = 0
+    private var reservationBlock: UInt32?
+    private(set) var reservationGeneration: UInt64 = 0
+
+    func reserve(_ address: UInt32) -> UInt64 {
+        reservationBlock = address & ~31
+        reservationGeneration &+= 1
+        return reservationGeneration
+    }
+
+    func clearReservation() { reservationBlock = nil }
+
+    @inline(__always)
+    private func invalidateReservation(_ address: UInt32, count: Int) {
+        guard let block = reservationBlock,
+              UInt64(address) < UInt64(block) + 32,
+              UInt64(block) < UInt64(address) + UInt64(count) else { return }
+        reservationBlock = nil
+        reservationGeneration &+= 1
+    }
     /// Which parts of memory have been written since `forgetWrittenPages()`: bit k is set
     /// when a 4 KiB page whose number ends in k has been written. It tells work from
     /// waiting without counting anything: a guest decompressing a system file or drawing
@@ -61,6 +80,7 @@ public final class MemoryBus {
                 (ramPointer + Int(address)).update(from: base, count: count)
             }
             writeGeneration &+= UInt64(count)
+            invalidateReservation(address, count: count)
             let firstPage = Int(address) >> 12
             let lastPage = (Int(address) + count - 1) >> 12
             for page in firstPage...lastPage { writtenPages |= 1 << UInt64(page & 63) }
@@ -243,6 +263,7 @@ public final class MemoryBus {
     public func write(_ address: UInt32, width: Int = 4, value: UInt32) throws {
         if Int(address) + width <= ramSize && (width == 4 || width == 2 || width == 1) {
             Self.store(ramPointer + Int(address), width, value)
+            invalidateReservation(address, count: width)
             writeGeneration &+= 1
             writtenPages |= 1 << UInt64((address >> 12) & 63)
             return
@@ -250,6 +271,7 @@ public final class MemoryBus {
         if width == 4, address &- PCIMemorySpace.base < PCIMemorySpace.size, let pciMemory, accessHook == nil,
            pciMemory._withUnsafeGuaranteedRef({ $0.writePictureWord(address, value) }) {
             // What `slowWrite` leaves behind for a device write that succeeded.
+            invalidateReservation(address, count: width)
             writtenPages |= 1 << UInt64((address >> 12) & 63)
             writeGeneration &+= 1
             return
@@ -263,6 +285,7 @@ public final class MemoryBus {
         let end = try endAddress(address, width, write: true)
         if address >= Self.romBase { romWrites &+= 1; return } // ROM ignores writes
         if let mapping = mapping(for: address, end: end) {
+            invalidateReservation(address, count: width)
             if width > 1 && address & UInt32(width - 1) != 0 {
                 for k in 0..<width {
                     try mapping.device.write(offset: address - mapping.base + UInt32(k), width: 1,

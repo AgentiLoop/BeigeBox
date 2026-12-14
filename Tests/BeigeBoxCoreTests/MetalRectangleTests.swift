@@ -67,6 +67,49 @@ final class MetalRectangleTests: XCTestCase {
         XCTAssertEqual(gpu.operations, 0)
     }
 
+    func testEngineRasterMatchesCPUForMixesMasksPatternsAndComparisons() throws {
+        let cpu = ATIRage(), gpu = ATIRage(), length = 400_000
+        _ = try backend(gpu)
+        XCTAssertTrue(gpu.enableMetalDrawing())
+        for depth: UInt32 in [2, 4, 6] {
+            for mix: UInt32 in 0..<16 {
+                for direction: UInt32 in [0, 3] {
+                    for video in [cpu, gpu] {
+                        video.vram.update(repeating: 0x96, count: length)
+                        video.registers[0x100 / 4] = 40 << 22
+                        video.registers[0x2A0 / 4] = 23
+                        video.registers[0x2A4 / 4] = 282
+                        video.registers[0x2AC / 4] = 27
+                        video.registers[0x2B0 / 4] = 281
+                        video.registers[0x2C8 / 4] = 0xA55AC33C
+                        video.registers[0x2D0 / 4] = depth | (mix & 1) << 24
+                        video.registers[0x2D4 / 4] = mix << 16 | (15 - mix)
+                        video.registers[0x2D8 / 4] = direction == 0 ? 0x10100 : 0x100
+                        video.registers[0x288 / 4] = 1
+                        video.registers[0x280 / 4] = 0xA731895E
+                        video.registers[0x284 / 4] = 0xE1693C87
+                        video.registers[0x2C0 / 4] = 0x12345678
+                        video.registers[0x2C4 / 4] = 0xEFCDAB96
+                        video.registers[0x308 / 4] = [0, 1, 4, 5][Int(mix & 3)] | ((mix >> 2) & 1) << 24
+                        video.registers[0x300 / 4] = mix & 8 == 0 ? 0x96 : 0x78
+                        video.registers[0x304 / 4] = 0xFF
+                        video.registers[0x130 / 4] = direction
+                        video.registers[0x104 / 4] = direction == 0 ? 290 : 11
+                        video.registers[0x108 / 4] = direction == 0 ? 290 : 11
+                        video.registers[0x110 / 4] = 280
+                        video.registers[0x114 / 4] = 280
+                        video.engineWrite(0x110)
+                    }
+                    XCTAssertEqual(gpu.registers, cpu.registers)
+                    XCTAssertEqual(Array(UnsafeBufferPointer(start: gpu.vram, count: length)),
+                                   Array(UnsafeBufferPointer(start: cpu.vram, count: length)),
+                                   "depth \(depth), mix \(mix), direction \(direction)")
+                }
+            }
+        }
+        XCTAssertEqual(gpu.gpuRectangleCount, 96)
+    }
+
     func testEngineGPUAndCPUAgreeWithClippingAndReverseCopies() throws {
         let cpu = ATIRage(), gpu = ATIRage()
         _ = try backend(gpu)

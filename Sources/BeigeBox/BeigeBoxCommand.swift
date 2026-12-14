@@ -1025,7 +1025,10 @@ struct BeigeBoxCommand {
                     let entry = ringStore + (ringCount % ringSize) * 40
                     entry[0] = cpu.pc; entry[1] = cpu.lr; entry[2] = cpu.ctr; entry[3] = cpu.cr; entry[4] = cpu.xer; entry[5] = cpu.msr
                     entry[6] = 0; entry[7] = UInt32(truncatingIfNeeded: cpu.retired)
-                    cpu.gpr.withUnsafeBufferPointer { (entry + 8).update(from: $0.baseAddress!, count: 32) }
+                    cpu.gpr.withUnsafeBufferPointer { registers in
+                        guard let base = registers.baseAddress else { return }
+                        (entry + 8).update(from: base, count: 32)
+                    }
                     ringCount += 1
                 }
                 recent[cursor] = (cpu.pc, 0)

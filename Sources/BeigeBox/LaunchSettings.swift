@@ -14,6 +14,10 @@ struct LaunchSettings: Codable, Equatable {
     var physicalCD: String?
     var ramMiB = 256
     var cpuSpeed = "1"
+    /// `BEIGEBOX_TURBO`; optional so settings saved before the Turbo menu still decode.
+    var turbo: Int?
+    var turboLevel: Int { Self.turboModes.contains { $0.0 == turbo } ? turbo! : 0 }
+    static let turboModes = [(0, "Normal"), (1, "I/O Boost"), (2, "Unthrottled")]
     var jit = true
     var hostRoutines = false
     var graphics = "mach"
@@ -57,6 +61,7 @@ struct LaunchSettings: Codable, Equatable {
         survey = take("--survey") != nil ? true : nil
         serial = environment["BEIGEBOX_SERIAL"]
         ramMiB = take("--ram-mib").flatMap(Int.init) ?? 64
+        turbo = environment["BEIGEBOX_TURBO"].flatMap(Int.init)
         cpuSpeed = take("--cpu-speed") ?? "1"
         jit = take("--jit") == "on"
         hostRoutines = take("--host-routines").map { $0 != "none" } ?? false
@@ -168,6 +173,7 @@ struct LaunchSettings: Codable, Equatable {
         var environment = ProcessInfo.processInfo.environment
         environment["BEIGEBOX_DISPLAY"] = display.isEmpty ? nil : display
         environment["BEIGEBOX_NVRAM"] = nil // `--nvram` says which file, or none
+        environment["BEIGEBOX_TURBO"] = String(turboLevel)
         environment["BEIGEBOX_SERIAL"] = serial
         if Bundle.main.bundleURL.pathExtension == "app" {
             let configuration = NSWorkspace.OpenConfiguration()

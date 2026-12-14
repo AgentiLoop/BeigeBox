@@ -61,7 +61,7 @@ public final class Cuda {
         autopoll = false; oneSecondMode = 0; secondTimer = 0; pollTimer = 0; settle = nil
         adb = ADBBus()
         inputLock.lock()
-        hostKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; mouseButtons = 0
+        hostKeys = []; heldKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; mouseButtons = 0
         inputLock.unlock()
         via.inputB = 0xFF
     }
@@ -142,15 +142,28 @@ public final class Cuda {
     // as ADB autopoll packets [0, 0x40, Talk R0 command, data...].
     private let inputLock = NSLock()
     private var hostKeys: [UInt8] = []
+    private var heldKeys: Set<UInt8> = []
     private var hostButtons: [UInt8] = []
     private var hostDX = 0, hostDY = 0
     private var mouseButtons: UInt8 = 0
     /// Guest cycles accumulated since the last autopoll deadline (visible for tests).
     var pollTimer = 0
 
+    /// Emulation thread: keep input timers in real time through delivery of releases.
+    public var inputNeedsPacing: Bool {
+        inputLock.lock()
+        let pending = !heldKeys.isEmpty || !hostKeys.isEmpty || !hostButtons.isEmpty || mouseButtons != 0
+        inputLock.unlock()
+        return pending || queue.contains { $0.starts(with: [0, 0x40]) }
+            || ((state == .sending || state == .sendingTail) && outgoing.starts(with: [0, 0x40]))
+    }
+
     /// Queue a key transition (thread-safe). `code` is the 7-bit ADB key code.
     public func key(_ code: UInt8, down: Bool) {
-        inputLock.lock(); hostKeys.append(code & 0x7F | (down ? 0 : 0x80)); inputLock.unlock()
+        inputLock.lock()
+        if down { heldKeys.insert(code & 0x7F) } else { heldKeys.remove(code & 0x7F) }
+        hostKeys.append(code & 0x7F | (down ? 0 : 0x80))
+        inputLock.unlock()
     }
 
     /// Queue relative mouse motion (+x right, +y down) and the button state (thread-safe).

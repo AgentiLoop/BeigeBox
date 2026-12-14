@@ -31,6 +31,52 @@ public final class Heathrow: MemoryMappedDevice {
         guard contents.count == nvram.count else { return }
         nvram = contents
     }
+
+    /// Change only the verbose flag, preserving the installed loader's NVRAM script.
+    public func configureVerboseBoot(_ enabled: Bool) throws {
+        var image = Array(nvram[0x1800..<0x2000])
+        func word(_ offset: Int) -> Int { Int(image[offset]) << 8 | Int(image[offset + 1]) }
+        guard word(0) == 0x1275, image[2] == 5 else {
+            throw EmulationError.configuration("Verbose boot requires initialized Open Firmware NVRAM; boot once with Verbose Boot set to Default")
+        }
+        var strings: [[UInt8]] = []
+        for index in 0..<10 {
+            let start = word(52 + index * 4) - 0x1800
+            let count = word(54 + index * 4)
+            guard count == 0 || (start >= 92 && start <= image.count && count <= image.count - start) else {
+                throw EmulationError.configuration("Invalid Open Firmware NVRAM string")
+            }
+            strings.append(count == 0 ? [] : Array(image[start..<start + count]))
+        }
+        let command = String(decoding: strings[9], as: UTF8.self)
+        let index = command.split(whereSeparator: { $0.isWhitespace }).contains("bootr") ? 9 : 1
+        let original = String(decoding: strings[index], as: UTF8.self)
+        var words = original.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        words.removeAll { $0 == "-v" }
+        if enabled { words.append("-v") }
+        strings[index] = Array(words.joined(separator: " ").utf8)
+        guard strings.reduce(0, { $0 + $1.count }) <= image.count - 92 else {
+            throw EmulationError.configuration("Not enough Open Firmware NVRAM space for verbose boot")
+        }
+        func putWord(_ offset: Int, _ value: Int) {
+            image[offset] = UInt8(truncatingIfNeeded: value >> 8)
+            image[offset + 1] = UInt8(truncatingIfNeeded: value)
+        }
+        image.replaceSubrange(92..<image.count, with: repeatElement(UInt8(0), count: image.count - 92))
+        var top = image.count
+        for (index, bytes) in strings.enumerated() {
+            top -= bytes.count
+            image.replaceSubrange(top..<top + bytes.count, with: bytes)
+            putWord(52 + index * 4, 0x1800 + top)
+            putWord(54 + index * 4, bytes.count)
+        }
+        putWord(8, 0x1800 + top)
+        putWord(4, 0)
+        let sum = stride(from: 0, to: image.count, by: 2).reduce(0) { $0 + word($1) }
+        putWord(4, 0xFFFF - sum % 0xFFFF)
+        nvram.replaceSubrange(0x1800..<0x2000, with: image)
+
+    }
     /// Sound cell and codec at +0x14000; its output stream is DBDMA channel 8.
     public let sound = SoundCodec()
     public let scc = SCC85C30()

@@ -218,6 +218,58 @@ final class MetalScanoutTests: XCTestCase {
 
     
 
+    func testPaced60HzScanoutCost() throws {
+        guard ProcessInfo.processInfo.environment["BEIGEBOX_PACED_BENCHMARK"] == "1" else {
+            throw XCTSkip("Opt-in release 60 Hz scanout benchmark; not guest animation FPS")
+        }
+        #if DEBUG
+        throw XCTSkip("Timing requires a release build")
+        #endif
+        video.vram.update(repeating: 0x73, count: ATIRage.vramSize)
+        for (w, h) in [(640, 480), (1280, 960), (1920, 1080)] {
+            set(0x00, UInt32(w / 8 - 1) << 16)
+            set(0x08, UInt32(h - 1) << 16)
+            set(0x14, UInt32(w / 8) << 22)
+            set(0x1C, 0x0200_0600)
+            let state = try XCTUnwrap(video.displayState())
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
+                                                                       width: w, height: h, mipmapped: false)
+            descriptor.usage = .renderTarget
+            descriptor.storageMode = .private
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = try XCTUnwrap(scanout.device.makeTexture(descriptor: descriptor))
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            func frame() throws -> Double {
+                XCTAssertTrue(scanout.capture(state))
+                let command = try XCTUnwrap(scanout.queue.makeCommandBuffer())
+                XCTAssertNotNil(scanout.encodeCaptured(pass: pass, command: command, width: w, height: h))
+                command.commit()
+                command.waitUntilCompleted()
+                XCTAssertEqual(command.status, .completed)
+                return (command.gpuEndTime - command.gpuStartTime) * 1000
+            }
+            for _ in 0..<10 { _ = try frame() }
+            let frames = 180, interval = 1.0 / 60.0
+            var work: [Double] = [], gpu: [Double] = [], missed = 0
+            let cpuStart = clock()
+            let start = ProcessInfo.processInfo.systemUptime
+            for index in 0..<frames {
+                let began = ProcessInfo.processInfo.systemUptime
+                gpu.append(try frame())
+                let finished = ProcessInfo.processInfo.systemUptime
+                work.append((finished - began) * 1000)
+                let deadline = start + Double(index + 1) * interval
+                if finished > deadline { missed += 1 }
+                else { Thread.sleep(forTimeInterval: deadline - finished) }
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let cpuSeconds = Double(clock() - cpuStart) / Double(CLOCKS_PER_SEC)
+            work.sort(); gpu.sort()
+            print("PACED SCANOUT \(w)x\(h): \(Double(frames) / elapsed) frames/s, CPU \(100 * cpuSeconds / elapsed)% of one core, work median \(work[frames / 2]) ms p95 \(work[frames * 95 / 100]) ms, GPU median \(gpu[frames / 2]) ms, missed deadlines \(missed)/\(frames); offscreen, no guest execution or window presentation")
+        }
+    }
+
     /// A CRTC that is off has no state to draw: the window, the screenshot and the tests all
     /// stop at the same place rather than showing a stale picture.
     func testDisabledCRTCHasNothingToDraw() throws {

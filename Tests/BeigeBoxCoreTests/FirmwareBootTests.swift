@@ -48,6 +48,50 @@ final class FirmwareBootTests: XCTestCase {
         XCTAssertEqual(heathrow.nvram, original)
     }
 
+    func testLocalROMStartupRAMTestSwitch() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["BEIGEBOX_RAM_TEST_ROM"] else {
+            throw XCTSkip("Requires local Beige G3 v3 ROM")
+        }
+        let rom = Array(try Data(contentsOf: URL(fileURLWithPath: path)))
+        // The v3 ROM reads the big-endian test mask at NVRAM 0x1040, then
+        // branches around the diagnostic suite when it is zero.
+        guard rom.count == MemoryBus.romSize,
+              Array(rom[0x305E54..<0x305E58]) == [0x38, 0x60, 0x10, 0x40] else {
+            throw XCTSkip("Startup decision addresses require the Beige G3 v3 ROM")
+        }
+        let machine = try Machine(rom: rom, ramSize: 64 << 20)
+        if let path = env["BEIGEBOX_RAM_TEST_NVRAM"] {
+            machine.heathrow.restoreNVRAM(Array(try Data(contentsOf: URL(fileURLWithPath: path))))
+        }
+        var reachedDecision = false
+        for _ in 0..<200_000_000 {
+            if machine.cpu.pc == 0xFFF0_5E60 { reachedDecision = true; break }
+            try machine.run(1)
+        }
+        XCTAssertTrue(reachedDecision, String(format: "Cold boot must reach the ROM's diagnostic decision; stopped at %08X", machine.cpu.pc))
+        guard reachedDecision else { return }
+        XCTAssertEqual(machine.cpu.gpr[3], 0, "This startup configuration already disables the RAM diagnostic suite")
+        try machine.run(2)
+        XCTAssertEqual(machine.cpu.pc, 0xFFF0_5E68, "Zero mask takes the skip path")
+        for _ in 0..<100 {
+            if machine.cpu.pc == 0xFFF0_5EB0 { break }
+            try machine.run(1)
+        }
+        XCTAssertEqual(machine.cpu.pc, 0xFFF0_5EB0, "Skip path bypasses the diagnostic calls")
+        XCTAssertEqual(Array(machine.heathrow.nvram[0x1118..<0x111C]), [0, 0, 0, 0])
+
+        machine.heathrow.nvram[0x1043] = 9
+        machine.cpu.pc = 0xFFF0_5E54
+        for _ in 0..<100 {
+            if machine.cpu.pc == 0xFFF0_5E60 { break }
+            try machine.run(1)
+        }
+        XCTAssertEqual(machine.cpu.gpr[3], 9)
+        try machine.run(2)
+        XCTAssertEqual(machine.cpu.pc, 0xFFF0_5E78, "Nonzero mask selects diagnostics instead")
+    }
+
     func testFirmwareDefaultsMatchROM() throws {
         guard let romPath = ProcessInfo.processInfo.environment["BEIGEBOX_BOOT_ROM"] else {
             throw XCTSkip("Requires local Beige G3 v3 ROM")

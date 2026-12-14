@@ -286,6 +286,16 @@ final class JITEngine {
     }
 
     func run(_ cpu: PowerPC750, host: UnsafeMutablePointer<UInt8>, pc: UInt32, limit: Int) -> Int {
+        // Use the counted entry to stop before a host call, including in blocks cached
+        // before the callback was installed or moved. The interpreter performs the call.
+        var limit = limit
+        if cpu.hostCall != nil {
+            let distance = cpu.hostCallAddress &- pc
+            if distance & 3 == 0 {
+                guard distance != 0 else { return 0 }
+                limit = min(limit, Int(distance / 4))
+            }
+        }
         // What `step` checks before every instruction, checked once for the block.
         let msr = cpu.msr
         if msr & PowerPC750.msrEE != 0 {

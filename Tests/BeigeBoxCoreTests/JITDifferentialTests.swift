@@ -126,6 +126,61 @@ final class JITDifferentialTests: XCTestCase {
         machine.compilesBlocks = compiled
         return machine
     }
+    func testMemoryWidthsWithNonIdentityTranslationAndSlices() throws {
+        for op: UInt32 in [32, 33, 34, 35, 40, 41, 42, 43, 36, 37, 38, 39, 44, 45] {
+            let code = [d(14, 20, 20, 1), d(op, 4, 1, 0), d(14, 21, 21, 1), UInt32(0x4800_0000)]
+            let interpreted = try machine(code, seed: 42, translated: false, compiled: false)
+            let compiled = try machine(code, seed: 42, translated: false, compiled: true)
+            guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+            for address: UInt32 in [0x40000, 0x40001, 0x40FFE, 0x40FFF] {
+                for count in [1, 2, 4, 2, 4] {
+                    for machine in [interpreted, compiled] {
+                        machine.cpu.dbat = [0x1000_001E, 0x0000_0002] + [UInt32](repeating: 0, count: 6)
+                        machine.cpu.msr = PowerPC750.msrDR
+                        machine.cpu.gpr[1] = 0x1000_0000 + address
+                        machine.cpu.gpr[4] = 0xA1B2_C3D4
+                        machine.cpu.pc = Self.programAt
+                        try machine.bus.write(address, value: 0x89AB_CDEF)
+                        machine.bus.forgetWrittenPages()
+                    }
+                    let before = compiled.cpu.jitCounts.instructions
+                    try interpreted.run(count)
+                    try compiled.run(count)
+                    XCTAssertEqual(differences(interpreted, compiled), [], "opcode \(op), address \(hex(address)), slice \(count)")
+                    XCTAssertEqual(compiled.bus.writeGeneration, interpreted.bus.writeGeneration)
+                    XCTAssertEqual(compiled.bus.writtenPages, interpreted.bus.writtenPages)
+                    XCTAssertEqual(compiled.cpu.jitCounts.instructions, before + UInt64(count))
+                }
+            }
+        }
+    }
+
+    func testMemoryWidthsRespectTranslatedProtectionAndMissingPages() throws {
+        for op: UInt32 in [32, 34, 40, 42, 36, 38, 44] {
+            for protection: UInt32 in [0, 1, 2] {
+                for address: UInt32 in [0x1000_1000, 0x1001_FFFF, 0x1002_0000] {
+                    let code = [d(14, 20, 20, 1), d(op, 4, 1, 0), d(14, 21, 21, 1)]
+                    let interpreted = try machine(code, seed: 42, translated: false, compiled: false)
+                    let compiled = try machine(code, seed: 42, translated: false, compiled: true)
+                    guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+                    for machine in [interpreted, compiled] {
+                        machine.cpu.dbat = [0x1000_0002, 0x0004_0000 | protection] + [UInt32](repeating: 0, count: 6)
+                        machine.cpu.msr = PowerPC750.msrDR
+                        machine.cpu.gpr[1] = address
+                        machine.cpu.gpr[4] = 0xA1B2_C3D4
+                        machine.bus.forgetWrittenPages()
+                        try machine.run(2)
+                    }
+                    XCTAssertEqual(differences(interpreted, compiled), [], "opcode \(op), protection \(protection), address \(hex(address))")
+                    XCTAssertEqual(compiled.bus.writeGeneration, interpreted.bus.writeGeneration)
+                    XCTAssertEqual(compiled.bus.writtenPages, interpreted.bus.writtenPages)
+                    XCTAssertEqual(compiled.cpu.exceptionCounts, interpreted.cpu.exceptionCounts)
+                }
+            }
+        }
+    }
+
+
 
     func testByteReversedMemoryCompilesAcrossAliasesAndSlices() throws {
         for translated in [false, true] {

@@ -127,6 +127,103 @@ final class JITDifferentialTests: XCTestCase {
         return machine
     }
 
+    func testHostCallsBoundCachedBlocksAtEveryInstruction() throws {
+        let code = [UInt32](repeating: d(14, 5, 5, 1), count: 16) + [0x4800_0000]
+        for translated in [false, true] {
+            let interpreted = try machine(code, seed: 42, translated: translated, compiled: false)
+            let compiled = try machine(code, seed: 42, translated: translated, compiled: true)
+            guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+            // Cache both fused and counted entries before installing any callback.
+            for count in [16, 1] {
+                for machine in [interpreted, compiled] {
+                    machine.cpu.pc = Self.programAt
+                    try machine.run(count)
+                }
+            }
+            for offset in 0...16 {
+                for budget in [1, 7, 16, 17, 33, 65] {
+                    var calls = [0, 0]
+                    var observations = [[UInt64](), [UInt64]()]
+                    let before = compiled.cpu.jitCounts.instructions
+                    for (index, machine) in [interpreted, compiled].enumerated() {
+                        machine.cpu.pc = Self.programAt
+                        machine.cpu.lr = Self.programAt + 64
+                        machine.cpu.hostCallAddress = Self.programAt + UInt32(offset * 4)
+                        machine.cpu.hostCall = { cpu in
+                            calls[index] += 1
+                            observations[index] += [UInt64(cpu.pc), UInt64(cpu.gpr[5]), cpu.elapsedCycles,
+                                                    cpu.timeBase, cpu.attemptedSteps, cpu.retired]
+                            cpu.gpr[6] &+= 7
+                        }
+                        try machine.run(budget)
+                        machine.cpu.hostCall = nil
+                    }
+                    XCTAssertEqual(calls[0], max(0, offset == 16 ? budget - offset : (budget > offset ? 1 : 0)))
+                    XCTAssertEqual(calls[0], calls[1])
+                    XCTAssertEqual(observations[0], observations[1])
+                    XCTAssertEqual(differences(interpreted, compiled), [],
+                                   "offset \(offset), budget \(budget), translated \(translated)")
+                    if offset > 0 { XCTAssertGreaterThan(compiled.cpu.jitCounts.instructions, before) }
+                }
+            }
+            // An unaligned callback cannot split aligned guest instructions.
+            for machine in [interpreted, compiled] {
+                machine.cpu.pc = Self.programAt
+                machine.cpu.hostCallAddress = Self.programAt + 1
+                machine.cpu.hostCall = { _ in XCTFail("unaligned callback reached") }
+                try machine.run(17)
+                machine.cpu.hostCall = nil
+                machine.cpu.pc = Self.programAt
+                try machine.run(17)
+            }
+            XCTAssertEqual(differences(interpreted, compiled), [])
+        }
+    }
+
+    func testHostCallbackCanMoveAndRemoveItselfWithinOneRun() throws {
+        let code = [UInt32](repeating: d(14, 5, 5, 1), count: 16) + [0x4800_0000]
+        let interpreted = try machine(code, seed: 42, translated: true, compiled: false)
+        let compiled = try machine(code, seed: 42, translated: true, compiled: true)
+        guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+        var calls = [0, 0]
+        for (index, machine) in [interpreted, compiled].enumerated() {
+            machine.cpu.hostCallAddress = Self.programAt + 8
+            machine.cpu.hostCall = { cpu in
+                calls[index] += 1
+                if calls[index] == 1 {
+                    cpu.hostCallAddress = Self.programAt + 28
+                    cpu.lr = Self.programAt + 12
+                } else {
+                    cpu.hostCall = nil
+                    cpu.lr = Self.programAt + 32
+                }
+            }
+            try machine.run(65)
+        }
+        XCTAssertEqual(calls, [2, 2])
+        XCTAssertEqual(differences(interpreted, compiled), [])
+        XCTAssertGreaterThan(compiled.cpu.jitCounts.instructions, 0)
+    }
+
+    func testHostCallbackAtUnmappedAddressDoesNotFetchCode() throws {
+        let code = [d(14, 5, 5, 1), 0x4800_0000]
+        let interpreted = try machine(code, seed: 42, translated: true, compiled: false)
+        let compiled = try machine(code, seed: 42, translated: true, compiled: true)
+        guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+        var calls = [0, 0]
+        for (index, machine) in [interpreted, compiled].enumerated() {
+            machine.cpu.pc = 0x7000_0000
+            machine.cpu.hostCallAddress = machine.cpu.pc
+            machine.cpu.lr = Self.programAt
+            machine.cpu.hostCall = { cpu in calls[index] += 1; cpu.gpr[6] &+= 1 }
+            try machine.run(8)
+        }
+        XCTAssertEqual(calls, [1, 1])
+        XCTAssertEqual(differences(interpreted, compiled), [])
+        XCTAssertEqual(compiled.cpu.exceptionCounts, interpreted.cpu.exceptionCounts)
+        XCTAssertGreaterThan(compiled.cpu.jitCounts.instructions, 0)
+    }
+
     /// Everything of the two machines that must agree, as the names of what does not.
     private func differences(_ a: Machine, _ b: Machine) -> [String] {
         var found: [String] = []

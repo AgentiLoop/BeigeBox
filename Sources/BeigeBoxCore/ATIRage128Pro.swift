@@ -37,6 +37,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         memoryBase = 0; registerBase = 0; ioBase = 0; command = 0x80
         config = [UInt8](repeating: 0, count: 256)
         registers = [UInt32](repeating: 0, count: 0x800)
+        pll = [UInt32](repeating: 0, count: 10)
         registers[0x50 / 4] = 0x0400_0000
         registers[0xF8 / 4] = UInt32(Self.vramSize)
         palette = [UInt8](repeating: 0, count: 768)
@@ -665,6 +666,36 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         if !triangles.isEmpty { drawCount &+= 1 }
     }
 
+    private var pll = [UInt32](repeating: 0, count: 10)
+
+    // Primary pixel-clock programming subset; encodings from X.Org r128_reg.h.
+    // There is no oscillator, lock delay or raster clock in this register model.
+    private func pllIndex() throws -> Int {
+        let index = Int(reg(0x08) & 0x3F)
+        guard (2...9).contains(index) else { throw unsupported(0x0C) }
+        return index
+    }
+
+    private func writePLL(_ offset: Int, width: Int, value: UInt32) throws {
+        let index = try pllIndex()
+        guard reg(0x08) & 0x80 != 0 else { return }
+        let word = merge(pll[index], offset: offset & 3, width: width, value: value)
+        let mask: UInt32
+        switch index {
+        case 2: mask = 0x0003_0003 // Reset, sleep, atomic and VGA atomic enable.
+        case 3: mask = 0x0000_83FF // Reference divider and atomic-update request.
+        case 4...7: mask = 0x0007_07FF // Feedback and post divider.
+        case 8: mask = 0x0000_0303 // VCLK source and ECP divider.
+        default: mask = 0 // Only disabled HTOTAL adjustment is implemented.
+        }
+        guard word & ~mask == 0 else { throw unsupported(0x0C) }
+        if (4...7).contains(index), word >> 16 & 7 == 5 { throw unsupported(0x0C) }
+        if index == 8, word & 3 != 0, word & 3 != 3 { throw unsupported(0x0C) }
+        // Updates complete synchronously, following the model's register writes.
+        // A cleared request is not a claim of physical PLL lock or timed scanout.
+        pll[index] = index == 3 ? word & ~0x8000 : word
+    }
+
     private func registerWord(_ offset: Int) throws -> UInt32 {
         if Self.renderRegisters.contains(offset) || offset == 0x0704 { return reg(offset) }
         if offset == 0x07B8 { return 192 | (pm4Packet.isEmpty ? 0 : 1 << 16) }
@@ -672,6 +703,8 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         if offset == 0x1740 { return 64 } // All accepted commands complete synchronously.
         if (0xF00..<0x1000).contains(offset) { return configWord(UInt32(offset - 0xF00)) }
         switch offset {
+        case 0x08: return reg(offset)
+        case 0x0C: return pll[try pllIndex()]
         case 0x00, 0x10, 0x14, 0x18, 0x1C, 0x50, 0x54, 0x58, 0xE0, 0xF8,
              0x200, 0x204, 0x208, 0x20C, 0x224, 0x228, 0x22C:
             return registers[offset / 4]
@@ -705,6 +738,10 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
 
     private func writeRegister(_ offset: Int, width: Int, value: UInt32, indirect: Bool = false) throws {
         let base = offset & ~3
+        if base == 0x0C {
+            try writePLL(offset, width: width, value: value)
+            return
+        }
         if Self.engineRegisters.contains(base) {
             guard width == 4 else { throw unsupported(offset) }
             try engineWrite(base, value.byteSwapped)
@@ -744,6 +781,9 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         let word = merge(try registerWord(base), offset: offset & 3, width: width, value: value)
         switch base {
         case 0x00: registers[0] = word & 0x87FF_FFFC
+        case 0x08:
+            guard word & ~0x3BF == 0 else { throw unsupported(base) }
+            put(base, word)
         case 0xB0: paletteWrite = Int(word & 255); paletteRead = Int(word >> 16 & 255)
         case 0xE0:
             // Register byte swapping and VGA decode are not implemented yet.

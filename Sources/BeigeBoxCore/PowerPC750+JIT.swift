@@ -664,11 +664,122 @@ final class JITEngine {
                     setField(&a, 0, signed: true)
                 }
                 return true
-            case 266 where i & 1 == 0: // add
+            case 8, 10, 40, 104, 136, 138, 200, 202, 232, 234, 266,
+                 520, 522, 552, 616, 648, 650, 712, 714, 744, 746, 778:
+                // The subtract family is ~a + b + carry, just as in the interpreter.
+                let kind = xo & 511
+                let subtract = [8, 40, 104, 136, 200, 232].contains(kind)
+                let carryIn = [136, 138, 200, 202, 232, 234].contains(kind)
+                let carryOut = ![40, 104, 266].contains(kind)
+                let overflow = xo & 512 != 0
+                a.ldr(8, 19, ra * 4)
+                if subtract { a.movImm(10, .max); a.eorReg(8, 8, 10) }
+                if [104, 200, 202].contains(kind) { a.movImm(9, 0) }
+                else if kind == 232 || kind == 234 { a.movImm(9, .max) }
+                else { a.ldr(9, 19, rb * 4) }
+                if carryIn {
+                    a.ldr(10, 19, Self.xerOffset)
+                    a.lsrImm(10, 10, 29)
+                    a.movImm(11, 1)
+                    a.andReg(10, 10, 11)
+                    a.cmpImm(10, 1) // host carry = guest XER[CA]
+                } else if subtract { a.cmpImm(31, 0) } // carry in = 1
+                if carryIn || subtract { a.emit(0x3A09_0108) } // adcs w8, w8, w9
+                else { a.emit(0x2B09_0108) } // adds w8, w8, w9
+                if carryOut || overflow {
+                    a.ldr(12, 19, Self.xerOffset)
+                    var cleared: UInt32 = 0
+                    if carryOut {
+                        cleared |= PowerPC750.carry
+                        a.movImm(10, PowerPC750.carry)
+                        a.csel(10, 10, 31, 2) // cs
+                    }
+                    if overflow {
+                        cleared |= PowerPC750.overflow
+                        a.movImm(11, PowerPC750.overflow | PowerPC750.summaryOverflow)
+                        a.csel(11, 11, 31, 6) // vs; SO stays sticky
+                    }
+                    a.movImm(13, ~cleared)
+                    a.andReg(12, 12, 13)
+                    if carryOut { a.orrReg(12, 12, 10) }
+                    if overflow { a.orrReg(12, 12, 11) }
+                    a.str(12, 19, Self.xerOffset)
+                }
+                a.str(8, 19, d * 4)
+                if i & 1 != 0 { a.cmpImm(8, 0); setField(&a, 0, signed: true) }
+                return true
+            case 235, 459, 11, 75: // mullw, divwu, mulhwu, mulhw (including Rc)
                 a.ldr(8, 19, ra * 4)
                 a.ldr(9, 19, rb * 4)
-                a.addReg(8, 8, 9)
+                switch xo {
+                case 235: a.emit(0x1B09_7D08) // mul w8, w8, w9
+                case 459: a.emit(0x1AC9_0908) // udiv w8, w8, w9; zero divisor produces zero
+                default:
+                    a.emit(xo == 11 ? 0x9BA9_7D08 : 0x9B29_7D08) // umull/smull x8, w8, w9
+                    a.emit(0xD360_FD08) // lsr x8, x8, #32
+                }
                 a.str(8, 19, d * 4)
+                if i & 1 != 0 { a.cmpImm(8, 0); setField(&a, 0, signed: true) }
+                return true
+            case 24, 26, 536, 792, 824, 922, 954:
+                a.ldr(8, 19, d * 4)
+                switch xo {
+                case 26: a.emit(0x5AC0_1108) // clz w8, w8
+                case 922: a.sxth(8, 8)
+                case 954: a.emit(0x1300_1D08) // sxtb w8, w8
+                default:
+                    if xo == 824 { a.movImm(9, UInt32(rb)) }
+                    else {
+                        a.ldr(9, 19, rb * 4)
+                        a.movImm(10, 63)
+                        a.andReg(9, 9, 10)
+                    }
+                    if xo == 24 || xo == 536 {
+                        a.emit(xo == 24 ? 0x1AC9_2108 : 0x1AC9_2508) // lsl/lsr w8, w8, w9
+                        a.cmpImm(9, 32)
+                        a.csel(8, 8, 31, ARM64Assembler.lo)
+                    } else {
+                        // Clamp arithmetic shifts to 31; CA records negative discarded bits.
+                        a.movImm(10, 31)
+                        a.cmpImm(9, 32)
+                        a.csel(10, 9, 10, ARM64Assembler.lo)
+                        a.emit(0x1ACA_290B) // asr w11, w8, w10
+                        a.movImm(12, .max)
+                        a.emit(0x1AC9_218A) // lsl w10, w12, w9
+                        a.eorReg(10, 10, 12)
+                        a.csel(10, 10, 12, ARM64Assembler.lo)
+                        a.andReg(10, 8, 10)
+                        a.cmpImm(10, 0)
+                        a.lsrImm(8, 8, 31)
+                        a.lslImm(8, 8, 29)
+                        a.csel(8, 31, 8, ARM64Assembler.eq)
+                        a.ldr(12, 19, Self.xerOffset)
+                        a.movImm(10, ~PowerPC750.carry)
+                        a.andReg(12, 12, 10)
+                        a.orrReg(12, 12, 8)
+                        a.str(12, 19, Self.xerOffset)
+                        a.movReg(8, 11)
+                    }
+                }
+                a.str(8, 19, ra * 4)
+                if i & 1 != 0 { a.cmpImm(8, 0); setField(&a, 0, signed: true) }
+                return true
+            case 19: // mfcr
+                a.ldr(8, 19, Self.crOffset)
+                a.str(8, 19, d * 4)
+                return true
+            case 144: // mtcrf
+                var mask: UInt32 = 0
+                for field in 0..<8 where (i >> 12) & (UInt32(0x80) >> field) != 0 {
+                    mask |= UInt32(15) << (28 - field * 4)
+                }
+                a.ldr(8, 19, d * 4)
+                a.movImm(9, mask)
+                a.andReg(8, 8, 9)
+                a.ldr(10, 19, Self.crOffset)
+                a.bicReg(10, 10, 9)
+                a.orrReg(8, 8, 10)
+                a.str(8, 19, Self.crOffset)
                 return true
             case 0, 32: // cmp, cmpl
                 a.ldr(8, 19, ra * 4)

@@ -263,7 +263,7 @@ struct BeigeBoxCommand {
             machine.heathrow.restoreNVRAM(Array(kept))
             print("NVRAM: \(kept.count == 8192 ? "restored from" : "wrong size, ignored") \(nvramPath)")
         }
-        let keepNVRAM = {
+        let keepNVRAM: @Sendable (Machine) -> Void = { machine in
             guard let nvramPath else { return }
             try? Data(machine.heathrow.nvram).write(to: URL(fileURLWithPath: nvramPath))
         }
@@ -620,7 +620,7 @@ struct BeigeBoxCommand {
                                     drawn = m.displayDrawCount
                                     shared.publish(m.displayState(), drew: true)
                                     log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far")
-                                    keepNVRAM()
+                                    keepNVRAM(m)
                                     continue
                                 }
                                 let to = m.cpu.elapsedCycles
@@ -750,7 +750,7 @@ struct BeigeBoxCommand {
                     }
                     if m.poweredOff {
                         log("SHUTDOWN: guest switched the machine off (CUDA power-down command) after \(m.cpu.retired / 1_000_000)M instructions; quitting")
-                        keepNVRAM()
+                        keepNVRAM(m)
                         shared.poweredOff = true
                         break
                     }
@@ -802,7 +802,7 @@ struct BeigeBoxCommand {
                     try? Data(bytes: m.bus.ramPointer, count: m.bus.ramSize).write(to: URL(fileURLWithPath: path))
                     log("Wrote \(m.bus.ramSize) bytes of guest RAM to \(path)\n\(m.diagnostics())")
                 }
-                keepNVRAM()
+                keepNVRAM(m)
                 shared.finished = true
                 if done >= budget {
                     let hostSeconds = max(0.001, ProcessInfo.processInfo.systemUptime - pacingFrom)
@@ -943,7 +943,7 @@ struct BeigeBoxCommand {
             }
         }
         let dumpDiag = {
-            keepNVRAM()
+            keepNVRAM(machine)
             flushATILog()
             // BEIGEBOX_SERIAL=PATH: everything the guest sent to the serial ports (the last
             // 64 KiB), which is where Open Firmware and a kernel without a display print.

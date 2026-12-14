@@ -180,13 +180,13 @@ final class JITDifferentialTests: XCTestCase {
     func testNativeIntegerEdgesNeverCallTheInterpreterHelper() throws {
         #if arch(arm64)
         var instructions: [UInt32] = []
-        let arithmetic: [UInt32] = [8, 10, 40, 104, 136, 138, 200, 202, 232, 234, 266]
-        for destination: UInt32 in [4, 5, 6] { // distinct, aliases left, aliases right
+        let arithmetic: [UInt32] = [8, 10, 40, 104, 136, 138, 200, 202, 232, 234, 266, 235, 459, 491]
+        for destination: UInt32 in [0, 4, 5, 6] { // distinct, r0, aliases left, aliases right
             for rc: UInt32 in [0, 1] {
                 for xo in arithmetic {
                     instructions += [x(destination, 5, 6, xo, rc: rc), x(destination, 5, 6, xo | 512, rc: rc)]
                 }
-                for xo: UInt32 in [235, 459, 11, 75] { instructions.append(x(destination, 5, 6, xo, rc: rc)) }
+                for xo: UInt32 in [11, 75] { instructions.append(x(destination, 5, 6, xo, rc: rc)) }
                 for xo: UInt32 in [24, 26, 536, 792, 922, 954] { instructions.append(x(5, destination, 6, xo, rc: rc)) }
                 for shift: UInt32 in [0, 1, 15, 31] { instructions.append(x(5, destination, shift, 824, rc: rc)) }
                 for op: UInt32 in [20, 21, 23] {
@@ -197,9 +197,13 @@ final class JITDifferentialTests: XCTestCase {
             }
             for immediate in [0, 1, 0x7FFF, 0x8000, 0xFFFF] {
                 instructions += [d(7, destination, 5, immediate), d(28, 5, destination, immediate), d(29, 5, destination, immediate)]
+                for op: UInt32 in [8, 12, 13] {
+                    instructions += [d(op, destination, 5, immediate), d(op, destination, 0, immediate)]
+                }
             }
-            instructions.append(x(destination, 0, 0, 19))
+            instructions += [x(destination, 0, 0, 19), spr(339, destination, 1), spr(467, destination, 1)]
         }
+        for field: UInt32 in 0..<8 { instructions.append(x(field << 2, 0, 0, 512)) }
         for mask: UInt32 in [0, 1, 0x55, 0x80, 0xAA, 0xFF] {
             instructions.append(31 << 26 | 5 << 21 | mask << 12 | 144 << 1)
         }
@@ -216,11 +220,12 @@ final class JITDifferentialTests: XCTestCase {
         }
         UnsafeMutableRawPointer(compiled.cpu.state + JITEngine.helperSlot)
             .storeBytes(of: unsafeBitCast(fallback, to: UInt.self), toByteOffset: 16, as: UInt.self)
-        let edges: [UInt32] = [0, 1, 31, 32, 63, 64, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF]
+        let edges: [UInt32] = [0, 1, 31, 32, 63, 64, 0x7FFF, 0x8000, 46340, 46341,
+                               0x7FFF_FFFF, 0x8000_0000, 0xFFFF_8000, 0xFFFF_FFFF]
         for instruction in instructions {
             for left in edges {
                 for right in edges {
-                    for flags: UInt32 in [0, 0x2000_0000, 0xC000_007F, 0xE000_007F] {
+                    for flags: UInt32 in stride(from: 0, through: 7, by: 1).map({ $0 << 29 | 0x7F }) {
                         for machine in [interpreted, compiled] {
                             try machine.bus.write(Self.programAt, value: instruction)
                             for r in 0..<32 { machine.cpu.gpr[r] = UInt32(r) }

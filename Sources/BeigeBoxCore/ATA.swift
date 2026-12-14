@@ -293,8 +293,9 @@ public final class ATAChannel {
             let end = pendingRead == nil ? buffer.count : readBlockEnd
             if width == 4, bufferIndex + 4 <= min(buffer.count, end) {
                 let index = bufferIndex
-                let value = UInt32(buffer[index]) << 24 | UInt32(buffer[index + 1]) << 16
-                    | UInt32(buffer[index + 2]) << 8 | UInt32(buffer[index + 3])
+                let value = buffer.withUnsafeBytes {
+                    UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: index, as: UInt32.self))
+                }
                 bufferIndex += 4
                 if bufferIndex == end { bufferDrained() }
                 return value
@@ -323,6 +324,12 @@ public final class ATAChannel {
         let byte = UInt8(truncatingIfNeeded: value)
         switch register {
         case 0:
+            if width == 4, !packetPhase, pendingWrite != nil,
+               status[selected] & 0x08 != 0, buffer.count % 512 < 508 {
+                var bytes = value.bigEndian
+                withUnsafeBytes(of: &bytes) { buffer.append(contentsOf: $0) }
+                return
+            }
             for k in (0..<(width == 4 ? 2 : 1)).reversed() {
                 writeDataWord(UInt16(truncatingIfNeeded: value >> UInt32(16 * k)).byteSwapped)
             }
@@ -440,7 +447,10 @@ public final class ATAChannel {
 
     func readDataWord() -> UInt16 {
         guard bufferIndex + 1 < buffer.count else { return 0 }
-        let word = UInt16(buffer[bufferIndex]) | UInt16(buffer[bufferIndex + 1]) << 8
+        let index = bufferIndex
+        let word = buffer.withUnsafeBytes {
+            UInt16(littleEndian: $0.loadUnaligned(fromByteOffset: index, as: UInt16.self))
+        }
         bufferIndex += 2
         if bufferIndex >= (pendingRead == nil ? buffer.count : readBlockEnd) { bufferDrained() }
         return word
@@ -450,7 +460,7 @@ public final class ATAChannel {
         guard status[selected] & 0x08 != 0 else { return }
         buffer.append(UInt8(word & 0xFF)); buffer.append(UInt8(word >> 8))
         if packetPhase && buffer.count >= 12 { packetPhase = false; packet(Array(buffer.prefix(12))); return }
-        if let pending = pendingWrite, buffer.count % 512 == 0, let d = device {
+        if buffer.count % 512 == 0, let pending = pendingWrite, let d = device {
             guard pending.lba < d.sectorCount else { pendingWrite = nil; buffer = []; fail(0x10); return }
             pendingWrite = pending.sectors > 1 ? (pending.lba + 1, pending.sectors - 1) : nil
             setLBA(pending.lba)

@@ -565,6 +565,9 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             item("ROM…", #selector(chooseROM)),
             submenu("Memory", LaunchSettings.memorySizes.map { item("\($0) MB", #selector(setMemory(_:)), tag: $0) }),
             speedMenu(),
+            submenu("Turbo (Next Start)", LaunchSettings.turboModes.map {
+                item("\($0.1) (\($0.0))", #selector(setTurbo(_:)), tag: $0.0)
+            }),
             item("JIT Compiler (PowerPC → ARM64)", #selector(toggleJIT)),
             item("Host Routines", #selector(toggleHostRoutines)),
             submenu("Network", networkItems()),
@@ -653,6 +656,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         case #selector(reset): return !starting && !idle && !shared.poweredOff
         case #selector(start): return !starting && !changingCD
         case #selector(setMemory(_:)): check(menuItem.tag == settings.ramMiB)
+        case #selector(setTurbo(_:)): check(menuItem.tag == settings.turboLevel)
         case #selector(setSpeed(_:)): check(value == settings.cpuSpeed)
         case #selector(setGraphics(_:)): check(value == settings.graphics)
         case #selector(setDisplay(_:)): check(value == settings.display)
@@ -834,6 +838,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
                 let options = try LaunchSettings.parse(text)
                 var environment: [String: String] = [:]
                 if !settings.display.isEmpty { environment["BEIGEBOX_DISPLAY"] = settings.display }
+                if let turbo = settings.turbo { environment["BEIGEBOX_TURBO"] = String(turbo) }
                 if let serial = settings.serial { environment["BEIGEBOX_SERIAL"] = serial }
                 change { $0 = LaunchSettings(options: options, environment: environment) }
                 return
@@ -867,6 +872,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         change { $0.disk = path; $0.other["--new-disk-mib"] = String(Self.blankDisks[size.indexOfSelectedItem].1) }
     }
 
+    @objc private func setTurbo(_ sender: NSMenuItem) { change { $0.turbo = sender.tag } }
     @objc private func setMemory(_ sender: NSMenuItem) { change { $0.ramMiB = sender.tag } }
     @objc private func setSpeed(_ sender: NSMenuItem) { change { $0.cpuSpeed = sender.representedObject as? String ?? "1" } }
     @objc private func setGraphics(_ sender: NSMenuItem) { change { $0.graphics = sender.representedObject as? String ?? "mach" } }

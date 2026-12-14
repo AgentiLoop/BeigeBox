@@ -559,7 +559,7 @@ struct BeigeBoxCommand {
                     var pageChanges = 0
                     let writes = m.bus.writeGeneration
                     var page = m.cpu.pc & ~0xFFF
-                    var narrowest = 64
+                    var writtenPages: UInt64 = 0
                     var paths = Set<UInt64>()
                     var masked = m.cpu.msr & 0x8000 == 0
                     do {
@@ -606,7 +606,7 @@ struct BeigeBoxCommand {
                                     pictureDue = false
                                 }
                             }
-                            narrowest = min(narrowest, m.bus.writtenPages.nonzeroBitCount)
+                            writtenPages |= m.bus.writtenPages
                             paths.insert(m.path)
                             if m.cpu.msr & 0x8000 != 0 { masked = false }
                             if m.cpu.pc & ~0xFFF != page { page = m.cpu.pc & ~0xFFF; pageChanges += 1 }
@@ -622,7 +622,7 @@ struct BeigeBoxCommand {
                     }
                     spinning = pageChanges == 0 && m.bus.writeGeneration == writes
                     interruptsOff = masked
-                    spread = narrowest
+                    spread = writtenPages.nonzeroBitCount
                     repeats = paths.count
                     let diskWorking = diskActive
                         || m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal

@@ -13,7 +13,7 @@ final class OracleReplayTests: XCTestCase {
             let machine = try Machine(rom: rom, ramSize: 64 << 20)
             let cpu = machine.cpu
             cpu.hid0 = 0x4000
-            let states = try String(contentsOfFile: "/tmp/diff/\(tag).q", encoding: .utf8).split(separator: "\n").filter { !$0.hasPrefix("#") }.map { $0.split(separator: " ").map { UInt64($0, radix: 16)! } }
+            let states = try String(contentsOfFile: "/tmp/diff/\(tag).q", encoding: .utf8).split(separator: "\n").filter { !$0.hasPrefix("#") }.map { try $0.split(separator: " ").map { try XCTUnwrap(UInt64($0, radix: 16)) } }
             var out = "", tested = 0
             func h(_ v: UInt32) -> String { String(format: "%08X", v) }
             for k in 0..<(states.count - 1) {

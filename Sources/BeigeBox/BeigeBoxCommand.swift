@@ -1164,7 +1164,7 @@ struct BeigeBoxCommand {
     /// picture (`Tests/BeigeBoxCoreTests/MetalScanoutTests.swift` checks that they agree).
     static func screenshot(_ machine: Machine, _ path: String) {
         guard let state = machine.displayState() else { print("Screenshot: CRTC disabled, nothing written"); return }
-        print("Video: \(machine.displayCard.rawValue) \(state.width)x\(state.height) \(state.depth) bpp")
+        print("Video: \(machine.displayCard.rawValue) \(state.width)x\(state.height) depth code \(state.depth)")
         if scanout == nil, let device = MTLCreateSystemDefaultDevice() {
             let memory = machine.displayMemory
             scanout = try? MetalScanout(device: device, vram: memory.pointer, size: memory.size)

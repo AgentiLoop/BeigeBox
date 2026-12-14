@@ -20,6 +20,38 @@ import BeigeBoxCore
 /// a guest sitting at an idle desktop costs the main thread nothing at all.
 final class GuestFrame: @unchecked Sendable {
     private let lock = NSCondition()
+    struct CDRequest: Sendable {
+        var image: String?
+        var physical: String?
+        var scsi: Bool
+        var channel: Int
+    }
+    private var cdRequest: CDRequest?
+    private var cdResult: (CDRequest, String?)?
+
+    func requestCD(_ request: CDRequest) {
+        lock.lock(); cdRequest = request; inputs &+= 1; lock.signal(); lock.unlock()
+    }
+
+    /// Only the emulation thread opens and changes a disc, between execution slices.
+    func processCD(on machine: Machine) {
+        lock.lock(); let request = cdRequest; cdRequest = nil; lock.unlock()
+        guard let request else { return }
+        var failure: String?
+        do {
+            let media: (any OpticalMedia)?
+            if let path = request.physical { media = try PhysicalOpticalMedia(path: path) }
+            else if let path = request.image { media = try BlockImage(url: URL(fileURLWithPath: path), readOnly: true) }
+            else { media = nil }
+            if request.scsi { try machine.heathrow.mesh.replaceCDMedia(media) }
+            else { try machine.heathrow.ide[request.channel].replaceCDMedia(media) }
+        } catch { failure = String(describing: error) }
+        lock.lock(); cdResult = (request, failure); lock.unlock()
+    }
+
+    func takeCDResult() -> (CDRequest, String?)? {
+        lock.lock(); defer { cdResult = nil; lock.unlock() }; return cdResult
+    }
     private var state: DisplayState?
     private var statusText = "starting"
     var status: String {
@@ -113,7 +145,8 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     var input: Cuda?
     /// The options this run started with, and the ones the menus and toolbar have chosen
     /// since; the second take effect at Start.
-    private let startedWith: LaunchSettings
+    private var startedWith: LaunchSettings
+    private var changingCD = false
     private var settings: LaunchSettings
     private var toolbarItems: [NSToolbarItem.Identifier: NSToolbarItem] = [:]
     private var statusLabel: NSTextField?
@@ -198,6 +231,18 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
 
     /// Off the drawing path: keep the powered-off window blank and its controls available.
     private func tick() {
+        if let (request, failure) = shared.takeCDResult() {
+            changingCD = false
+            if let failure {
+                let alert = NSAlert()
+                alert.messageText = "Could not change CD/DVD"
+                alert.informativeText = failure
+                alert.runModal()
+            } else {
+                startedWith.cdrom = request.image; startedWith.physicalCD = request.physical
+                change { $0.cdrom = request.image; $0.physicalCD = request.physical }
+            }
+        }
         if shared.poweredOff {
             view?.releaseInput()
             input = nil
@@ -536,7 +581,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
                            submenu("Hard Disk Unit", [item("IDE Master (Unit 0)", #selector(setDiskUnit(_:)), value: "0"),
                                                       item("IDE Slave (Unit 1)", #selector(setDiskUnit(_:)), value: "1")]),
                            .separator()] + cdItems() + [
-                           submenu("CD-ROM Connection", [item("IDE Channel 1 Master", #selector(setCDBus(_:)), value: "1"),
+                           submenu("CD/DVD Connection (Next Start)", [item("IDE Channel 1 Master", #selector(setCDBus(_:)), value: "1"),
                                                          item("IDE Channel 0 Master", #selector(setCDBus(_:)), value: "0"),
                                                          item("SCSI ID 3 (MESH)", #selector(setCDBus(_:)), value: "scsi")])])
         _ = top("Boot", [item(Self.nextStart, nil),
@@ -566,9 +611,10 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
 
     /// The CD-ROM drive's items, for the Drives menu and the drive's toolbar menu.
     private func cdItems() -> [NSMenuItem] {
-        [item("Insert CD-ROM Image…", #selector(chooseCD)),
-         submenu("Use CD-ROM Drive", [], delegate: true),
-         item("Eject CD-ROM", #selector(ejectCD))]
+        [item("CD/DVD Changes Apply Live", nil),
+         item("Insert CD-ROM Image…", #selector(chooseCD)),
+         submenu("Use CD/DVD Drive", [], delegate: true),
+         item("Eject CD/DVD from Guest", #selector(ejectCD))]
     }
 
     private func speedMenu() -> NSMenuItem {
@@ -605,7 +651,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         switch menuItem.action {
         case #selector(togglePause): menuItem.title = shared.paused ? "Resume" : "Pause"; return !starting && !idle && !shared.poweredOff
         case #selector(reset): return !starting && !idle && !shared.poweredOff
-        case #selector(start): return !starting
+        case #selector(start): return !starting && !changingCD
         case #selector(setMemory(_:)): check(menuItem.tag == settings.ramMiB)
         case #selector(setSpeed(_:)): check(value == settings.cpuSpeed)
         case #selector(setGraphics(_:)): check(value == settings.graphics)
@@ -621,7 +667,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             return settings.disk != nil && !(value == "0" && cdOnIDE0)
         case #selector(setCDBus(_:)):
             check(value == (settings.scsiCD == true ? "scsi" : settings.other["--cdrom-channel"] ?? "1"))
-            return settings.physicalCD == nil && !(value == "0" && settings.disk != nil && settings.other["--disk-unit"] != "1")
+            return !changingCD && !(value == "0" && settings.disk != nil && settings.other["--disk-unit"] != "1")
         case #selector(bootDefault): check(settings.other["--boot-device"] == nil && settings.other["--direct-boot"] == nil)
         case #selector(chooseBootDevice): check(settings.other["--boot-device"] != nil)
         case #selector(setDirectBoot(_:)): check(value == (settings.other["--direct-boot"] ?? ""))
@@ -630,9 +676,10 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         case #selector(toggleSurvey): check(settings.survey == true)
         case #selector(removeSerial): return settings.serial != nil
         case #selector(removeNVRAM): return settings.nvram != nil
-        case #selector(useDrive(_:)): check(value == settings.physicalCD)
+        case #selector(chooseCD): return !starting && !changingCD
+        case #selector(useDrive(_:)): check(value == settings.physicalCD); return !starting && !changingCD
         case #selector(removeDisk): return settings.disk != nil
-        case #selector(ejectCD): return settings.cdrom != nil || settings.physicalCD != nil
+        case #selector(ejectCD): return !starting && !changingCD && (settings.cdrom != nil || settings.physicalCD != nil)
         case #selector(scaleWindow(_:)):
             check(window.map { abs($0.contentLayoutRect.width - guestSize.width * CGFloat(menuItem.tag) / 100) < 1 } ?? false)
             return fits(menuItem.tag)
@@ -659,6 +706,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     /// Start BeigeBox again with the chosen options, once this run has stopped and written
     /// back its disk and NVRAM, so that the two never have the same images open.
     @objc private func start() {
+        guard !changingCD else { return }
         if settings.rom == nil { chooseROM() }
         guard settings.rom != nil else { return }
         settings.save()
@@ -703,12 +751,25 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     }
     @objc private func removeDisk() { change { $0.disk = nil; $0.other["--new-disk-mib"] = nil } }
     @objc private func chooseCD() {
-        if let cd = choose("Choose a CD-ROM image, such as an .iso file (read only)") { change { $0.cdrom = cd; $0.physicalCD = nil } }
+        if let cd = choose("Choose a CD-ROM image, such as an .iso file (read only)") { changeCD(image: cd, physical: nil) }
     }
     @objc private func useDrive(_ sender: NSMenuItem) {
-        if let path = sender.representedObject as? String { change { $0.physicalCD = path; $0.cdrom = nil } }
+        if let path = sender.representedObject as? String { changeCD(image: nil, physical: path) }
     }
-    @objc private func ejectCD() { change { $0.cdrom = nil; $0.physicalCD = nil } }
+    @objc private func ejectCD() { changeCD(image: nil, physical: nil) }
+
+    private func changeCD(image: String?, physical: String?) {
+        guard !starting && !changingCD else { return }
+        if idle || shared.finished || shared.poweredOff {
+            change { $0.cdrom = image; $0.physicalCD = physical }
+            return
+        }
+        view?.releaseInput()
+        changingCD = true
+        shared.requestCD(.init(image: image, physical: physical, scsi: startedWith.scsiCD == true,
+                               channel: Int(startedWith.other["--cdrom-channel"] ?? "1") ?? 1))
+        refreshToolbar()
+    }
 
     /// NVRAM holds Open Firmware's settings (boot-device, boot-command, nvramrc) that an
     /// installer writes; the file keeps them from one run to the next (`--nvram`).
@@ -815,7 +876,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     @objc private func setJIT(_ sender: NSMenuItem) { change { $0.jit = sender.representedObject as? String == "on" } }
 
     private var cdOnIDE0: Bool {
-        settings.cdrom != nil && settings.physicalCD == nil && settings.scsiCD != true && settings.other["--cdrom-channel"] == "0"
+        settings.scsiCD != true && settings.other["--cdrom-channel"] == "0"
     }
 
     /// Shared NAT, off, or a bridge onto one of this Mac's interfaces (which needs BPF access).
@@ -994,9 +1055,10 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         toolbarItems[.start]?.title = "Start"
         toolbarItems[.pause]?.title = shared.paused ? "Resume" : "Pause"
         toolbarItems[.reset]?.title = "Reset"
-        toolbarItems[.start]?.isEnabled = !starting
+        toolbarItems[.start]?.isEnabled = !starting && !changingCD
         for id in [NSToolbarItem.Identifier.pause, .reset] { toolbarItems[id]?.isEnabled = !starting && !idle && !shared.poweredOff }
         let notice = starting ? "Starting…"
+            : changingCD ? "Changing CD/DVD…"
             : shared.poweredOff ? "Powered Off"
             : idle ? ""
             : shared.paused ? "Paused"

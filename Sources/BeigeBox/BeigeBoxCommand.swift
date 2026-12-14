@@ -47,9 +47,9 @@ struct BeigeBoxCommand {
               --ram-mib N  zero-filled RAM, default 64 (1...768)
               --trace N    print first N attempted instructions, default 0 (0...10000)
               --cdrom PATH CD image (2048-byte sectors) on IDE channel 1 master (--cdrom-channel N)
-              --scsi-cdrom PATH CD image as a SCSI CD-ROM (ID 3) on the MESH bus
-              --physical-cdrom DEVICE physical data CD/DVD, read-only, at SCSI ID 3
-                           use a path from --list-optical; cannot combine with --scsi-cdrom
+              --scsi-cdrom PATH CD image as a SCSI CD-ROM (ID 3) on the MESH bus; none = empty drive
+              --physical-cdrom DEVICE physical data CD/DVD, read-only, on IDE (--cdrom-channel N)
+                           use a path from --list-optical; cannot combine with CD image options
               --list-optical list inserted data CD/DVD media (standalone; no ROM needed)
               --disk PATH  hard-disk image on IDE channel 0 master (writable)
               --disk-unit 0|1  IDE disk unit: 0 master (default), 1 slave; requires --disk
@@ -157,8 +157,8 @@ struct BeigeBoxCommand {
             options[key] = pairs[index + 1]
             index += 2
         }
-        guard options["--physical-cdrom"] == nil || options["--scsi-cdrom"] == nil else {
-            throw EmulationError.configuration("--physical-cdrom and --scsi-cdrom both use SCSI ID 3; choose one")
+        guard ["--physical-cdrom", "--scsi-cdrom", "--cdrom"].filter({ options[$0] != nil }).count <= 1 else {
+            throw EmulationError.configuration("Choose one CD/DVD source: --physical-cdrom, --scsi-cdrom or --cdrom")
         }
         if let mode = options["--mach64"] {
             guard ["on", "off"].contains(mode) else {
@@ -173,7 +173,7 @@ struct BeigeBoxCommand {
             throw EmulationError.configuration("--graphics requires direct|standard|mach")
         }
         guard let path = options["--rom"] else { throw EmulationError.configuration("--rom PATH is required") }
-        let optical = try options["--physical-cdrom"].map { try PhysicalOpticalMedia(path: $0) }
+        let physicalCD = try options["--physical-cdrom"].map { try PhysicalOpticalMedia(path: $0) }
         func number(_ key: String, default fallback: Int, range: ClosedRange<Int>) throws -> Int {
             guard let text = options[key] else { return fallback }
             guard let value = Int(text), range.contains(value) else {
@@ -186,7 +186,7 @@ struct BeigeBoxCommand {
         guard options["--disk-unit"] == nil || options["--disk"] != nil else {
             throw EmulationError.configuration("--disk-unit requires --disk PATH")
         }
-        guard options["--disk"] == nil || options["--cdrom"] == nil || diskUnit != 0 || cdChannel != 0 else {
+        guard options["--disk"] == nil || options["--scsi-cdrom"] != nil || diskUnit != 0 || cdChannel != 0 else {
             throw EmulationError.configuration("Disk and CD-ROM both use IDE0 master; use --disk-unit 1 or --cdrom-channel 1")
         }
         let steps = try number("--steps", default: 1_000_000, range: 1...100_000_000_000_000)
@@ -254,17 +254,19 @@ struct BeigeBoxCommand {
         } else if options["--new-disk-mib"] != nil {
             throw EmulationError.configuration("--new-disk-mib requires --disk PATH")
         }
-        if let optical {
-            machine.heathrow.mesh.targets[3] = SCSICDROM(media: optical)
-            print("SCSI ID 3: physical data CD/DVD \(optical.path), read-only, \(optical.size / 2048) sectors")
-        }
         if let cd = options["--scsi-cdrom"] {
-            try machine.attachSCSICDROM(image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath))
+            if cd == "none" { machine.heathrow.mesh.targets[3] = SCSICDROM(media: nil) }
+            else { try machine.attachSCSICDROM(image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath)) }
             print("SCSI ID 3: CD-ROM \(cd)")
-        }
-        if let cd = options["--cdrom"] {
+        } else if let cd = options["--cdrom"] {
             try machine.attach(.cdrom, image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath), channel: cdChannel)
             print("IDE\(cdChannel) master: CD-ROM \(cd)")
+        } else {
+            let channel = machine.heathrow.ide[cdChannel]
+            channel.devices[0] = ATADevice(cdrom: physicalCD)
+            channel.write(register: 22, width: 1, value: 4)
+            channel.write(register: 22, width: 1, value: 0)
+            print("IDE\(cdChannel) master: CD/DVD \(physicalCD?.path ?? "empty drive"), read-only")
         }
         // --direct-boot: the firmware's partition boot done by the host, because the ROM's own
         // SCSI path cannot read the medium here (Docs/MacOSXServer12Boot.md).
@@ -442,6 +444,7 @@ struct BeigeBoxCommand {
                     + (turboLevel == 1 ? ", full idle wait, 5-second disk/network boost (BEIGEBOX_TURBO=1)" : "")
                     + ", display: 60 Hz host-time capture deadlines, settled redraws preferred")
                 while done < budget && !shared.stop {
+                    shared.processCD(on: m)
                     // Pause and Reset from the window's Machine menu and toolbar.
                     if shared.paused {
                         shared.rest(upTo: 0.1)

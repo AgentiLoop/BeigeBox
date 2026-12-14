@@ -1,0 +1,22 @@
+{
+  "id": "tiger-legacy-size-check",
+  "title": "Tiger legacy-machine destination check",
+  "source": {
+    "size": 2833416192,
+    "sha256": "070b9e8167e4d41647c050a99bd63c63a73ac14a9f990cd6565b9f312a130a05"
+  },
+  "result": {
+    "size": 2833416192,
+    "sha256": "b18355dfedd74f6b2ca009d2657c5a1ab7f3a0ed057bc57b6fe90178281236e9"
+  },
+  "copy_source_to_offset": 0,
+  "hunks": [
+    {
+      "offset": 291896080,
+      "before_hex": "419e00e8",
+      "after_hex": "419e0054"
+    }
+  ],
+  "status": "User confirmed first partition accepted. Installation completion and hard-disk boot unverified.",
+  "description": "Redirect legacy-machine rejection to partition start plus size check. Retains 8589934592-byte boundary. Does not spoof machine identity."
+}

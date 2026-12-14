@@ -1,0 +1,28 @@
+{
+  "id": "tiger-direct-boot",
+  "title": "Tiger experimental direct-boot media preparation",
+  "source": {
+    "size": 2832531456,
+    "sha256": "300ad600742915eaf7c62a6ce80bbca9cf3b78877f4d08197dadaaffbbace5b8"
+  },
+  "result": {
+    "size": 2833416192,
+    "sha256": "070b9e8167e4d41647c050a99bd63c63a73ac14a9f990cd6565b9f312a130a05"
+  },
+  "copy_source_to_offset": 475136,
+  "payload": "tiger-direct-boot.payload.zlib",
+  "payload_sha256": "93e883c7a5a174d9492544d4b09f72a3cdd09d556bb945666bbcde3386d14aac",
+  "hunks": [
+    {
+      "offset": 0,
+      "payload_offset": 0,
+      "length": 475136
+    },
+    {
+      "offset": 2833006592,
+      "payload_offset": 475136,
+      "length": 409600
+    }
+  ],
+  "status": "Preserved exact media transformation; boots installer GUI. Individual preparation changes are not separately validated."
+}

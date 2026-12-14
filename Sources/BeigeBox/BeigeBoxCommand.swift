@@ -436,7 +436,7 @@ struct BeigeBoxCommand {
                 // Pace guest time, not host CPU usage. Quiet polling executes less work
                 // while devices keep their real-time rate; active work gets the full slice.
                 // BEIGEBOX_TURBO: 0 normal, 1 I/O boost, 2 no idle skipping.
-                // Every mode keeps elapsed guest time bounded by host time.
+                // Active work may burst; idle periods, audio and held input remain paced.
                 let rate = Double(m.cuda.instructionsPerSecond)
                 let frame = m.cuda.instructionsPerSecond / 60
                 let healthEvery = 50_000_000 * Int(m.cpu.timeBaseDivider)
@@ -685,9 +685,16 @@ struct BeigeBoxCommand {
                         audioActiveUntil = ProcessInfo.processInfo.systemUptime + 0.25
                     }
                     let now = ProcessInfo.processInfo.systemUptime
-                    // The CPU time base advances with guest cycles, not CUDA RTC reads.
-                    // Account for every cycle, even during Turbo, disk work and redraws.
-                    let wait = clockPacing.wait(cycles: elapsedGuest, rate: rate, started: started, now: now)
+                    let interacting = m.cuda.inputNeedsPacing || typed || shared.inputCount != inputs
+                    let sounding = now < audioActiveUntil
+                    let wait: Double
+                    if !interacting && !sounding && (turbo || !resting || diskWorking) {
+                        // Restore active-work bursts without carrying a sleep debt into idle.
+                        clockPacing.restart(at: now)
+                        wait = 0
+                    } else {
+                        wait = clockPacing.wait(cycles: elapsedGuest, rate: rate, started: started, now: now)
+                    }
                     if wait > 0 {
                         let deadline = now + wait
                         var host = ProcessInfo.processInfo.systemUptime

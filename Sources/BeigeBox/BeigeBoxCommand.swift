@@ -49,6 +49,7 @@ struct BeigeBoxCommand {
               --cdrom PATH CD image (2048-byte sectors) on IDE channel 1 master (--cdrom-channel N)
               --scsi-cdrom PATH CD image as a SCSI CD-ROM (ID 3) on the MESH bus; none = empty drive
               --physical-cdrom DEVICE physical data CD/DVD, read-only, on IDE (--cdrom-channel N)
+                           --cdrom-channel scsi selects SCSI ID 3 for a physical CD/DVD
                            use a path from --list-optical; cannot combine with CD image options
               --list-optical list inserted data CD/DVD media (standalone; no ROM needed)
               --disk PATH  hard-disk image on IDE channel 0 master (writable)
@@ -182,7 +183,8 @@ struct BeigeBoxCommand {
             return value
         }
         let diskUnit = try number("--disk-unit", default: 0, range: 0...1)
-        let cdChannel = try number("--cdrom-channel", default: 1, range: 0...1)
+        let physicalSCSI = options["--cdrom-channel"] == "scsi" && physicalCD != nil
+        let cdChannel = physicalSCSI ? 1 : try number("--cdrom-channel", default: 1, range: 0...1)
         guard options["--disk-unit"] == nil || options["--disk"] != nil else {
             throw EmulationError.configuration("--disk-unit requires --disk PATH")
         }
@@ -254,7 +256,10 @@ struct BeigeBoxCommand {
         } else if options["--new-disk-mib"] != nil {
             throw EmulationError.configuration("--new-disk-mib requires --disk PATH")
         }
-        if let cd = options["--scsi-cdrom"] {
+        if physicalSCSI, let physicalCD {
+            machine.heathrow.mesh.targets[3] = SCSICDROM(media: physicalCD)
+            print("SCSI ID 3: CD/DVD \(physicalCD.path), read-only")
+        } else if let cd = options["--scsi-cdrom"] {
             if cd == "none" { machine.heathrow.mesh.targets[3] = SCSICDROM(media: nil) }
             else { try machine.attachSCSICDROM(image: URL(fileURLWithPath: (cd as NSString).expandingTildeInPath)) }
             print("SCSI ID 3: CD-ROM \(cd)")

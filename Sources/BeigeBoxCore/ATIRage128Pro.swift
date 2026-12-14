@@ -2,7 +2,7 @@ import Foundation
 
 /// Experimental PCI Rage 128 Pro (PF), separate from the onboard mach64.
 /// Reference: ATI RRG-G04500-C Rev 1.01, chapters 2–3. See Docs/Rage128Pro.md.
-/// Implements CPU-written linear scanout, not a bootable Mac card or an accelerator.
+/// Implements linear scanout and synchronous 2D/3D subsets; not yet a bootable Mac card.
 /// Unsupported register accesses stop explicitly rather than acknowledge lost drawing.
 public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
     public static let deviceID: UInt16 = 0x5046
@@ -19,6 +19,8 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private var registers = [UInt32](repeating: 0, count: 0x800)
     private var palette = [UInt8](repeating: 0, count: 768)
     private var paletteRead = 0, paletteWrite = 0
+    private var pm4Packet: [UInt32] = []
+    private var pm4Length = 0
 
     public init() {
         vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: 16384)
@@ -39,6 +41,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         registers[0xF8 / 4] = UInt32(Self.vramSize)
         palette = [UInt8](repeating: 0, count: 768)
         paletteRead = 0; paletteWrite = 0; drawCount = 0
+        pm4Packet.removeAll(keepingCapacity: true); pm4Length = 0
     }
 
     private func validate(_ address: UInt32, width: Int, limit: UInt32, write: Bool, register: Bool = true) throws {
@@ -150,7 +153,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     }
 
     private func unsupported(_ offset: Int) -> EmulationError {
-        .configuration("Rage 128 Pro: unsupported register/access at \(hex(UInt32(offset))); device bring-up only, no 2D/3D engine yet.")
+        .configuration("Rage 128 Pro: unsupported register/access at \(hex(UInt32(offset))); operation is outside the implemented linear 2D/3D subset.")
     }
 
     private func busValue(_ word: UInt32, offset: Int, width: Int) -> UInt32 {
@@ -312,7 +315,227 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         drawCount &+= 1
     }
 
+    // PM4 PIO packets use the hardware count-minus-one convention. Only inline
+    // vertices are accepted; bus-master/indexed submissions need a memory bus.
+    private static let renderRegisters: Set<Int> = [
+        0x071C, 0x1A00, 0x1BC4, 0x1BCC, 0x1C80, 0x1C84, 0x1C88, 0x1C8C,
+        0x1C90, 0x1C94, 0x1C98, 0x1C9C, 0x1CA0, 0x1D44
+    ]
+
+    private func receivePM4(_ word: UInt32) throws {
+        guard reg(0x0704) == 0x1000_0000 else { throw unsupported(0x0704) }
+        if pm4Packet.isEmpty {
+            let type = word >> 30
+            if type == 2 { return }
+            let length = type == 1 ? 3 : Int(word >> 16 & 0x3FFF) + 2
+            guard length <= 4096 else { throw unsupported(0x1000) }
+            pm4Length = length
+        }
+        pm4Packet.append(word)
+        guard pm4Packet.count == pm4Length else { return }
+        let packet = pm4Packet
+        pm4Packet.removeAll(keepingCapacity: true); pm4Length = 0
+        let header = packet[0]
+        if header >> 30 == 3 {
+            switch header & 0xFFFF {
+            case 0x1000: return // NOP, including its payload.
+            case 0x2500: try drawPrimitive(packet)
+            default: throw unsupported(0x1000)
+            }
+            return
+        }
+        var writes: [(Int, UInt32)] = []
+        for index in 1..<packet.count {
+            let offset: Int
+            if header >> 30 == 1 {
+                offset = Int(header >> (index == 1 ? 0 : 11) & 0x7FF) * 4
+            } else {
+                guard header & 0x7800 == 0 else { throw unsupported(0x1000) }
+                offset = Int(header & 0x7FF) * 4 + (header & 0x8000 == 0 ? (index - 1) * 4 : 0)
+            }
+            // Never allow a packet to recursively submit FIFO data or change its mode.
+            guard Self.engineRegisters.contains(offset) || Self.renderRegisters.contains(offset) else {
+                throw unsupported(offset)
+            }
+            writes.append((offset, packet[index]))
+        }
+        for (offset, value) in writes { try writeRegister(offset, width: 4, value: value.byteSwapped) }
+    }
+
+    private struct Vertex {
+        var x: Double, y: Double, z: Double
+        var color: UInt32
+    }
+
+    private func edge(_ a: Vertex, _ b: Vertex, _ x: Double, _ y: Double) -> Double {
+        (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+    }
+
+    private func compare(_ a: UInt32, _ b: UInt32, _ function: UInt32) -> Bool {
+        switch function {
+        case 0: return false
+        case 1: return a < b
+        case 2: return a <= b
+        case 3: return a == b
+        case 4: return a >= b
+        case 5: return a > b
+        case 6: return a != b
+        default: return true
+        }
+    }
+
+    private func blendFactor(_ mode: UInt32, _ source: UInt32, _ destination: UInt32, _ shift: Int) -> UInt32 {
+        switch mode {
+        case 0: return 0
+        case 1: return 255
+        case 2: return source >> shift & 255
+        case 3: return 255 - (source >> shift & 255)
+        case 4: return source >> 24
+        case 5: return 255 - (source >> 24)
+        case 6: return destination >> 24
+        case 7: return 255 - (destination >> 24)
+        case 8: return destination >> shift & 255
+        case 9: return 255 - (destination >> shift & 255)
+        default: return shift == 24 ? 255 : min(source >> 24, 255 - (destination >> 24))
+        }
+    }
+
+    private func drawPrimitive(_ packet: [UInt32]) throws {
+        guard packet.count >= 3 else { throw unsupported(0x1000) }
+        let format = packet[1], control = packet[2], count = Int(control >> 16)
+        let kind = control & 15, words = format & 1 == 0 ? 4 : 5
+        guard format == 8 || format == 9, control & 0xFFF0 == 0x30,
+              (4...6).contains(kind), count >= 3, kind != 4 || count % 3 == 0,
+              packet.count == 3 + count * words else { throw unsupported(0x1000) }
+        let fpu = reg(0x071C), tex = reg(0x1C9C), misc = reg(0x1CA0), master = reg(0x1C84)
+        // Untextured, non-antialiased, solid-face flat/Gouraud rendering only.
+        guard fpu & ~UInt32(0xC3FF) == 0, fpu & 0x100 != 0,
+              [UInt32(1), 2].contains(fpu >> 5 & 3),
+              [UInt32(0), 3].contains(fpu >> 1 & 3), [UInt32(0), 3].contains(fpu >> 3 & 3),
+              tex & ~UInt32(0x603) == 0, misc & ~UInt32(0x07FF_07FF) == 0,
+              misc & 0x300 == 0x200, reg(0x1A00) & 0xC0 == 0x80,
+              reg(0x1BC4) & 0x185 == 0, reg(0x1BCC) == 0,
+              master & 0x0800_000A == 0x0800_000A, master >> 16 & 255 == 0xCC,
+              master >> 4 & 15 == 13, reg(0x1660) == 0, reg(0x15C0) == 0 else {
+            throw unsupported(0x1C84)
+        }
+        if tex & 0x200 != 0 {
+            guard misc >> 16 & 15 <= 10, misc >> 20 & 15 <= 10 else { throw unsupported(0x1CA0) }
+        }
+        let depth = master >> 8 & 15
+        guard [UInt32(3), 4, 6].contains(depth) else { throw unsupported(0x1C84) }
+        let bytes = depth == 6 ? 4 : 2
+        let target = reg(0x1C80), base = Int(target & 0x1FFFFF) * 32
+        let pitch = Int(target >> 21 & 0x3FF) * 8, stride = pitch * bytes
+        guard target & 0x8000_0000 == 0, pitch > 0, base < Self.vramSize else { throw unsupported(0x1C80) }
+        let zEnabled = tex & 1 != 0, zControl = reg(0x1C98)
+        let zBytes = zControl & 6 == 0 ? 2 : 4
+        let zMax: UInt32 = zBytes == 2 ? 0xFFFF : 0xFFFFFF
+        let zBase = Int(reg(0x1C90)), zStride = Int(reg(0x1C94) & 0x3FF) * 8 * zBytes
+        if zEnabled {
+            guard zControl & 6 <= 2, reg(0x1C94) & ~0x3FF == 0,
+                  zStride > 0, zBase < Self.vramSize else { throw unsupported(0x1C94) }
+        }
+        var vertices: [Vertex] = []
+        for index in 0..<count {
+            let start = 3 + index * words
+            let x = Double(Float(bitPattern: packet[start])), y = Double(Float(bitPattern: packet[start + 1]))
+            let z = Double(Float(bitPattern: packet[start + 2]))
+            guard x.isFinite, y.isFinite, z.isFinite, abs(x) <= 8192, abs(y) <= 8192,
+                  (0...1).contains(z) else { throw unsupported(0x1000) }
+            if words == 5 {
+                let rhw = Float(bitPattern: packet[start + 3])
+                guard rhw.isFinite, rhw > 0 else { throw unsupported(0x1000) }
+            }
+            let subpixels = fpu & 0x80 == 0 ? 4.0 : 16.0
+            let rounding: FloatingPointRoundingRule = fpu & 0x8000 == 0 ? .towardZero : .toNearestOrAwayFromZero
+            vertices.append(Vertex(x: (x * subpixels).rounded(rounding) / subpixels,
+                y: (y * subpixels).rounded(rounding) / subpixels, z: z, color: packet[start + words - 1]))
+        }
+        // Validate every primitive before touching VRAM, including later triangles.
+        var triangles: [(Vertex, Vertex, Vertex, UInt32, Int, Int, Int, Int)] = []
+        let clipLeft = max(0, signed14(reg(0x1C88))), clipTop = max(0, signed14(reg(0x1C88) >> 16))
+        let clipRight = signed14(reg(0x1C8C)), clipBottom = signed14(reg(0x1C8C) >> 16)
+        for index in Swift.stride(from: 2, to: count, by: kind == 4 ? 3 : 1) {
+            let first = kind == 5 ? 0 : index - 2
+            var a = vertices[first], b = vertices[index - 1]
+            let c = vertices[index]
+            if kind == 6 && index & 1 != 0 { swap(&a, &b) }
+            let flat = fpu & 0x4000 == 0 ? a.color : c.color
+            let area = edge(a, b, c.x, c.y)
+            if area == 0 { continue }
+            let front = (area < 0) == (fpu & 1 != 0)
+            if fpu >> (front ? 3 : 1) & 3 == 0 { continue }
+            if area < 0 { swap(&a, &b) }
+            let left = max(clipLeft, Int(ceil(min(a.x, b.x, c.x) - 0.5)))
+            let right = min(clipRight, Int(floor(max(a.x, b.x, c.x) - 0.5)))
+            let top = max(clipTop, Int(ceil(min(a.y, b.y, c.y) - 0.5)))
+            let bottom = min(clipBottom, Int(floor(max(a.y, b.y, c.y) - 0.5)))
+            if left > right || top > bottom { continue }
+            guard right < pitch, base + bottom * stride + (right + 1) * bytes <= Self.vramSize else {
+                throw unsupported(0x1C80)
+            }
+            if zEnabled {
+                guard (right + 1) * zBytes <= zStride,
+                      zBase + bottom * zStride + (right + 1) * zBytes <= Self.vramSize else { throw unsupported(0x1C90) }
+            }
+            triangles.append((a, b, c, flat, left, right, top, bottom))
+        }
+        let mask = reg(0x1D44)
+        for (a, b, c, flat, left, right, top, bottom) in triangles {
+            let area = edge(a, b, c.x, c.y)
+            func covered(_ value: Double, _ p: Vertex, _ q: Vertex) -> Bool {
+                value > 0 || (value == 0 && (q.y < p.y || (q.y == p.y && q.x > p.x)))
+            }
+            for y in top...bottom { for x in left...right {
+                let px = Double(x) + 0.5, py = Double(y) + 0.5
+                let e0 = edge(b, c, px, py), e1 = edge(c, a, px, py), e2 = edge(a, b, px, py)
+                guard covered(e0, b, c), covered(e1, c, a), covered(e2, a, b) else { continue }
+                let w0 = e0 / area, w1 = e1 / area, w2 = e2 / area
+                var color = flat
+                if fpu >> 5 & 3 == 2 {
+                    color = 0
+                    for shift in [0, 8, 16, 24] {
+                        let channel = Double(a.color >> shift & 255) * w0 + Double(b.color >> shift & 255) * w1
+                            + Double(c.color >> shift & 255) * w2
+                        color |= UInt32(max(0, min(255, channel.rounded()))) << shift
+                    }
+                }
+                if tex & 0x400 != 0 && !compare(color >> 24, misc & 255, misc >> 24 & 7) { continue }
+                let za = zBase + y * zStride + x * zBytes
+                if zEnabled {
+                    let z = UInt32(max(0, min(Double(zMax), ((a.z * w0 + b.z * w1 + c.z * w2) * Double(zMax)).rounded())))
+                    let old = pixel(za, zBytes)
+                    if !compare(z, old & zMax, zControl >> 4 & 7) { continue }
+                    if tex & 2 != 0 { pixel(za, zBytes, (old & ~zMax) | z) }
+                }
+                let address = base + y * stride + x * bytes, old = pixel(address, bytes)
+                if tex & 0x200 != 0 {
+                    var destination = old
+                    if bytes == 2 {
+                        let greenBits = depth == 4 ? 6 : 5, greenMask: UInt32 = depth == 4 ? 63 : 31
+                        destination = 0xFF00_0000 | ((old >> (greenBits + 5) & 31) * 255 / 31) << 16
+                            | ((old >> 5 & greenMask) * 255 / greenMask) << 8 | (old & 31) * 255 / 31
+                    }
+                    var blended: UInt32 = 0
+                    for shift in [0, 8, 16, 24] {
+                        let s = (color >> shift & 255) * blendFactor(misc >> 16 & 15, color, destination, shift)
+                        let d = (destination >> shift & 255) * blendFactor(misc >> 20 & 15, color, destination, shift)
+                        blended |= min(255, (s + d + 127) / 255) << shift
+                    }
+                    color = blended
+                }
+                if depth == 3 { color = (color >> 9 & 0x7C00) | (color >> 6 & 0x3E0) | (color >> 3 & 31) }
+                if depth == 4 { color = (color >> 8 & 0xF800) | (color >> 5 & 0x7E0) | (color >> 3 & 31) }
+                pixel(address, bytes, (old & ~mask) | (color & mask))
+            } }
+        }
+        if !triangles.isEmpty { drawCount &+= 1 }
+    }
+
     private func registerWord(_ offset: Int) throws -> UInt32 {
+        if Self.renderRegisters.contains(offset) || offset == 0x0704 { return reg(offset) }
+        if offset == 0x07B8 { return 192 | (pm4Packet.isEmpty ? 0 : 1 << 16) }
         if Self.engineRegisters.contains(offset) { return engineValue(offset) }
         if offset == 0x1740 { return 64 } // All accepted commands complete synchronously.
         if (0xF00..<0x1000).contains(offset) { return configWord(UInt32(offset - 0xF00)) }
@@ -355,7 +578,23 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             try engineWrite(base, value.byteSwapped)
             return
         }
-        if base == 0x1740 { throw unsupported(base) }
+        if base == 0x1000 || base == 0x1004 {
+            guard width == 4 else { throw unsupported(offset) }
+            try receivePM4(value.byteSwapped)
+            return
+        }
+        if base == 0x0704 {
+            guard width == 4, value.byteSwapped == 0 || value.byteSwapped == 0x1000_0000 else { throw unsupported(offset) }
+            put(base, value.byteSwapped)
+            pm4Packet.removeAll(keepingCapacity: true); pm4Length = 0
+            return
+        }
+        if Self.renderRegisters.contains(base) {
+            guard width == 4 else { throw unsupported(offset) }
+            put(base, value.byteSwapped)
+            return
+        }
+        if base == 0x1740 || base == 0x07B8 { throw unsupported(base) }
         if base == 4 {
             guard !indirect, registers[0] & 0x8000_0000 == 0 else { throw unsupported(offset) }
             try writeRegister(Int(registers[0] & 0x1FFC) + (offset & 3), width: width, value: value, indirect: true)

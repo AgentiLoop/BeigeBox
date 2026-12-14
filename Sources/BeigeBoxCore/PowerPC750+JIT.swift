@@ -791,19 +791,24 @@ final class JITEngine {
                 let carryOut = ![40, 104, 266].contains(kind)
                 let overflow = xo & 512 != 0
                 a.ldr(8, 19, ra * 4)
-                if subtract { a.movImm(10, .max); a.eorReg(8, 8, 10) }
-                if [104, 200, 202].contains(kind) { a.movImm(9, 0) }
-                else if kind == 232 || kind == 234 { a.movImm(9, .max) }
-                else { a.ldr(9, 19, rb * 4) }
-                if carryIn {
-                    a.ldr(10, 19, Self.xerOffset)
-                    a.lsrImm(10, 10, 29)
-                    a.movImm(11, 1)
-                    a.andReg(10, 10, 11)
-                    a.cmpImm(10, 1) // host carry = guest XER[CA]
-                } else if subtract { a.cmpReg(31, 31) } // carry in = 1
-                if carryIn || subtract { a.emit(0x3A09_0108) } // adcs w8, w8, w9
-                else { a.emit(0x2B09_0108) } // adds w8, w8, w9
+                if subtract && !carryIn {
+                    // SUBS computes b - a directly, including carry/no-borrow and overflow.
+                    if kind == 104 { a.emit(0x6B08_03E8) } // negs w8, w8
+                    else { a.ldr(9, 19, rb * 4); a.emit(0x6B08_0128) } // subs w8, w9, w8
+                } else {
+                    if subtract { a.movImm(10, .max); a.eorReg(8, 8, 10) }
+                    if kind == 200 || kind == 202 { a.movImm(9, 0) }
+                    else if kind == 232 || kind == 234 { a.movImm(9, .max) }
+                    else { a.ldr(9, 19, rb * 4) }
+                    if carryIn {
+                        a.ldr(10, 19, Self.xerOffset)
+                        a.lsrImm(10, 10, 29)
+                        a.movImm(11, 1)
+                        a.andReg(10, 10, 11)
+                        a.cmpImm(10, 1) // host carry = guest XER[CA]
+                        a.emit(0x3A09_0108) // adcs w8, w8, w9
+                    } else { a.emit(0x2B09_0108) } // adds w8, w8, w9
+                }
                 if carryOut || overflow {
                     a.ldr(12, 19, Self.xerOffset)
                     var cleared: UInt32 = 0

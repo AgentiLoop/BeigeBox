@@ -209,7 +209,7 @@ public final class ATAChannel {
     var pendingRead: (lba: UInt64, sectors: Int)? = nil
     var pendingWrite: (lba: UInt64, sectors: Int)? = nil
     var packetPhase = false
-    var atapiRemaining: [UInt8] = []
+    var atapiRemaining: ArraySlice<UInt8> = []
     var atapiChunk = 0
     public var timing: UInt32 = 0
     /// Commands received, by opcode (diagnostics only).
@@ -480,7 +480,7 @@ public final class ATAChannel {
     }
 
     private func atapiData(_ data: [UInt8], allocation: Int) {
-        let payload = Array(data.prefix(allocation))
+        let payload = data.prefix(allocation)
         if payload.isEmpty { atapiComplete(); return }
         let limit = Int(cylinderHigh) << 8 | Int(cylinderLow)
         atapiChunk = limit == 0 || limit == 0xFFFF ? 0xFFFE : limit & ~1
@@ -491,6 +491,7 @@ public final class ATAChannel {
     private func sendATAPIChunk() {
         let chunk = Array(atapiRemaining.prefix(max(2, atapiChunk)))
         atapiRemaining.removeFirst(chunk.count)
+        if atapiRemaining.isEmpty { atapiRemaining = [] }
         cylinderLow = UInt8(chunk.count & 0xFF); cylinderHigh = UInt8(chunk.count >> 8)
         count = 0x02 // I/O=1, C/D=0: data to host
         provide(chunk)

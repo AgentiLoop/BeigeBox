@@ -535,11 +535,29 @@ final class JITEngine {
             }
             a.str(8, 19, ra * 4)
             return true
-        case 20 where i & 1 == 0, 21 where i & 1 == 0: // rlwimi, rlwinm
+        case 7: // mulli
+            a.ldr(8, 19, ra * 4)
+            a.movImm(9, simm)
+            a.emit(0x1B09_7D08) // mul w8, w8, w9
+            a.str(8, 19, d * 4)
+            return true
+        case 28, 29: // andi., andis.
+            a.ldr(8, 19, d * 4)
+            a.movImm(9, op == 28 ? uimm : uimm << 16)
+            a.andReg(8, 8, 9)
+            a.str(8, 19, ra * 4)
+            a.cmpImm(8, 0)
+            setField(&a, 0, signed: true)
+            return true
+        case 20, 21, 23: // rlwimi, rlwinm, rlwnm, including Rc
             let shift = UInt32(rb)
             let mask = PowerPC750.mask(begin: Int((i >> 6) & 31), end: Int((i >> 1) & 31))
             a.ldr(8, 19, d * 4)
-            if shift != 0 { a.rorImm(8, 8, 32 - shift) }
+            if op == 23 {
+                a.ldr(9, 19, rb * 4)
+                a.emit(0x4B09_03E9) // neg w9, w9
+                a.emit(0x1AC9_2D08) // ror w8, w8, w9
+            } else if shift != 0 { a.rorImm(8, 8, 32 - shift) }
             a.movImm(9, mask)
             a.andReg(8, 8, 9)
             if op == 20 {
@@ -548,6 +566,10 @@ final class JITEngine {
                 a.orrReg(8, 8, 10)
             }
             a.str(8, 19, ra * 4)
+            if i & 1 != 0 {
+                a.cmpImm(8, 0)
+                setField(&a, 0, signed: true)
+            }
             return true
         case 10, 11: // cmpli, cmpi
             a.ldr(8, 19, ra * 4)

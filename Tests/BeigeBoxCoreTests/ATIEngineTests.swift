@@ -5,7 +5,7 @@ import XCTest
 /// 640×480, 8 bits per pixel (trace of 2026-12-06): without the engine, window backgrounds
 /// were never painted and text piled up on the Setup Assistant screen.
 final class ATIEngineTests: XCTestCase {
-    private var video: ATIRage!
+    private var video = ATIRage()
     private let screen = 0x480 // DST_OFF_PITCH 0x14000090: offset 0x90 × 8 bytes, pitch 80 × 8 pixels
 
     override func setUpWithError() throws {

@@ -6,7 +6,7 @@ import XCTest
 /// Sound: with the EDID the Mac OS ROM's Rage Pro driver offers up to 1600×1200 at 75 Hz,
 /// without it only what the monitor sense code describes).
 final class ATIDisplayTests: XCTestCase {
-    private var video: ATIRage!
+    private var video = ATIRage()
 
     override func setUpWithError() throws {
         video = ATIRage()

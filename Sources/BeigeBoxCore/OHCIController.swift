@@ -485,7 +485,9 @@ public final class OHCIController: MemoryMappedDevice, PCIMemoryTarget {
             if token == .input {
                 result = device.transfer(endpoint: endpoint, .input, [])
             } else {
-                result = device.transfer(endpoint: endpoint, token, count > 0 ? readBuffer(count) : [])
+                let payload = count > 0 ? readBuffer(count) : []
+                if dmaFailed { return nil } // the device never sees a packet that could not be fetched
+                result = device.transfer(endpoint: endpoint, token, payload)
             }
             if dmaFailed { return nil }
             switch result {

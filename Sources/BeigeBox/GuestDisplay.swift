@@ -192,7 +192,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         window.toolbarStyle = .unifiedCompact
         window.titleVisibility = .hidden
         window.contentAspectRatio = NSSize(width: 4, height: 3)
-        let view = GuestView(frame: window.contentView!.bounds, device: device)
+        let view = GuestView(frame: window.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 640, height: 480), device: device)
         view.onKey = { [weak self] code, down in self?.shared.noteInput(); self?.input?.key(code, down: down) }
         view.onMouse = { [weak self] dx, dy, buttons in self?.shared.noteInput(); self?.input?.mouse(dx: dx, dy: dy, buttons: buttons) }
         view.colorPixelFormat = .bgra8Unorm
@@ -274,7 +274,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         } else if idle {
             diagnostic?.isHidden = false
             diagnostic?.stringValue = "BeigeBox — Beige Power Macintosh G3\n\n"
-                + (settings.rom == nil ? "Choose a ROM" : "ROM: \(URL(fileURLWithPath: settings.rom!).lastPathComponent)")
+                + (settings.rom.map { "ROM: \(URL(fileURLWithPath: $0).lastPathComponent)" } ?? "Choose a ROM")
                 + "\nHard disk: " + (settings.disk.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "none")
                 + "\nCD-ROM: " + (settings.cdName ?? "none")
                 + "\nNVRAM: " + (settings.nvram.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "none (starts empty)")
@@ -928,10 +928,11 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         Self.blankDisks.forEach { size.addItem(withTitle: $0.0) }
         size.selectItem(at: 2)
         panel.accessoryView = size
-        guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let path = url.path
         if FileManager.default.fileExists(atPath: path) {
             let alert = NSAlert()
-            alert.messageText = "\(panel.url!.lastPathComponent) already exists"
+            alert.messageText = "\(url.lastPathComponent) already exists"
             alert.informativeText = "BeigeBox never overwrites a disk image. Choose another name."
             alert.runModal()
             return
@@ -1083,7 +1084,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
                 cdItems().forEach(menu.addItem)
                 menuItem.toolTip = "CD-ROM drive: an image file or a disc in one of this Mac's drives"
             case .speed:
-                speedMenu().submenu!.items.forEach { $0.menu?.removeItem($0); menu.addItem($0) }
+                speedMenu().submenu?.items.forEach { $0.menu?.removeItem($0); menu.addItem($0) }
                 menuItem.toolTip = "CPU speed: guest instructions per guest second (applies on next Start)"
             case .jit:
                 menu.addItem(item("JIT Compiler (PowerPC → ARM64)", #selector(setJIT(_:)), value: "on"))

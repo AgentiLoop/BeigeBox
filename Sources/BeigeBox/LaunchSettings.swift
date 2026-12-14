@@ -17,7 +17,7 @@ struct LaunchSettings: Codable, Equatable {
     /// `BEIGEBOX_TURBO`; optional so settings saved before the Turbo menu still decode.
     var turbo: Int?
     var turboLevel: Int { Self.turboModes.contains { $0.0 == turbo } ? turbo! : 0 }
-    static let turboModes = [(0, "Normal"), (1, "I/O Boost"), (2, "Unthrottled")]
+    static let turboModes = [(0, "Normal"), (1, "I/O Boost"), (2, "Full CPU (Real-Time)")]
     var jit = true
     var hostRoutines = false
     var graphics = "mach"

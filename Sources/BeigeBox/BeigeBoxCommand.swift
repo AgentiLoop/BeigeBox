@@ -804,7 +804,7 @@ struct BeigeBoxCommand {
            let atiLog = FileHandle(forWritingAtPath: path) {
             var pendingLines = ""
             machine.video.trace = { offset, value in
-                guard offset >= 0x100 || offset <= 0x1C else { return }
+                guard offset >= 0x100 || offset <= 0x1C || offset == 0xA0 else { return }
                 pendingLines += "\(cpu.retired) \(String(offset, radix: 16)) \(String(value, radix: 16)) pc \(hex(cpu.pc))\n"
                 if offset == 0 && machine.video.displayWidth > 2048 {
                     pendingLines += "GPR \((0..<32).map { hex(cpu.gpr[$0]) }.joined(separator: " "))\n"

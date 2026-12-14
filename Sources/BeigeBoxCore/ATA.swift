@@ -220,6 +220,14 @@ public final class ATAChannel {
     /// Commands accepted, in all. The live window watches it: a guest reading or writing a
     /// drive is working, however little it is drawing.
     public private(set) var commandTotal: UInt64 = 0
+    private let tracesCommands = ProcessInfo.processInfo.environment["BEIGEBOX_ATA_TRACE"] == "1"
+    private var traceLines = 0
+
+    private func trace(_ event: String) {
+        guard tracesCommands, traceLines < 512 else { return }
+        traceLines += 1
+        print("ATA: \(event) unit=\(selected) status=\(status[selected]) control=\(control) pending=\(interruptPending)")
+    }
 
     public init() {}
 
@@ -259,6 +267,7 @@ public final class ATAChannel {
 
     private func interrupt() {
         if control & 0x02 == 0 { interruptPending = true; onInterrupt?(true) }
+        if tracesCommands { trace("completion") }
     }
 
     public func tick(_ instructions: Int) {
@@ -313,6 +322,7 @@ public final class ATAChannel {
         case 5: return UInt32(cylinderHigh)
         case 6: return UInt32(deviceHead)
         case 7:
+            if tracesCommands && interruptPending { trace("status acknowledgement") }
             if interruptPending { interruptPending = false; onInterrupt?(false) }
             return UInt32(status[selected])
         case 22: return UInt32(status[selected])
@@ -341,6 +351,7 @@ public final class ATAChannel {
         case 6: deviceHead = byte | 0xA0
         case 7: command(byte)
         case 22:
+            if tracesCommands { trace("device control -> \(byte)") }
             if byte & 0x04 != 0 && control & 0x04 == 0 { reset() }
             control = byte
             if control & 0x02 != 0 && interruptPending { onInterrupt?(false) }
@@ -372,6 +383,7 @@ public final class ATAChannel {
 
     private func command(_ op: UInt8) {
         guard let d = device else { return }
+        if tracesCommands { trace("command \(String(op, radix: 16)) features=\(features) count=\(count)") }
         commandCounts[op, default: 0] += 1
         commandTotal &+= 1
         completing = nil

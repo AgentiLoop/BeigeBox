@@ -657,6 +657,62 @@ final class ATIRage128ProTests: XCTestCase {
         XCTAssertEqual(pixel(card, 1, 1), 0x8080_4020) // Disabled alpha combiner passes texture alpha.
     }
 
+    func testPM4TextureRGBBypassPreservesTextureAndSelectsAlpha() throws {
+        let card = try configured()
+        try rendering(card)
+        try texture(card, widthLog: 0, heightLog: 0, colors: [0x4080_4020])
+        for (alpha, expected): (UInt32, UInt32) in [(0, 0x4080_4020), (2, 0x8080_4020)] {
+            try set(card, 0x1CB4, 4 << 4 | 4 << 10 | alpha << 14 | 6 << 18 | 2 << 25)
+            try texturePoint(card, s: 0, t: 0, color: 0x8040_80FF)
+            XCTAssertEqual(pixel(card, 1, 1), expected)
+        }
+    }
+
+    func testPM4TextureComplementedModulationChannelsAndEndpoints() throws {
+        let card = try configured()
+        try rendering(card)
+        try texture(card, widthLog: 0, heightLog: 0, colors: [0x4080_4020])
+        for (rgb, alpha, expected): (UInt32, UInt32, UInt32) in [
+            (5, 6, 0x2020_60DF), (4, 7, 0x6020_2020), (5, 7, 0x6020_60DF)
+        ] {
+            try set(card, 0x1CB4, 3 | rgb << 4 | 4 << 10 | 3 << 14 | alpha << 18 | 2 << 25)
+            try texturePoint(card, s: 0, t: 0, color: 0x8040_80FF)
+            XCTAssertEqual(pixel(card, 1, 1), expected)
+        }
+        try set(card, 0x1D34, 0x3300_0000)
+        try set(card, 0x1CB4, 3 | 5 << 4 | 4 << 10 | 3 << 14 | 7 << 18 | 1 << 25)
+        try texturePoint(card, s: 0, t: 0, color: 0x8040_80FF)
+        XCTAssertEqual(pixel(card, 1, 1), 0x2620_60DF)
+        for (raw, expected): (UInt32, UInt32) in [(0, 0x8040_80FF), (.max, 0)] {
+            try texture(card, widthLog: 0, heightLog: 0, colors: [raw])
+            try set(card, 0x1CB4, 3 | 5 << 4 | 4 << 10 | 3 << 14 | 7 << 18 | 2 << 25)
+            try texturePoint(card, s: 0, t: 0, color: 0x8040_80FF)
+            XCTAssertEqual(pixel(card, 1, 1), expected)
+        }
+    }
+
+    func testPM4TextureUnsupportedComplementCombinationsRecover() throws {
+        let card = try configured()
+        try rendering(card)
+        try texture(card, widthLog: 0, heightLog: 0, colors: [0x4080_4020])
+        let valid: UInt32 = 3 | 5 << 4 | 4 << 10 | 3 << 14 | 7 << 18 | 2 << 25
+        for state in [valid | 0x100, valid | 0x8000_0000,
+                      valid & ~UInt32(15) | 1, valid & ~UInt32(15 << 14) | 1 << 14,
+                      valid & ~UInt32(15 << 10) | 8 << 10,
+                      valid & ~UInt32(7 << 25) | 4 << 25] {
+            try set(card, 0x1CB4, state)
+            XCTAssertThrowsError(try texturePoint(card, s: 0, t: 0))
+            XCTAssertEqual(card.drawCount, 0)
+            XCTAssertEqual(pixel(card, 1, 1), 0)
+            XCTAssertEqual(card.vram[8194], 0x80)
+            XCTAssertEqual(try get(card, 0x07B8), 192)
+        }
+        try set(card, 0x1CB4, valid)
+        try texturePoint(card, s: 0, t: 0, color: 0x8040_80FF)
+        XCTAssertEqual(pixel(card, 1, 1), 0x6020_60DF)
+        XCTAssertEqual(card.drawCount, 1)
+    }
+
     func testPM4TextureAlphaTestPrecedesDepthAndBlending() throws {
         let card = try configured()
         try rendering(card)

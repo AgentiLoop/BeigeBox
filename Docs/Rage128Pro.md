@@ -154,6 +154,46 @@ or clock-based scanout gating. Reset/sleep/source controls are retained but do
 not change DisplayState. Zero bank reset values are model defaults, not verified
 board power-on values. These policies do not establish native-driver compatibility.
 
+### Monochrome hardware cursor
+
+CRTC_GEN_CNTL bit 16 enables the modeled 64x64 two-color cursor; mode bits
+19:17 must remain zero. MMIO, its mirror and indirect MM_INDEX/MM_DATA access
+(including I/O) share byte, halfword and word transfers for:
+
+| Register | Offset | Retained data bits |
+| --- | --- | --- |
+| CUR_OFFSET | 0x260 | 0x01FFFFF0: 16-byte-aligned VRAM byte address |
+| CUR_HORZ_VERT_POSN | 0x264 | 0x07FF07FF: X high, Y low |
+| CUR_HORZ_VERT_OFF | 0x268 | 0x003F003F: horizontal/vertical clipping offsets |
+| CUR_CLR0 / CUR_CLR1 | 0x26C / 0x270 | 0x00FFFFFF: RGB colors independent of framebuffer depth |
+
+Bit 31 in the three geometry registers is modeled as one shared CUR_LOCK.
+Readback exposes pending geometry; scanout keeps the last unlocked group.
+Writing any geometry register with the lock clear publishes all three values
+synchronously. Partial writes preserve the other lanes, including the lock.
+Colors and cursor enable are independent of that geometry latch. Reset clears
+both pending and active geometry, colors and lock while retaining VRAM.
+
+Each image row contains eight MSB-first AND-mask bytes followed by eight
+MSB-first source/XOR bytes. The four mask/source pairs select color 0,
+color 1, transparency or inverted framebuffer RGB. The Metal renderer retains
+the existing packed mach64 cursor path separately. Cursor data and state are
+included in immutable window captures, including images above the first 8 MiB.
+
+CUR_OFFSET already includes the guest's adjustment for clipped top rows;
+CUR_VERT_OFF reduces the visible height rather than advancing that address
+again. Horizontal clipping skips source columns. An enabled cursor whose
+remaining rows exceed VRAM prevents display-state publication; a disabled
+cursor does not. Reserved bits are masked, not interpreted as extra features.
+
+This is a synchronous model, not raster-timed cursor hardware. Shared-lock
+readback, unlocking through any geometry register, retained masks, reset values
+and immediate publication remain model policies rather than hardware-oracle
+results. The driver references below support the normal programming sequence,
+not every register behavior or the inverted-pixel case. Hardware traces and
+Tiger native-driver cursor operation remain unverified. Other cursor modes,
+interlace and double-scan are unsupported.
+
 ## Deliberate limitations
 
 This is a PCI-only, non-legacy-VGA model (display class 0380), not a complete
@@ -162,7 +202,7 @@ unimplemented register reset values and hardware strap behavior are absent.
 Supported scratch/control registers do not enforce every reserved-bit mask.
 The PCI command bus-master bit can be retained, but no DMA engine executes.
 There are no AGP/PM capabilities, interrupt source, expansion ROM, NDRV, timed PLL,
-DDC/EDID transport, VGA ports, hardware cursor, overlay, gamma correction,
+DDC/EDID transport, VGA ports, overlay, gamma correction,
 interlace, tiled scanout, or raster timing. Memory/system and secondary pixel
 PLLs remain unsupported.
 
@@ -182,7 +222,8 @@ Remaining hardware and guest-validation work:
 
 1. Implement and validate native-driver setup and a Mac expansion-ROM display
    path. The host direct-boot framebuffer does not provide timed PLL behavior,
-   monitor discovery, cursor, interrupts, or a card NDRV.
+   monitor discovery, interrupts, or a card NDRV. Validate the cursor with the
+   intended guest driver.
 2. Extend submission/rendering against traces and references, including tiled
    depth, DMA, mipmaps, and additional texture stages.
 3. Boot and exercise the intended guest before claiming compatibility.
@@ -224,6 +265,16 @@ update polling helpers). These define the accepted fields, reserved post-divider
 selector 5, and the reset/program/update/source-switch sequence. Synchronous
 completion and zero reset defaults are emulator policies, not hardware timing.
 
+The cursor increment was cross-checked against the NetBSD xsrc copy of X.Org
+`r128_cursor.c`: `r128_crtc_set_cursor_position` writes locked clipping and
+position followed by an unlocked image address advanced by `yorigin * 16`.
+`R128CursorInit` requests 64x64 cursors, 64-bit source/mask interleaving, swapped
+source/mask order, an inverted mask and MSB-first bits on little-endian hosts.
+`r128_crtc_set_cursor_colors` writes background and foreground separately.
+`r128_reg.h` defines enable bit 16 and lock bit 31. These driver patterns support
+the ordinary cursor path; they do not verify shared-lock readback, all masks,
+all four pixel combinations, timing, or Tiger compatibility.
+
 These references support register encodings and selected driver patterns, not
 exact sampling precision, hardware rasterization, or Mac-driver compatibility.
 
@@ -234,18 +285,38 @@ https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128
 https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_exa_render.c
 https://raw.githubusercontent.com/notaz/mesa/mesa-7.11/src/mesa/drivers/dri/r128/r128_texstate.c
 https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_crtc.c
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_cursor.c
 ```
 
 This is an original Swift implementation, not an imported emulator backend.
 
 ## Verification
 
-`Tests/BeigeBoxCoreTests/Rage128PLLTests.swift` adds six tests for independent
-dividers, write-enable gating, byte/halfword lanes, mirrored MMIO/I/O/indirect
-routing, synchronous update policy, unsupported-state rejection, and reset.
-On December 14, 2026, the focused Rage suites executed 55 tests with zero
-failures. The full `swift test` run executed 640 tests, with 37 skipped and zero
-failures; log: `/tmp/rage128-pll-full-suite.log`.
+`Tests/BeigeBoxCoreTests/Rage128CursorTests.swift` adds eight tests covering
+geometry/enable/colors, shared locking, byte/halfword/mirror/indirect I/O lanes,
+VRAM limits, reset and captured-frame immutability. Two Metal tests check planar
+pixels and clipping at all five framebuffer depths and a captured cursor at the
+VRAM boundary. On December 14, 2026, all eight passed without skips.
+
+The cursor graphics regression command
+`swift test --filter 'Rage128|ATIEngineTests|ATIDisplayTests|PCIConfigurationTests|MetalScanoutTests|MachineResetTests|DeviceClockTests|QuickDrawAccelerationTests'`
+executed 135 tests, with 2 skipped and zero failures at 18:34:30;
+log: `/tmp/rage128-cursor-graphics.log`.
+The full suite at 18:33:43 executed 653 tests, with 38 skipped and 12 assertion
+failures: two in `CoreTests.testReservationsSucceedAndInterveningWriteInvalidates`
+(lines 175–176) and ten in
+`DirectBootTests.testNextpropEnumeratesEveryPackageAndSupportsAliasedBuffers`
+(lines 295, 299, 301). Log: `/tmp/rage128-cursor-full-suite.log`.
+No baseline comparison was performed, so these are not classified as preexisting.
+The full suite is not green; CPU/firmware fixes are outside this cursor increment.
+
+Earlier PLL milestone: `Tests/BeigeBoxCoreTests/Rage128PLLTests.swift` adds six
+tests for independent dividers, write-enable gating, byte/halfword lanes,
+mirrored MMIO/I/O/indirect routing, synchronous update policy,
+unsupported-state rejection, and reset. On December 14, 2026, the focused Rage
+suites executed 55 tests with zero failures. That milestone's full `swift test`
+run executed 640 tests, with 37 skipped and zero failures;
+log: `/tmp/rage128-pll-full-suite.log`.
 
 `Tests/BeigeBoxCoreTests/ATIRage128ProTests.swift` has 39 tests: PCI/aperture/
 scanout, rectangles, untextured triangles, and fifteen texture tests covering

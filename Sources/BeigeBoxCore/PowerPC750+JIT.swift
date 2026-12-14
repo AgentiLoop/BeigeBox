@@ -549,19 +549,26 @@ final class JITEngine {
         a.blr(16)
         a.tbnz(0, 32, stub.label)
         if signed { a.sxth(0, 0) }
-        if reversed { a.emit(0x5AC0_0800) } // rev w0, w0
+        if reversed {
+            a.emit(0x5AC0_0800) // rev w0, w0
+            if width == 2 { a.lsrImm(0, 0, 16) }
+        }
         a.str(0, 19, d * 4)
         if let update { a.str(21, 19, update * 4) }
     }
 
     /// A store of the low `width` bytes of register `s` at the address in w21.
     private func store(_ a: inout ARM64Assembler, _ stubs: inout [Stub], index: Int, pc: UInt32,
-                       width: UInt32, s: Int, update: Int?) {
+                       width: UInt32, s: Int, update: Int?, reversed: Bool = false) {
         let stub = Stub(label: a.label(), index: index, pc: pc, update: update ?? -1)
         stubs.append(stub)
         a.movX(0, 20)
         a.movReg(1, 21)
         a.ldr(2, 19, s * 4)
+        if reversed {
+            a.emit(0x5AC0_0842) // rev w2, w2
+            if width == 2 { a.lsrImm(2, 2, 16) }
+        }
         a.movImm(3, width | UInt32(index) << 8)
         a.ldrX(16, 19, Self.storeHelper)
         a.blr(16)
@@ -974,10 +981,17 @@ final class JITEngine {
                 load(&a, &stubs, index: index, pc: pc, width: xo < 64 ? 4 : xo < 128 ? 1 : 2, signed: xo >= 343,
                      d: d, update: update ? ra : nil)
                 return true
-            case 534: // lwbrx
+            case 534, 790: // lwbrx, lhbrx
                 a.ldr(21, 19, rb * 4)
                 if ra != 0 { a.ldr(8, 19, ra * 4); a.addReg(21, 21, 8) }
-                load(&a, &stubs, index: index, pc: pc, width: 4, signed: false, d: d, update: nil, reversed: true)
+                load(&a, &stubs, index: index, pc: pc, width: xo == 534 ? 4 : 2,
+                     signed: false, d: d, update: nil, reversed: true)
+                return true
+            case 662, 918: // stwbrx, sthbrx
+                a.ldr(21, 19, rb * 4)
+                if ra != 0 { a.ldr(8, 19, ra * 4); a.addReg(21, 21, 8) }
+                store(&a, &stubs, index: index, pc: pc, width: xo == 662 ? 4 : 2,
+                      s: d, update: nil, reversed: true)
                 return true
             case 151, 183, 215, 247, 407, 439: // stwx, stbx, sthx and their update forms
                 let update = xo & 32 != 0

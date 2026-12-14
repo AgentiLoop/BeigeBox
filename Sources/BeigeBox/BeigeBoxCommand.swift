@@ -31,7 +31,7 @@ struct BeigeBoxCommand {
     }
 
     /// Every option that takes a value (`--survey` and `--display` take none).
-    nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--nvram", "--usb-storage"]
+    nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--verbose-boot", "--nvram", "--usb-storage"]
 
     static func run() throws {
         if CommandLine.arguments.count == 1, Bundle.main.bundleURL.pathExtension == "app" {
@@ -77,6 +77,9 @@ struct BeigeBoxCommand {
                            BEIGEBOX_OF_PRETEND_INTERPRET=1 answers its Forth without
                            running any of it, to show what it does next.
               --boot-args TEXT    the client's argument string (r6/r7), e.g. '-v'
+              --verbose-boot on|off  add/remove -v in the installed firmware loader's arguments
+                           or direct-boot arguments. Omit to keep the existing setting.
+                           Firmware boot requires initialized NVRAM; saved with --nvram.
               --nvram PATH  keep the 8 KiB NVRAM (Open Firmware settings, nvramrc) in this file:
                            loaded at the start, written back at a restart, a shutdown and the
                            end of the run (same as BEIGEBOX_NVRAM=PATH, which it overrides)
@@ -242,6 +245,20 @@ struct BeigeBoxCommand {
             print("Firmware boot-device: \(bootDevice)")
         } else if options["--boot-file"] != nil || options["--boot-command"] != nil {
             throw EmulationError.configuration("--boot-file and --boot-command require --boot-device")
+        }
+        if let verbose = options["--verbose-boot"] {
+            guard ["on", "off"].contains(verbose) else {
+                throw EmulationError.configuration("--verbose-boot requires on|off")
+            }
+            if options["--direct-boot"] != nil {
+                var arguments = (options["--boot-args"] ?? "").split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                arguments.removeAll { $0 == "-v" }
+                if verbose == "on" { arguments.append("-v") }
+                options["--boot-args"] = arguments.joined(separator: " ")
+            } else {
+                try machine.heathrow.configureVerboseBoot(verbose == "on")
+            }
+            print("Verbose boot: \(verbose)")
         }
         if let speed = options["--cpu-speed"] {
             print("Guest CPU speed: \(speed)x, \(machine.cuda.instructionsPerSecond) instructions per guest second")

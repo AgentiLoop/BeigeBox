@@ -2,8 +2,8 @@ import AppKit
 import BeigeBoxCore
 
 /// What the live window's menus and toolbar choose: the command-line options
-/// a run starts with. A machine cannot change its ROM, memory or drives while it runs, so a
-/// change applies at the next Start, which relaunches BeigeBox with these options (the
+/// a run starts with. CD/DVD discs can change live; ROM, memory and drive connections
+/// apply at the next Start, which relaunches BeigeBox with these options (the
 /// arrangement of ../MacXT's "Applies on Next Start" settings). They are kept in the user
 /// defaults, which is what BeigeBox.app opens with.
 struct LaunchSettings: Codable, Equatable {
@@ -52,6 +52,8 @@ struct LaunchSettings: Codable, Equatable {
         cdrom = take("--cdrom")
         physicalCD = take("--physical-cdrom")
         if let scsi = take("--scsi-cdrom") { cdrom = scsi; scsiCD = true }
+        if cdrom == "none" && scsiCD == true { cdrom = nil }
+        if rest["--cdrom-channel"] == "scsi" { scsiCD = true; rest["--cdrom-channel"] = nil }
         survey = take("--survey") != nil ? true : nil
         serial = environment["BEIGEBOX_SERIAL"]
         ramMiB = take("--ram-mib").flatMap(Int.init) ?? 64
@@ -74,7 +76,10 @@ struct LaunchSettings: Codable, Equatable {
         if let disk { args += ["--disk", disk] }
         var other = self.other
         if let physicalCD { args += ["--physical-cdrom", physicalCD] } else if let cdrom { args += [scsiCD == true ? "--scsi-cdrom" : "--cdrom", cdrom] }
-        if physicalCD != nil || cdrom == nil || scsiCD == true { other["--cdrom-channel"] = nil }
+        if scsiCD == true {
+            other["--cdrom-channel"] = physicalCD == nil ? nil : "scsi"
+            if physicalCD == nil && cdrom == nil { args += ["--scsi-cdrom", "none"] }
+        }
         if disk == nil { other["--disk-unit"] = nil }
         if let nvram { args += ["--nvram", nvram] }
         if !network { other["--ethernet"] = "off" } else if other["--ethernet"] == nil { other["--ethernet"] = "shared" }

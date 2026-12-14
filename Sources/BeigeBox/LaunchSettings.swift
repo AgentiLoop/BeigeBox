@@ -16,7 +16,7 @@ struct LaunchSettings: Codable, Equatable {
     var cpuSpeed = "1"
     /// `BEIGEBOX_TURBO`; optional so settings saved before the Turbo menu still decode.
     var turbo: Int?
-    var turboLevel: Int { Self.turboModes.contains { $0.0 == turbo } ? turbo! : 0 }
+    var turboLevel: Int { Self.turboModes.first { $0.0 == turbo }?.0 ?? 0 }
     static let turboModes = [(0, "Normal"), (1, "I/O Boost"), (2, "Full CPU (Real-Time)")]
     var jit = true
     var hostRoutines = false
@@ -90,8 +90,13 @@ struct LaunchSettings: Codable, Equatable {
         if !network { other["--ethernet"] = "off" } else if other["--ethernet"] == nil { other["--ethernet"] = "shared" }
         // A blank disk is made only for the image it was asked for.
         if other["--new-disk-mib"] != nil, let disk, FileManager.default.fileExists(atPath: disk) { other["--new-disk-mib"] = nil }
-        for key in other.keys.sorted() { args += [key, other[key]!] }
+        for (key, value) in other.sorted(by: { $0.key < $1.key }) { args += [key, value] }
         if survey == true { args.append("--survey") }
+        let paths: Set<String> = ["--rom", "--disk", "--nvram", "--cdrom", "--scsi-cdrom", "--physical-cdrom", "--usb-storage"]
+        for index in args.indices where paths.contains(args[index]) && index + 1 < args.count {
+            if args[index] == "--scsi-cdrom" && args[index + 1] == "none" { continue }
+            args[index + 1] = URL(fileURLWithPath: (args[index + 1] as NSString).expandingTildeInPath).path
+        }
         return args + ["--steps", "100000000000000", "--display"]
     }
 

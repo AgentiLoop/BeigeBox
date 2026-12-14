@@ -144,7 +144,7 @@ public final class Machine {
     /// The optional USB card (OHCIController.swift): present only once USB storage is attached.
     public private(set) var usb: OHCIController?
     /// The PCI device number of the USB card: the first of the three slots the ROM probes
-    /// on the Grackle bus after its built-in functions (assumed slot IDSEL; see Docs/USB.md).
+    /// on the Grackle bus after its built-in functions (assumed slot IDSEL; see Docs/USB-STORAGE.md).
     public static let usbSlot = 13
     /// Heathrow source of that slot's INTA#. Measured, not documented: the ROM leaves the
     /// card's interrupt-line register 0, and Mac OS X 10.1 with the card in device 13 enables

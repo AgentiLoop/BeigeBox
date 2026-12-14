@@ -25,8 +25,8 @@ final class BPFEthernetLink: EthernetLink {
     let interface: String
 
     /// Darwin's ioctl request encoding (sys/ioccom.h): direction, length, group, number.
-    private static func request(_ direction: UInt32, _ group: Character, _ number: UInt32, _ length: Int) -> UInt {
-        UInt(direction | ((UInt32(length) & 0x1FFF) << 16) | (UInt32(group.asciiValue!) << 8) | number)
+    private static func request(_ direction: UInt32, _ group: UInt8, _ number: UInt32, _ length: Int) -> UInt {
+        UInt(direction | ((UInt32(length) & 0x1FFF) << 16) | (UInt32(group) << 8) | number)
     }
     private static let read: UInt32 = 0x4000_0000, write: UInt32 = 0x8000_0000, void: UInt32 = 0x2000_0000
 
@@ -61,15 +61,15 @@ final class BPFEthernetLink: EthernetLink {
         let bytes = Array(interface.utf8)
         guard bytes.count < 16 else { throw EmulationError.configuration("Ethernet: interface name too long") }
         name.replaceSubrange(0..<bytes.count, with: bytes)
-        try name.withUnsafeMutableBytes { try control(Self.request(Self.write, "B", 108, 32), $0.baseAddress, "attaching") }
+        try name.withUnsafeMutableBytes { try control(Self.request(Self.write, 0x42, 108, 32), $0.baseAddress, "attaching") }
         var one: UInt32 = 1
-        try control(Self.request(Self.write, "B", 112, 4), &one, "immediate mode")      // BIOCIMMEDIATE
-        try control(Self.request(Self.write, "B", 117, 4), &one, "header complete")     // BIOCSHDRCMPLT
+        try control(Self.request(Self.write, 0x42, 112, 4), &one, "immediate mode")      // BIOCIMMEDIATE
+        try control(Self.request(Self.write, 0x42, 117, 4), &one, "header complete")     // BIOCSHDRCMPLT
         var zero: UInt32 = 0
-        _ = beigebox_ioctl(descriptor, Self.request(Self.write, "B", 119, 4), &zero)    // BIOCSSEESENT: not our own frames
-        try control(Self.request(Self.void, "B", 105, 0), nil, "promiscuous mode")      // BIOCPROMISC
+        _ = beigebox_ioctl(descriptor, Self.request(Self.write, 0x42, 119, 4), &zero)    // BIOCSSEESENT: not our own frames
+        try control(Self.request(Self.void, 0x42, 105, 0), nil, "promiscuous mode")      // BIOCPROMISC
         var length: UInt32 = 0
-        try control(Self.request(Self.read, "B", 102, 4), &length, "buffer size")       // BIOCGBLEN
+        try control(Self.request(Self.read, 0x42, 102, 4), &length, "buffer size")       // BIOCGBLEN
         buffer = [UInt8](repeating: 0, count: Int(length))
         _ = fcntl(descriptor, F_SETFL, O_NONBLOCK)
         installFilter(macAddress)
@@ -106,7 +106,7 @@ final class BPFEthernetLink: EthernetLink {
             withUnsafeBytes(of: UInt32(program.count).littleEndian) { filter.replaceSubrange(0..<4, with: $0) }
             withUnsafeBytes(of: UInt(bitPattern: insns.baseAddress)) { filter.replaceSubrange(8..<16, with: $0) }
             filter.withUnsafeMutableBytes {
-                _ = beigebox_ioctl(fd, Self.request(Self.write, "B", 103, 16), $0.baseAddress) // BIOCSETF
+                _ = beigebox_ioctl(fd, Self.request(Self.write, 0x42, 103, 16), $0.baseAddress) // BIOCSETF
             }
         }
     }

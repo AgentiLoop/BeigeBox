@@ -360,6 +360,9 @@ struct BeigeBoxCommand {
         }
         if live {
             guard let device = MTLCreateSystemDefaultDevice() else { throw EmulationError.configuration("No Metal device available") }
+            if graphics == "mach" {
+                print(machine.video.enableMetalDrawing() ? "GPU drawing: Metal fills and copies enabled" : "GPU drawing: unavailable; CPU fallback")
+            }
             let shared = GuestFrame()
             let box = MachineBox(machine)
             let budget = steps
@@ -700,6 +703,7 @@ struct BeigeBoxCommand {
                         let reason = ticks != 0 && ticks == lastTicks ? "guest Ticks stopped" : pages.count == 1 ? "PC never left one page" : ""
                         let hostSeconds = max(0.001, ProcessInfo.processInfo.systemUptime - pacingFrom)
                         let ratio = Double(guestCycles) / rate / hostSeconds
+                        log("DRAW ENGINE: \(m.video.rectangleCount) commands, \(m.video.gpuRectangleCount) completed on GPU")
                         log("HEALTH \(done / 1_000_000)M guest/wall \(String(format: "%.3f", ratio)) pc \(hex(c.pc)) 68k \(hex(c.gpr[24])) ticks \(ticks) (+\(ticks &- lastTicks)) ide0 [\(ide)] cdbs \(m.heathrow.mesh.cdbCount) cuda \(m.cuda.packetCount) rest 1/\(share) idle \(idleFrames) spread \(spread) paths \(repeats) woke \(wokeWorking)/\(wokeInput)/\(wokeSpread) pages \(pages.count) top \(top)" + (reason.isEmpty ? "" : " LOOP? \(reason)"))
                         if !reason.isEmpty && !flagged { log("LOOP? diagnostics:\n\(m.diagnostics())\nDIAG \(c.m68kState)") }
                         flagged = !reason.isEmpty
@@ -708,7 +712,7 @@ struct BeigeBoxCommand {
                         wokeWorking = 0; wokeInput = 0; wokeSpread = 0
                     }
                 }
-                log("Graphics: software INIT patches \(m.softwareDrawingPatches), host QuickDraw spans \(m.acceleratedSpans), Mach64 rectangles \(m.video.rectangleCount)")
+                log("Graphics: software INIT patches \(m.softwareDrawingPatches), host QuickDraw spans \(m.acceleratedSpans), Mach64 rectangles \(m.video.rectangleCount), GPU rectangles \(m.video.gpuRectangleCount)")
                 if !m.guestRoutines.enabled.isEmpty {
                     log("Host routines run: " + m.guestRoutines.enabled.map { "\($0.name) \(m.guestRoutines.runs[$0.name] ?? 0)" }.joined(separator: ", "))
                 }

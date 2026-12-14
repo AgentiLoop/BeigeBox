@@ -618,6 +618,10 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         _ = top("Boot", [item(Self.nextStart, nil),
                          item("Boot as NVRAM Says", #selector(bootDefault)),
                          item("Open Firmware Boot Device…", #selector(chooseBootDevice)),
+                         submenu("Verbose Boot", [
+                             item("Default (Keep Boot Arguments)", #selector(setVerboseBoot(_:)), value: ""),
+                             item("On", #selector(setVerboseBoot(_:)), value: "on"),
+                             item("Off", #selector(setVerboseBoot(_:)), value: "off")]),
                          .separator(),
                          submenu("Direct Boot (Skip the ROM's Firmware)", [
                              item("Off", #selector(setDirectBoot(_:)), value: ""),
@@ -717,6 +721,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             return !changingCD && !(value == "0" && settings.disk != nil && settings.other["--disk-unit"] != "1")
         case #selector(bootDefault): check(settings.other["--boot-device"] == nil && settings.other["--direct-boot"] == nil)
         case #selector(chooseBootDevice): check(settings.other["--boot-device"] != nil)
+        case #selector(setVerboseBoot(_:)): check(value == (settings.other["--verbose-boot"] ?? ""))
         case #selector(setDirectBoot(_:)): check(value == (settings.other["--direct-boot"] ?? ""))
         case #selector(chooseBootArgs): check(settings.other["--boot-args"] != nil); return settings.other["--direct-boot"] != nil
         case #selector(setJIT(_:)): check((value == "on") == settings.jit)
@@ -1033,6 +1038,11 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         guard let answers = ask("Boot Arguments", "The argument string the direct-booted loader receives, such as -v for a verbose boot.",
                                 [("Boot arguments (--boot-args)", settings.other["--boot-args"] ?? "")]) else { return }
         change { $0.other["--boot-args"] = answers[0].isEmpty ? nil : answers[0] }
+    }
+
+    @objc private func setVerboseBoot(_ sender: NSMenuItem) {
+        let value = sender.representedObject as? String ?? ""
+        change { $0.other["--verbose-boot"] = value.isEmpty ? nil : value }
     }
 
     @objc private func toggleSurvey() { change { $0.survey = $0.survey == true ? nil : true } }

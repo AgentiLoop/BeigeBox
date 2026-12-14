@@ -606,6 +606,39 @@ final class JITEngine {
             return false
         case 19:
             switch xo {
+            case 0: // mcrf
+                a.ldr(8, 19, Self.crOffset)
+                a.lsrImm(9, 8, UInt32(28 - (ra >> 2) * 4))
+                a.movImm(10, 15)
+                a.andReg(9, 9, 10)
+                let shift = UInt32(28 - (d >> 2) * 4)
+                a.movImm(10, ~(UInt32(15) << shift))
+                a.andReg(8, 8, 10)
+                a.orrLsl(8, 8, 9, shift)
+                a.str(8, 19, Self.crOffset)
+                return true
+            case 33, 129, 193, 225, 257, 289, 417, 449: // CR logical operations
+                a.ldr(8, 19, Self.crOffset)
+                a.lsrImm(9, 8, UInt32(31 - ra))
+                a.lsrImm(10, 8, UInt32(31 - rb))
+                switch xo {
+                case 33, 449: a.orrReg(9, 9, 10)
+                case 129: a.bicReg(9, 9, 10)
+                case 193, 289: a.eorReg(9, 9, 10)
+                case 225, 257: a.andReg(9, 9, 10)
+                default:
+                    a.movImm(11, .max)
+                    a.eorReg(10, 10, 11)
+                    a.orrReg(9, 9, 10)
+                }
+                a.movImm(10, 1)
+                if xo == 33 || xo == 225 || xo == 289 { a.eorReg(9, 9, 10) }
+                a.andReg(9, 9, 10)
+                a.movImm(10, ~(UInt32(1) << (31 - d)))
+                a.andReg(8, 8, 10)
+                a.orrLsl(8, 8, 9, UInt32(31 - d))
+                a.str(8, 19, Self.crOffset)
+                return true
             case 16, 528: // bclr, bcctr
                 if xo == 528 && d & 4 == 0 { return nil }
                 let notTaken = a.label()

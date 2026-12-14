@@ -541,6 +541,20 @@ final class JITEngine {
             a.emit(0x1B09_7D08) // mul w8, w8, w9
             a.str(8, 19, d * 4)
             return true
+        case 8, 12, 13: // subfic, addic, addic.
+            a.ldr(8, 19, ra * 4)
+            a.movImm(9, simm)
+            if op == 8 { a.emit(0x6B08_0128) } // subs w8, w9, w8
+            else { a.emit(0x2B09_0108) } // adds w8, w8, w9
+            a.ldr(10, 19, Self.xerOffset)
+            a.movImm(11, PowerPC750.carry)
+            a.bicReg(10, 10, 11)
+            a.csel(11, 11, 31, 2) // cs
+            a.orrReg(10, 10, 11)
+            a.str(10, 19, Self.xerOffset)
+            a.str(8, 19, d * 4)
+            if op == 13 { a.cmpImm(8, 0); setField(&a, 0, signed: true) }
+            return true
         case 28, 29: // andi., andis.
             a.ldr(8, 19, d * 4)
             a.movImm(9, op == 28 ? uimm : uimm << 16)

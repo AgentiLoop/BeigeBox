@@ -166,13 +166,35 @@ public final class Machine {
         usb = controller
     }
 
-    /// Optional experimental PCI card; onboard mach64 remains the firmware/live display.
+    /// Optional experimental PCI card, separate from onboard mach64.
     public private(set) var rage128Pro: ATIRage128Pro?
+    public enum DisplayCard: String, Sendable { case mach64, rage128Pro = "rage128p" }
+    public private(set) var displayCard: DisplayCard = .mach64
+
+    /// Choose before boot and before creating a renderer over the selected VRAM.
+    public func selectDisplay(_ card: DisplayCard) throws {
+        if card == .rage128Pro && rage128Pro == nil { try attachRage128Pro() }
+        displayCard = card
+    }
+
+    public var displayMemory: (pointer: UnsafeMutablePointer<UInt8>, size: Int) {
+        if displayCard == .rage128Pro, let card = rage128Pro { return (card.vram, ATIRage128Pro.vramSize) }
+        return (video.vram, ATIRage.vramSize)
+    }
+
+    public func displayState() -> DisplayState? {
+        displayCard == .rage128Pro ? rage128Pro?.displayState() : video.displayState()
+    }
+
+    public var displayDrawCount: UInt64 {
+        displayCard == .rage128Pro ? rage128Pro?.drawCount ?? 0 : video.drawCount &+ UInt64(video.rectangleCount)
+    }
+
     /// Model-assigned slot, separate from onboard video (18) and USB (13).
     public static let rage128ProSlot = 14
 
-    /// Attach before boot so PCI enumeration can discover the card. No Mac ROM or
-    /// firmware/live-window display selection is supplied by this attachment.
+    /// Attach before boot so PCI enumeration can discover the card.
+    /// Attachment alone leaves the onboard display selected.
     public func attachRage128Pro() throws {
         guard rage128Pro == nil else {
             throw EmulationError.configuration("A Rage 128 Pro card is already attached")

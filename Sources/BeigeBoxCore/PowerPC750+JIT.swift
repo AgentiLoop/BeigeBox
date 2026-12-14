@@ -293,11 +293,10 @@ final class JITEngine {
         }
         let count = Int(found.pointee.count)
         guard count > 0 else { return 0 }
-        let stored = UnsafePointer<UInt32>(bitPattern: found.pointee.code - UInt(count * 4))!
-        var index = 1
-        while index < count {
-            if stored[index] != Self.word(host, index) { found.pointee.key = 0; return 0 } // rewritten: compile again next time
-            index += 1
+        let stored = UnsafeRawPointer(bitPattern: found.pointee.code - UInt(count * 4))!
+        if memcmp(stored, host, count * 4) != 0 {
+            found.pointee.key = 0
+            return 0 // rewritten: compile again next time
         }
         var entry = found.pointee.code
         if count > limit {
@@ -415,7 +414,10 @@ final class JITEngine {
         }
         let target = buffer + used
         pthread_jit_write_protect_np(0)
-        words.withUnsafeBytes { if let base = $0.baseAddress { target.copyMemory(from: base, byteCount: words.count * 4) } }
+        // Keep the validation copy in guest byte order for a bulk byte comparison.
+        for (index, word) in words.enumerated() {
+            target.storeBytes(of: word.bigEndian, toByteOffset: index * 4, as: UInt32.self)
+        }
         code.withUnsafeBytes { (target + words.count * 4).copyMemory(from: $0.baseAddress!, byteCount: code.count * 4) }
         pthread_jit_write_protect_np(1)
         sys_icache_invalidate(target, bytes)

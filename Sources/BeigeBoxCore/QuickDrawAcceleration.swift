@@ -61,10 +61,12 @@ public enum QuickDrawAcceleration {
             guard (try? cpu.fetch(cpu.pc &+ UInt32(i * 4))) == instructions[i] else { return 0 }
         }
         let value = cpu.fpr[0]
-        for i in 0..<16 {
-            try! cpu.bus.write(physical + UInt32(i * 8), width: 4, value: UInt32(value >> 32))
-            try! cpu.bus.write(physical + UInt32(i * 8 + 4), width: 4, value: UInt32(truncatingIfNeeded: value))
-        }
+        do {
+            for i in 0..<16 {
+                try cpu.bus.write(physical + UInt32(i * 8), width: 4, value: UInt32(value >> 32))
+                try cpu.bus.write(physical + UInt32(i * 8 + 4), width: 4, value: UInt32(truncatingIfNeeded: value))
+            }
+        } catch { return 0 }
         cpu.gpr[12] = start
         cpu.gpr[10] &-= 8
         cpu.ctr &-= 1

@@ -523,7 +523,210 @@ final class ATIRage128ProTests: XCTestCase {
         XCTAssertEqual(card.drawCount, 1)
     }
 
+    private func texture(_ card: ATIRage128Pro, format: UInt32 = 6, widthLog: UInt32 = 1,
+                         heightLog: UInt32 = 1, flags: UInt32 = 0x4000, base: UInt32 = 8192,
+                         colors: [UInt32] = [0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, .max]) throws {
+        try set(card, 0x1C9C, 0x10)
+        let size = widthLog | max(widthLog, heightLog) << 4 | heightLog << 8
+        let combine: UInt32 = 1 | 4 << 4 | 4 << 10 | 1 << 14 | 6 << 18 | 2 << 25
+        // Program the texture state through a real consecutive-register PM4 packet.
+        let values = [format << 16 | 0x80 | flags, combine, size] + [UInt32](repeating: base, count: 11)
+        try submit(card, [UInt32(values.count - 1) << 16 | 0x1CB0 / 4] + values)
+        let bytes = format == 6 ? 4 : 2
+        for (index, color) in colors.enumerated() {
+            for lane in 0..<bytes {
+                card.vram[Int(base) + index * bytes + lane] = UInt8(truncatingIfNeeded: color >> (lane * 8))
+            }
+        }
+    }
 
+    private func texturedVertex(_ x: Float, _ y: Float, _ s: Float, _ t: Float,
+                                color: UInt32 = .max, rhw: Float? = nil) -> [UInt32] {
+        [x.bitPattern, y.bitPattern, Float(0.5).bitPattern]
+            + (rhw.map { [$0.bitPattern] } ?? []) + [color, s.bitPattern, t.bitPattern]
+    }
+
+    private func textured(_ card: ATIRage128Pro, _ vertices: [[UInt32]], rhw: Bool = false) throws {
+        let payload = [UInt32(rhw ? 0x89 : 0x88), UInt32(vertices.count) << 16 | 0x34] + vertices.flatMap { $0 }
+        try submit(card, [0xC000_2500 | UInt32(payload.count - 1) << 16] + payload)
+    }
+
+    private func texturePoint(_ card: ATIRage128Pro, s: Float, t: Float, color: UInt32 = .max) throws {
+        try textured(card, [texturedVertex(0, 0, s, t, color: color),
+                            texturedVertex(8, 0, s, t, color: color), texturedVertex(0, 8, s, t, color: color)])
+    }
+
+    func testPM4TextureNearestPixelsAndRegisterMirrors() throws {
+        let card = try configured()
+        try rendering(card)
+        try texture(card)
+        XCTAssertEqual(try get(card, 0x3CB0), 0x0006_4080)
+        XCTAssertEqual(try get(card, 0x1CE4), 8192)
+        try textured(card, [texturedVertex(0, 0, 0, 0), texturedVertex(8, 0, 1, 0), texturedVertex(0, 8, 0, 1)])
+        for y in 0..<8 { for x in 0..<8 {
+            let expected: UInt32 = x + y >= 7 ? 0 : x >= 4 ? 0xFF00_FF00 : y >= 4 ? 0xFF00_00FF : 0xFFFF_0000
+            XCTAssertEqual(pixel(card, x, y), expected, "pixel \(x),\(y)")
+        } }
+        XCTAssertEqual(card.drawCount, 1)
+    }
+
+    func testPM4TextureAddressModesOnBothAxes() throws {
+        let card = try configured()
+        try rendering(card)
+        for (mode, s, t, expected): (UInt32, Float, Float, UInt32) in [
+            (0, -0.25, 0.25, 0xFF00_FF00), (0, 1.25, -0.25, 0xFF00_00FF),
+            (1, -0.25, 0.25, 0xFFFF_0000), (1, 1.25, 1.25, 0xFFFF_FFFF),
+            (2, -100, 100, 0xFF00_00FF), (2, 100, -100, 0xFF00_FF00)
+        ] {
+            try texture(card, flags: 0x4000 | mode << 8 | mode << 11)
+            try texturePoint(card, s: s, t: t)
+            XCTAssertEqual(pixel(card, 1, 1), expected)
+        }
+    }
+
+    func testPM4TextureBilinearCentersEdgesAndRectangularPitch() throws {
+        let card = try configured()
+        try rendering(card)
+        try texture(card, flags: 0x4012)
+        try texturePoint(card, s: 0.5, t: 0.5)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFF80_8080)
+        try texturePoint(card, s: 0.25, t: 0.25)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFFFF_0000)
+        try texturePoint(card, s: 0, t: 0.25)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFF80_8000)
+        try texture(card, flags: 0x5212)
+        try texturePoint(card, s: 0, t: 0)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFFFF_0000)
+        try texture(card, widthLog: 2, heightLog: 0, colors: [0xFF11_2233, 0xFF44_5566, 0xFF77_8899, 0xFFAA_BBCC])
+        try texturePoint(card, s: 0.625, t: 0.5)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFF77_8899)
+    }
+
+    func testPM4TextureFormatsAndLastVRAMTexel() throws {
+        let card = try configured()
+        try rendering(card)
+        for (format, raw, expected): (UInt32, UInt32, UInt32) in [
+            (3, 0xFC00, 0xFFFF_0000), (3, 0x03E0, 0x0000_FF00),
+            (4, 0x07E0, 0xFF00_FF00), (15, 0x812F, 0x8811_22FF), (6, 0x1234_5678, 0x1234_5678)
+        ] {
+            try texture(card, format: format, widthLog: 0, heightLog: 0, colors: [raw])
+            try texturePoint(card, s: 0.5, t: 0.5)
+            XCTAssertEqual(pixel(card, 1, 1), expected)
+        }
+        try texture(card, widthLog: 3, heightLog: 0, base: UInt32(ATIRage128Pro.vramSize - 32),
+                    colors: [UInt32](repeating: 0xDEAD_BEEF, count: 8))
+        try texturePoint(card, s: 0.9375, t: 0.5)
+        XCTAssertEqual(pixel(card, 1, 1), 0xDEAD_BEEF)
+    }
+
+    func testPM4TexturePerspectiveDiffersFromAffineAndAcceptsExtremeRHW() throws {
+        let card = try configured()
+        try rendering(card)
+        let vertices = [texturedVertex(0, 0, 0, 0.25, rhw: 1),
+                        texturedVertex(8, 0, 1, 0.25, rhw: 8), texturedVertex(0, 8, 0, 0.25, rhw: 1)]
+        try texture(card)
+        try textured(card, vertices, rhw: true)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFFFF_0000)
+        try set(card, 0x1CB0, 0x0006_0080)
+        try textured(card, vertices, rhw: true)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFF00_FF00)
+        for q: Float in [.leastNonzeroMagnitude, .greatestFiniteMagnitude] {
+            try textured(card, [texturedVertex(0, 0, 0.25, 0.25, rhw: q),
+                                texturedVertex(8, 0, 0.25, 0.25, rhw: q), texturedVertex(0, 8, 0.25, 0.25, rhw: q)], rhw: true)
+            XCTAssertEqual(pixel(card, 1, 1), 0xFFFF_0000)
+        }
+    }
+
+    func testPM4TextureCombinerModesAndConstantAlpha() throws {
+        let card = try configured()
+        try rendering(card)
+        try texture(card, widthLog: 0, heightLog: 0, colors: [0x8080_4020])
+        for (op, expected): (UInt32, UInt32) in [
+            (1, 0x8080_4020), (2, 0x8040_80FF), (3, 0x4020_2020), (6, 0xFFC0_C0FF)
+        ] {
+            try set(card, 0x1CB4, op | 4 << 4 | 4 << 10 | op << 14 | 6 << 18 | 2 << 25)
+            try texturePoint(card, s: 0, t: 0, color: 0x8040_80FF)
+            XCTAssertEqual(pixel(card, 1, 1), expected)
+        }
+        try set(card, 0x1CB4, 9 | 4 << 4 | 4 << 10 | 2 << 14 | 6 << 18 | 1 << 25)
+        try set(card, 0x1D34, 0x3300_0000)
+        try texturePoint(card, s: 0, t: 0, color: 0x8040_80FF)
+        XCTAssertEqual(pixel(card, 1, 1), 0x3360_608F)
+        try set(card, 0x1CB4, 1 | 4 << 4 | 4 << 10 | 6 << 18 | 1 << 25)
+        try texturePoint(card, s: 0, t: 0)
+        XCTAssertEqual(pixel(card, 1, 1), 0x8080_4020) // Disabled alpha combiner passes texture alpha.
+    }
+
+    func testPM4TextureAlphaTestPrecedesDepthAndBlending() throws {
+        let card = try configured()
+        try rendering(card)
+        try triangle(card, color: 0xFF00_00FF)
+        try texture(card, widthLog: 0, heightLog: 0, colors: [0x80FF_0000])
+        try set(card, 0x1C90, 4096)
+        try set(card, 0x1C94, 2)
+        try set(card, 0x1C98, 0x70)
+        try set(card, 0x1C9C, 0x613)
+        try set(card, 0x1CA0, 0x0554_0280)
+        try texturePoint(card, s: 0, t: 0)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFF00_00FF)
+        XCTAssertEqual(card.vram[4096 + 35], 0)
+        try set(card, 0x1CA0, 0x0454_0280)
+        try texturePoint(card, s: 0, t: 0)
+        XCTAssertEqual(pixel(card, 1, 1), 0xBF80_007F)
+        XCTAssertEqual(card.vram[4096 + 35], 0x80)
+    }
+
+    func testPM4TextureUnsupportedStatesAreAtomicAndRecover() throws {
+        let card = try configured()
+        try rendering(card)
+        for (register, value): (UInt32, UInt32) in [
+            (0x1CB0, 0x0006_4000), (0x1CB0, 0x0006_4084), (0x1CB0, 0x0006_4082),
+            (0x1CB0, 0x0006_4380), (0x1CB0, 0x0006_5880), (0x1CB0, 0x0002_4080),
+            (0x1CB0, 0x0006_4480), (0x1CB8, 0x1BB), (0x1CB8, 0x10000),
+            (0x1CB4, 0), (0x1CBC, 8193), (0x1CBC, UInt32(ATIRage128Pro.vramSize)),
+            (0x1CC0, 8224), (0x1C9C, 0x30), (0x1BC4, 0x200)
+        ] {
+            try texture(card)
+            let old = try get(card, register)
+            try set(card, register, value)
+            XCTAssertThrowsError(try texturePoint(card, s: 0, t: 0), "register \(register), value \(value)")
+            XCTAssertEqual(card.drawCount, 0)
+            XCTAssertEqual(pixel(card, 1, 1), 0)
+            XCTAssertEqual(try get(card, 0x07B8), 192)
+            try set(card, register, old)
+        }
+        try texturePoint(card, s: 0, t: 0)
+        XCTAssertEqual(pixel(card, 1, 1), 0xFFFF_0000)
+    }
+
+    func testPM4TextureInvalidVerticesAndAliasedTargetsDrawNothing() throws {
+        let card = try configured()
+        try rendering(card)
+        try texture(card)
+        let first = [texturedVertex(0, 0, 0, 0), texturedVertex(8, 0, 1, 0), texturedVertex(0, 8, 0, 1)]
+        for s: Float in [.nan, .infinity, 8193] {
+            XCTAssertThrowsError(try textured(card, first + [texturedVertex(0, 0, 0, 0),
+                texturedVertex(8, 0, 1, 0), texturedVertex(0, 8, s, 1)]))
+        }
+        try set(card, 0x1CB0, 0x0006_0080)
+        XCTAssertThrowsError(try textured(card, first))
+        for q: Float in [0, -1, .nan, .infinity] {
+            XCTAssertThrowsError(try textured(card, [texturedVertex(0, 0, 0, 0, rhw: 1),
+                texturedVertex(8, 0, 1, 0, rhw: 1), texturedVertex(0, 8, 0, 1, rhw: q)], rhw: true))
+        }
+        try set(card, 0x1CB0, 0x0006_4080)
+        for offset in Swift.stride(from: UInt32(0x1CBC), through: 0x1CE4, by: 4) { try set(card, offset, 0) }
+        XCTAssertThrowsError(try textured(card, first))
+        try texture(card)
+        try set(card, 0x1C90, 8192)
+        try set(card, 0x1C94, 2)
+        try set(card, 0x1C98, 0x70)
+        try set(card, 0x1C9C, 0x13)
+        XCTAssertThrowsError(try textured(card, first))
+        XCTAssertEqual(card.drawCount, 0)
+        XCTAssertEqual(pixel(card, 1, 1), 0)
+        XCTAssertEqual(card.vram[8194], 255)
+    }
 
 
     func testResetKeepsVRAMButClearsConfigurationAndScanout() throws {

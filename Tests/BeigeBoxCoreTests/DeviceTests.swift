@@ -330,13 +330,13 @@ final class DeviceTests: XCTestCase {
                 }
                 for _ in 0..<count { one.tick() }
                 many.tick(count)
-                let fields = { (via: VIA6522) in
-                    [try! via.read(offset: 4, width: 1), try! via.read(offset: 5, width: 1),
-                     try! via.read(offset: 8, width: 1), try! via.read(offset: 9, width: 1)]
+                let fields = { (via: VIA6522) throws in
+                    [try via.read(offset: 4, width: 1), try via.read(offset: 5, width: 1),
+                     try via.read(offset: 8, width: 1), try via.read(offset: 9, width: 1)]
                 }
                 XCTAssertEqual(one.interruptFlags, many.interruptFlags,
                                "flags differ after \(count) ticks, mode \(mode)")
-                XCTAssertEqual(fields(one), fields(many), "counters differ after \(count) ticks, mode \(mode)")
+                XCTAssertEqual(try fields(one), try fields(many), "counters differ after \(count) ticks, mode \(mode)")
             }
         }
     }

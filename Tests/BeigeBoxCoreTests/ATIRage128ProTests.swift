@@ -313,7 +313,7 @@ final class ATIRage128ProTests: XCTestCase {
         try set(card, 0x1404, UInt32(ATIRage128Pro.vramSize - 16))
         XCTAssertThrowsError(try set(card, 0x143C, 2 << 16 | 8))
         try set(card, 0x1404, 0)
-        try set(card, 0x16C4, 6) // Unsupported patterned brush.
+        try set(card, 0x16C4, 0x0A06) // Unsupported color patterned brush.
         XCTAssertThrowsError(try set(card, 0x143C, 2 << 16 | 2))
         XCTAssertThrowsError(try card.memoryWrite(mmio + 0x140C, width: 2, value: 1))
         XCTAssertEqual(card.drawCount, 0)

@@ -472,6 +472,7 @@ struct BeigeBoxCommand {
                         }
                     }
                     let started = ProcessInfo.processInfo.systemUptime
+                    let inputWasActive = m.cuda.inputNeedsPacing
                     var cyclesBefore = m.cpu.elapsedCycles
                     let commands = m.heathrow.ide[0].commandTotal &+ m.heathrow.ide[1].commandTotal
                         &+ UInt64(m.heathrow.mesh.cdbCount)
@@ -651,7 +652,13 @@ struct BeigeBoxCommand {
                     // run ahead of that would hear its own sound slowed down. Nothing waits
                     // for the sound itself any more.
                     let sounding = now < audioActiveUntil
-                    if turbo || (!sounding && (!resting || diskWorking || heldCycles >= elapsedGuest)) {
+                    let interacting = inputWasActive || m.cuda.inputNeedsPacing || shared.inputCount != inputs
+                    if interacting {
+                        // A physical click/key hold must not become seconds of guest time.
+                        // Pace even during redraws and Turbo, through the release packet.
+                        deadline = max(deadline, started) + Double(elapsedGuest) / rate
+                        shared.rest(upTo: deadline - now, unlessInputChangedSince: inputs)
+                    } else if turbo || (!sounding && (!resting || diskWorking || heldCycles >= elapsedGuest)) {
                         // Disk work may burst at full speed; reset the deadline so pacing
                         // resumes without catch-up when the disk activity window expires.
                         // A redraw the window is waiting for is likewise done as fast as the

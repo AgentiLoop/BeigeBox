@@ -7,6 +7,7 @@ final class MetalRectangle {
     private let queue: MTLCommandQueue
     private let fill: MTLComputePipelineState
     private let scratch: MTLBuffer
+    private let raster: MTLComputePipelineState
     private(set) var operations = 0
 
     init?(pointer: UnsafeMutablePointer<UInt8>, size: Int) {
@@ -24,13 +25,88 @@ final class MetalRectangle {
                   uint address = p[0] + row * p[1] + column;
                   v[address] = uchar(p[4] >> ((column % p[5]) * 8));
               }
+              uint mixPixel(uint code, uint d, uint s) {
+                  switch (code) {
+                      case 0: return ~d; case 1: return 0; case 2: return ~0u; case 3: return d;
+                      case 4: return ~s; case 5: return d ^ s; case 6: return ~d ^ s; case 7: return s;
+                      case 8: return ~d | ~s; case 9: return d | ~s; case 10: return ~d | s;
+                      case 11: return d | s; case 12: return d & s; case 13: return ~d & s;
+                      case 14: return d & ~s; default: return ~d & ~s;
+                  }
+              }
+              kernel void rectangleRaster(device uchar *v [[buffer(0)]],
+                                          constant uint *p [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+                  if (i >= p[2] * p[3]) return;
+                  uint row = i / p[2], column = i % p[2];
+                  uint address = p[0] + row * p[1] + column * p[4];
+                  uint x = p[5] + column, y = p[6] + row * p[7];
+                  bool fg = true;
+                  if (p[8] != 0) {
+                      uint line = y & 7, bits = (line < 4 ? p[9] : p[10]) >> ((line & 3) * 8);
+                      fg = ((bits >> (p[11] != 0 ? x & 7 : 7 - (x & 7))) & 1) != 0;
+                  }
+                  uint s = fg ? p[12] : p[13], old = 0;
+                  for (uint k = 0; k < p[4]; ++k) old |= uint(v[address + k]) << (k * 8);
+                  if (p[17] == 1) return;
+                  if (p[17] == 4 || p[17] == 5) {
+                      bool equal = ((p[18] != 0 ? s : old) & p[20]) == (p[19] & p[20]);
+                      if (p[17] == 5 ? equal : !equal) return;
+                  }
+                  uint value = (old & ~p[16]) | (mixPixel(fg ? p[14] : p[15], old, s) & p[16]);
+                  for (uint k = 0; k < p[4]; ++k) v[address + k] = uchar(value >> (k * 8));
+              }
               """, options: nil),
               let function = library.makeFunction(name: "rectangleFill"),
-              let fill = try? device.makeComputePipelineState(function: function) else { return nil }
+              let fill = try? device.makeComputePipelineState(function: function),
+              let rasterFunction = library.makeFunction(name: "rectangleRaster"),
+              let raster = try? device.makeComputePipelineState(function: rasterFunction) else { return nil }
         self.memory = memory
         self.queue = queue
         self.fill = fill
         self.scratch = scratch
+        self.raster = raster
+    }
+
+    /// Constant-colour and monochrome-pattern rectangles, including all sixteen mixes,
+    /// write masks and colour comparisons. Disjoint destination pixels may run in parallel.
+    func draw(_ op: ATIRage.Rectangle) -> Bool {
+        guard !op.usesHost, !op.monoBlit, op.foregroundSource <= 1,
+              op.monoPattern == nil || op.backgroundSource <= 1 else { return false }
+        let firstColumn = max(0, op.xStep > 0 ? op.left - op.x : op.x - op.right)
+        let lastColumn = min(op.width - 1, op.xStep > 0 ? op.right - op.x : op.x - op.left)
+        let firstRow = max(0, op.yStep > 0 ? op.top - op.y : op.y - op.bottom)
+        let lastRow = min(op.height - 1, op.yStep > 0 ? op.bottom - op.y : op.y - op.top)
+        guard firstColumn <= lastColumn, firstRow <= lastRow else { return true }
+        let columns = lastColumn - firstColumn + 1, rows = lastRow - firstRow + 1
+        guard columns * rows * op.bytes >= 65536,
+              rows == 1 || op.destinationPitch >= columns else { return false }
+        let x = op.x + (op.xStep > 0 ? firstColumn : lastColumn) * op.xStep
+        let y = op.y + firstRow * op.yStep
+        let start = op.destination + (y * op.destinationPitch + x) * op.bytes
+        let stride = op.yStep * op.destinationPitch * op.bytes
+        let end = start + (rows - 1) * stride
+        guard min(start, end) >= 0, max(start, end) <= memory.length - columns * op.bytes,
+              let command = queue.makeCommandBuffer(),
+              let encoder = command.makeComputeCommandEncoder() else { return false }
+        let pattern = op.monoPattern ?? 0
+        var parameters: [UInt32] = [UInt32(start), UInt32(truncatingIfNeeded: stride), UInt32(columns), UInt32(rows),
+            UInt32(op.bytes), UInt32(x), UInt32(y), UInt32(truncatingIfNeeded: op.yStep),
+            op.monoPattern == nil ? 0 : 1, UInt32(truncatingIfNeeded: pattern), UInt32(pattern >> 32),
+            op.firstPixelAtLSB ? 1 : 0, op.foregroundSource == 0 ? op.backgroundColor : op.foregroundColor,
+            op.backgroundSource == 0 ? op.backgroundColor : op.foregroundColor,
+            op.foregroundMix, op.backgroundMix, op.writeMask, op.compareFunction,
+            op.compareSource ? 1 : 0, op.compareColor, op.compareMask]
+        encoder.setComputePipelineState(raster)
+        encoder.setBuffer(memory, offset: 0, index: 0)
+        encoder.setBytes(&parameters, length: parameters.count * 4, index: 1)
+        encoder.dispatchThreads(MTLSize(width: columns * rows, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: raster.threadExecutionWidth, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        precondition(command.status == .completed, "Metal raster failed: \(String(describing: command.error))")
+        operations += 1
+        return true
     }
 
     /// Rows have already been bounds-checked. Copies preserve CPU memmove ordering even

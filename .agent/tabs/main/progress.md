@@ -1,3 +1,10 @@
+# System Profiler cycle 2 — PCI class-code client regression
+
+- Commit 06aa25f adds DirectBootTests.testPCIClassCodesReachClientBuffersInBothGraphicsModes: walks PCI node 21 children via child/peer with both softwareDrawing settings, getproplen/getprop class-code into emulated RAM, checks exact BE bytes from Heathrow/video config offset 8, buffer sentinel, mac-io first halfword 0x00FF (the lhz SPDisplaysReporter faulted on).
+- Release build passed (/tmp/tiger-sp-client-build.log); 224 focused DirectBootTests|Rage128 tests passed (/tmp/tiger-sp-client-tests.log).
+- Not guest-verified: live VM PID 19824 (/tmp/tiger-mach-diagnosis-2347.img, older binary) left untouched per user. System Profiler needs a fresh boot with the new binary, only when authorized.
+- Tool note: diff_apply with source + zero line numbers splits the first line; use edit/old_string.
+
 # Cycle 11 — explicit HW_DEBUG compatibility approximation
 
 - Commits: 3f44627 (opaque latch), 7df79be (regressions), df976c5 (documentation). Release build passed; 213 focused tests passed (/tmp/tiger-debug-latch-build.log, /tmp/tiger-debug-latch-tests.log).
@@ -613,3 +620,54 @@ Budget: no time limit, unlimited cycles
 - Crash: SPDisplaysReporter showEDID+736 (file offset 0x23fc `lhz r0,0(r3)`) after `[[props objectForKey:@"class-code"] bytes]` returned nil. Any IOPCIDevice without class-code crashes it.
 - Host direct-boot mac-io node (OpenFirmwareClient node 13) lacked PCI identity. Commit 5ee0a3b publishes vendor-id/device-id/revision-id/class-code from Heathrow config (0x106B/0x0010/1/0xFF0000). Release build OK; 223 DirectBoot|Rage128 tests pass.
 - Not yet verified in guest: needs a fresh boot with the new binary (running VM uses old binary; not restarted).
+
+## Cycle 1 — 2026-12-15 00:01
+I found the cause of the System Profiler crash and committed a fix (5ee0a3b). It hasn't been tested inside Tiger yet.
+
+**Cause:** your crash log shows System Profiler failing in the Displays section. That code reads a PCI property called `class-code` from every PCI device and doesn't check whether it exists. The Heathrow I/O controller (`mac-io`) entry in the device tree BeigeBox builds for direct boot had no PCI identity properties, so System Profiler crashed on it. I read your log from a copy of the disk, so the running VM wasn't touched.
+
+**Fix:** the `mac-io` entry now carries the same PCI identity values as BeigeBox's emulated Heathrow chip. I added a test for it; the release build passes, and all 223 focused tests pass.
+
+**What's left:**
+- The running VM (PID 19824) still uses the old build. I didn't restart it. Next time you boot Tiger, open System Profiler → Graphics/Displays to confirm the crash is gone. If it still fails, the new crash log will show where.
+- Native Rage Pro acceleration is still unsolved. Input and colour correctness still haven't been checked.
+
+There's no parity folder configured, so nothing was mirrored. I've saved progress notes and the finding to project memory.
+
+## Cycle 2 — 2026-12-15 00:08
+I added a regression test for the System Profiler crash fix and committed it as 06aa25f. The fix still hasn't been tested inside Tiger.
+
+**Not done: the Mac OS X 10.1 boot.** The message that started this turn asks me to boot `osx_101_5g64_install.iso` with a blank 2 GB disk, Turbo, XHD and JIT. My saved notes say that request was replaced by the Tiger work, and you told me not to launch new VMs without clear permission. So I didn't create the disk or start the 10.1 installer. Tell me if you want it now.
+
+**What the test does:** it reads `class-code` through the firmware interface, the same way BootX does, for the two devices on the PCI bus (the Heathrow I/O controller and the video card). It checks the exact bytes, makes sure nothing is written past the 4-byte buffer, and runs with software drawing on and off. For Heathrow, it checks that the first two bytes are `0x00FF`, which is the read System Profiler crashed on.
+
+**Results:**
+- Release build passed (`/tmp/tiger-sp-client-build.log`).
+- All 224 focused `DirectBootTests|Rage128` tests passed (`/tmp/tiger-sp-client-tests.log`).
+- I committed only the test file. Your other changes, including the previously staged progress file, were not included.
+
+**Still open for Tiger 10.4.11:**
+- **System Profiler in the guest:** this needs a fresh boot with the new build. Your running session (PID 19824) uses an older build and I left it untouched.
+- **Input and colours:** not checked yet.
+- **Rage Pro acceleration:** it's still turned off on the recovery copy. Turning it back on stalls at the kernel panic found earlier.
+
+I also recorded this cycle in `.agent/tabs/main/progress.md`.
+
+## Cycle 3 — 2026-12-15 00:08
+AUTOPILOT: BLOCKED. I made no change and no commit this cycle. Every useful next step for Tiger 10.4.11 needs a new emulator run, and I promised not to start one without your clear go-ahead.
+
+**Done in earlier cycles (not yet tested in Tiger):** the System Profiler crash fix (5ee0a3b) and its regression test (06aa25f). The release build passes and all 224 focused tests pass.
+
+**Why everything left needs a run:**
+1. **System Profiler check:** your current session (PID 19824, `/tmp/tiger-mach-diagnosis-2347.img`) is still running an older build without the fix. Testing it means booting a copy with the new build, or you restarting your session yourself.
+2. **Input and colours:** these can only be checked on the screen of a running Tiger.
+3. **Rage Pro acceleration:** the next clue is a stall inside the kernel's panic code at PC `0x26910`, and capturing it takes a fresh debug boot.
+
+**What I need from you (any one):**
+- **(a)** Permission to boot a separate headless copy of the recovery disk with the new build. Your desktop session wouldn't be touched. It would capture a screenshot and the System Profiler result.
+- **(b)** Open System Profiler → Graphics/Displays yourself after your next reboot with the current build, and leave any new crash log on the Desktop.
+- **(c)** Say whether you still want the Mac OS X 10.1 ISO boot (blank 2 GB disk, Turbo, XHD, JIT). I haven't started it.
+
+No parity folder is configured, so nothing was mirrored. Your uncommitted files are untouched.
+
+Session ended — blocked — needs the user after 3 cycle(s) (2026-12-15 00:08)

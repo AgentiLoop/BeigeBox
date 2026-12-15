@@ -171,6 +171,32 @@ final class DirectBootTests: XCTestCase {
         XCTAssertNotEqual(try call("set-colors", [2, 255, 0x5000]), 0)
         XCTAssertNotEqual(try call("missing-method", []), 0)
     }
+    func testSoftwareFirmwareDisplayKeepsBigEndianFramebuffer() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        machine.softwareDrawing = true
+        machine.video.mach64Enabled = false
+        machine.video.requireSoftwareDrawing = true
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        for name in ["name", "compatible"] {
+            let result = try interpret("\" \(name)\" 6 get-package-property", returns: 4, machine: machine, client: client)
+            XCTAssertEqual(Array(result.prefix(3)), [0, 0, 8])
+            XCTAssertEqual(Array(machine.bus.ram[Int(result[3])..<(Int(result[3]) + 8)]), Array("display\0".utf8))
+        }
+        XCTAssertEqual(try interpret("\" screen\" open-dev ihandle>phandle", returns: 2, machine: machine, client: client), [0, 6])
+        let base = OpenFirmwareClient.displayFramebufferBase
+        for (name, value): (String, UInt32) in [("address", base), ("AAPL,address", base),
+                                               ("width", 1024), ("height", 768), ("depth", 32), ("linebytes", 4096)] {
+            XCTAssertEqual(try interpret("\" \(name)\" 6 get-package-property drop decode-int nip nip",
+                                         returns: 2, machine: machine, client: client), [0, value], name)
+        }
+        try machine.bus.write(base, value: 0x0012_3456)
+        XCTAssertEqual((0..<4).map { machine.video.vram[$0] }, [0x56, 0x34, 0x12, 0])
+        XCTAssertEqual(try machine.bus.read(base), 0x0012_3456)
+        XCTAssertFalse(machine.video.mach64Enabled)
+    }
+
     func testRage128FirmwareTreeMatchesSelectedPCIFramebuffer() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }

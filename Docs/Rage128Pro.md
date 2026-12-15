@@ -203,7 +203,52 @@ Build passed with linked-library deployment-target warnings. The full suite
 was not rerun; earlier recorded failures remain unresolved. No hardware-oracle
 or Tiger native-driver validation was performed for this increment.
 
-### 
+### GUI soft reset and clock-force controls
+
+GEN_RESET_CNTL (0x00F0) accepts only SOFT_RESET_GUI, bit 0. Assertion
+synchronously discards an incomplete PM4 packet. The reset level reads back
+until software clears it. While held, engine/render register writes, both FIFO
+ports and PM4 mode writes reject explicitly through direct, mirrored and
+indirect access. Reads remain available. Clearing reset permits fresh packets
+and drawing with retained state.
+
+This bounded model preserves completed VRAM pixels, drawCount, engine/render
+registers, PM4 mode and display state. CPU framebuffer writes remain available.
+Unsupported reset bits reject before changing the reset level or pending packet.
+Byte, halfword and word lanes share MMIO, mirrored MMIO, direct I/O and
+MM_INDEX/MM_DATA routing. Full device reset remains distinct: it disables
+PCI decoding and clears the register banks while retaining VRAM.
+
+MCLK_CNTL at indexed clock register 15 accepts FORCE_GCP and FORCE_PIPE3D_CP
+(bits 16 and 17, mask 0x00030000). These are retained controls, not simulated
+clocks. Existing write-enable and lane rules apply; other bits, including
+FORCE_RCP, remain unsupported. GUI reset does not clear this bank.
+
+Reference check: the NetBSD xsrc copies of X.Org r128_reg.h define the reset
+register/bit at lines 627–632 and MCLK index/force bits at lines 712–715.
+The netbsd-7 r128_accel.c R128EngineReset routine (lines 137–161) flushes,
+saves controls, forces clocks, asserts/releases GUI reset with readbacks and
+restores controls. The sources were retrieved for this check; earlier chat
+citation markers without corresponding retrieval were unsupported. These
+references establish encodings and a driver sequence, not hardware-exact
+state retention, reset timing or Tiger compatibility.
+
+```text
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_reg.h
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xf86-video-r128/dist/src/r128_accel.c
+```
+
+Eight Rage128ResetTests passed on December 14, 2026 at 19:18:47. Coverage
+includes the driver-style sequence, partial-packet cancellation and recovery,
+held-reset submission rejection, completed pixels/display preservation,
+register lanes/routing, invalid-bit atomicity, MCLK write-enable and masks,
+and full reset/PCI decode gates. The graphics regression command below passed
+161 tests, with 2 skipped and zero failures at 19:19:13. Logs:
+`/tmp/rage128-reset-tests.log` and `/tmp/rage128-reset-graphics.log`.
+The implementation build passed with linked-library deployment-target warnings.
+The full suite was not rerun; earlier recorded failures remain unresolved.
+No hardware-oracle or Tiger native-driver validation was performed. 
+
 
 ### PM4 and triangles
 
@@ -274,6 +319,7 @@ Supported indices and accepted masks:
 | 4–7 | PPLL_DIV_0 through PPLL_DIV_3 | 0x000707FF: feedback/post divider |
 | 8 | VCLK_ECP_CNTL | 0x00000303: source and ECP divider |
 | 9 | HTOTAL_CNTL | Zero only |
+| 15 | MCLK_CNTL | 0x00030000: FORCE_GCP and FORCE_PIPE3D_CP; no clock timing |
 
 Post-divider encoding 5 and VCLK source selections other than 0/3 are rejected.
 Unsupported indices and enabled writes with unsupported bits throw without

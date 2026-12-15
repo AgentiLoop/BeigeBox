@@ -134,4 +134,48 @@ final class Radeon3DTests: XCTestCase {
         try c.drawRectangle()
         XCTAssertEqual((0..<4).map { c.vram[$0] }, [0x56, 0xBB, 0x12, 0xFF])
     }
+    func testNarrowRowUploadAndOverlappingRedrawFeedTextureWithoutColorCorruption() throws {
+        let c = card(endian: 0)
+        c.put(0x146C, 0x42CC_36F3)
+        c.put(0x16E8, 0x3FFF_3FFF)
+        c.put(0x1428, 0x80 | 1 << 22)
+        c.put(0x142C, 0x40 | 1 << 22)
+        for offset in [0x15B0, 0x1408] {
+            try c.writeRegister(offset, width: 4, value: UInt32(96).byteSwapped)
+        }
+        c.put(0x15D4, 2)
+        for y in 0..<4 { for x in 0..<4 {
+            let p = 0x20000 + y * 96 + x * 4
+            for (k, byte) in [UInt8(255), UInt8(32 + x * 16), UInt8(64 + y * 16), UInt8(96)].enumerated() {
+                c.vram[p + k] = byte
+            }
+        } }
+        c.put(0x140C, 4); c.put(0x1410, 4)
+        try c.drawRectangle()
+        // Redraw three pixels one position right inside the uploaded backing store.
+        c.put(0x1428, 0x40 | 1 << 22)
+        try c.writeRegister(0x15B0, width: 4, value: UInt32(96).byteSwapped)
+        c.put(0x15D4, 0)
+        c.put(0x141C, 1); c.put(0x140C, 3)
+        try c.drawRectangle()
+        c.put(0x1C38, 1 << 4 | 1 << 12)
+        c.put(0x1C50, 1 << 8)
+        c.put(0x1C58, 0xC6)
+        c.put(0x1C5C, 0x10000)
+        c.put(0x1D04, 3 << 16 | 3)
+        c.put(0x1D08, 64) // 96-byte texture rows.
+        c.put(0x1C60, 10 << 10 | 1 << 23)
+        c.put(0x1C64, 5 << 8 | 1 << 23)
+        try quad(c, color: 0xFFFF_FFFF, textured: true)
+        for y in 0..<4 {
+            for x in 0..<4 {
+                let sourceX = max(0, x - 1)
+                XCTAssertEqual(pixelBytes(c, x: x, y: y),
+                               [96, UInt8(64 + y * 16), UInt8(32 + sourceX * 16), 255])
+            }
+            XCTAssertEqual(pixelBytes(c, x: 4, y: y), [0, 0, 0, 0])
+            XCTAssertEqual((16..<96).map { c.vram[0x10000 + y * 96 + $0] },
+                           [UInt8](repeating: 0, count: 80))
+        }
+    }
 }

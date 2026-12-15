@@ -133,6 +133,37 @@ final class Radeon7000Tests: XCTestCase {
         }
     }
 
+    func testVerticalBlankInterruptRaisesAndAcknowledges() throws {
+        let (machine, card) = try mapped()
+        card.verticalBlank()
+        XCTAssertFalse(card.interruptAsserted)          // not enabled
+        try write(machine, 0x40, 0x0200_0011)
+        XCTAssertTrue(card.interruptAsserted)
+        machine.updateInterrupts()
+        XCTAssertNotEqual(machine.heathrow.interruptLevels[0] & 1 << Machine.radeon7000Interrupt, 0)
+        try write(machine, 0x44, 1)                     // acknowledge
+        XCTAssertFalse(card.interruptAsserted)
+        try write(machine, 0x44, 0x0400_0000)           // SW_INT_FIRE
+        XCTAssertEqual(try read(machine, 0x44) & 0x0200_0000, 0x0200_0000)
+        XCTAssertTrue(card.interruptAsserted)
+    }
+
+    func testScratchRegistersWriteBackThroughPCIGART() throws {
+        let (machine, card) = try mapped()
+        // GART: card 0x04000000.. -> table at physical 0x8000, entry 2 -> page 0x00030000.
+        try machine.bus.write(0x8000 + 8, value: UInt32(0x0003_0000).byteSwapped)
+        try write(machine, 0x1D8, 0x8000); try write(machine, 0x1DC, 0x0400_0000)
+        try write(machine, 0x1E0, 0x0BFF_FFFF); try write(machine, 0x1D0, 1)
+        try write(machine, 0x774, 0x0400_2000)
+        try write(machine, 0x15E0, 0x11)              // UMSK clear: no copy
+        XCTAssertEqual(try machine.bus.read(0x3_0000), 0)
+        try write(machine, 0x770, 1)
+        try write(machine, 0x15E0, 0x12)
+        XCTAssertEqual(try machine.bus.read(0x3_0000), UInt32(0x12).byteSwapped) // little-endian in memory
+        XCTAssertEqual(try read(machine, 0x15E0), 0x12)
+        XCTAssertEqual(card.scratchWritebacks, 1)
+    }
+
     func testPrimaryDACReportsAttachedMonitorLoad() throws {
         let (machine, _) = try mapped()
         try write(machine, 0x58, 0xFF00_410A)

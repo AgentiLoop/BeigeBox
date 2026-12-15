@@ -72,6 +72,10 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     public internal(set) var indirectBuffers: UInt64 = 0
     /// Reads a big-endian word of guest physical memory, for CP and GART fetches.
     public var systemMemory: ((UInt32) throws -> UInt32)?
+    /// Writes a big-endian word of guest physical memory (scratch write-back).
+    public var systemStore: ((UInt32, UInt32) throws -> Void)?
+    /// Scratch register write-backs performed.
+    public internal(set) var scratchWritebacks: UInt64 = 0
     /// Called for every register write (offset, register-order value) when set; for
     /// bring-up traces (BEIGEBOX_RADEON_TRACE).
     public var writeTrace: ((Int, UInt32) -> Void)?
@@ -321,7 +325,6 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         0x2084, 0x2140, 0x3258,
         // Unnamed in the Linux headers; written by ATIRadeon.kext, stored only.
         0x790, 0x7B0, 0x7D0, 0x19E4, 0x3268,
-        0x15E0, 0x15E4, 0x15E8, 0x15EC, 0x15F0, 0x15F4, // SCRATCH_REG0–5
     ]
 
     /// Engine set-up registers ATIRadeon::stop_promo4_engine and its successor clear
@@ -342,6 +345,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         if let alias = engineAlias(offset) { return alias }
         if (0x17C0...0x17E0).contains(offset) { return 0 }
         if (0xF00..<0x1000).contains(offset) { return configWord(UInt32(offset - 0xF00)) }
+        if (0x15E0...0x15F4).contains(offset) { return reg(offset) }
         switch offset {
         case 0x00: return reg(0)                                  // MM_INDEX
         case 0x08: return reg(0x08)                               // CLOCK_CNTL_INDEX
@@ -452,7 +456,18 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let index = Int(reg(0x08) & 0x3F)
             pll[index] = index == 3 ? word & ~0x8000 : word
         case 0xB0: paletteIndex = Int(word & 0xFF)     // PALETTE_W_INDEX (write index)
-        case 0x44: put(base, reg(base) & ~word)        // GEN_INT_STATUS: write 1 to acknowledge
+        case 0x15E0, 0x15E4, 0x15E8, 0x15EC, 0x15F0, 0x15F4:
+            // SCRATCH_REG0–5. With the register's SCRATCH_UMSK bit set the card also
+            // copies it to SCRATCH_ADDR + 4n in system memory (Linux radeon_cp.c sets
+            // UMSK 7 and polls those copies). Tiger's ATIRadeon writes a submission stamp
+            // to SCRATCH_REG0 after each indirect buffer and reads it back from memory.
+            put(base, word)
+            let n = (base - 0x15E0) / 4
+            if reg(0x770) >> n & 1 != 0 { try scratchWriteback(n, word) }
+        case 0x44:
+            // GEN_INT_STATUS: writing 1 acknowledges (Linux radeon_reg.h *_STAT_ACK bits);
+            // SW_INT_FIRE (bit 26) raises SW_INT_TEST (bit 25).
+            put(base, reg(base) & ~(word & 0x0208_0611) | (word & 0x0400_0000 != 0 ? 0x0200_0000 : 0))
         case 0x5C: break                               // CRTC_STATUS: VBLANK_SAVE_CLEAR
         case 0xB8:                                     // PALETTE_30_DATA: 10-10-10, advances
             let i = paletteIndex * 3
@@ -516,6 +531,15 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             drawCount &+= 1
         }
     }
+
+    // MARK: Interrupts
+
+    /// Start of vertical blank, paced by the machine's frame clock: CRTC_VBLANK_STAT.
+    public func verticalBlank() { put(0x44, reg(0x44) | 1) }
+
+    /// The card's INTA: any GEN_INT_STATUS source whose GEN_INT_CNTL enable is set
+    /// (CRTC/CRTC2 vblank, FP detect, GUI idle, software interrupt).
+    public var interruptAsserted: Bool { reg(0x44) & reg(0x40) & 0x0208_0611 != 0 }
 
     // MARK: Host firmware support (direct boot)
 

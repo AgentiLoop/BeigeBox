@@ -210,6 +210,8 @@ public final class Machine {
     public static let rage128ProSlot = 14
     /// Third slot (@F, slot name C1), so it never collides with the Rage 128 Pro (@E).
     public static let radeon7000Slot = 15
+    /// Heathrow input for slot @F, published as its AAPL,interrupts (0x19).
+    public static let radeon7000Interrupt = 0x19
 
     /// Attach before boot so PCI enumeration can discover the card.
     /// Attachment alone leaves the onboard display selected.
@@ -224,6 +226,13 @@ public final class Machine {
             }
             let p = self.bus.ramPointer + Int(physical)
             return UInt32(p[0]) << 24 | UInt32(p[1]) << 16 | UInt32(p[2]) << 8 | UInt32(p[3])
+        }
+        card.systemStore = { [unowned self] physical, value in
+            guard UInt64(physical) + 4 <= UInt64(self.bus.ramSize) else {
+                throw EmulationError.configuration(String(format: "Radeon 7000: bus-master write outside RAM at 0x%08X", physical))
+            }
+            let p = self.bus.ramPointer + Int(physical)
+            p[0] = UInt8(value >> 24); p[1] = UInt8(value >> 16 & 0xFF); p[2] = UInt8(value >> 8 & 0xFF); p[3] = UInt8(value & 0xFF)
         }
         if agp {
             let bridge = UniNorthAGP(memoryWindow: 0xB000_0000)
@@ -361,7 +370,7 @@ public final class Machine {
             for index in 0..<drives.count { drives[index]._withUnsafeGuaranteedRef { $0.tick(elapsed) } }
             usb?.tick(elapsed)
             let blank = video.inVerticalBlank
-            if blank && !videoBlank { video.verticalBlank() }
+            if blank && !videoBlank { video.verticalBlank(); radeon7000?.verticalBlank() }
             videoBlank = blank
             for index in 0..<dma.count {
                 dma[index]._withUnsafeGuaranteedRef { channel in
@@ -417,6 +426,7 @@ public final class Machine {
         // Latch a blanking edge even when the skipped interval ends in active scanout.
         if frames > 1 || (frames == 1 && (!wasBlank || blank)) || (!wasBlank && blank) {
             video.verticalBlank()
+            radeon7000?.verticalBlank()
         }
         videoBlank = blank
         // A running channel is given the same number of chances to move bytes as it would
@@ -473,6 +483,7 @@ public final class Machine {
     public func updateInterrupts() {
         heathrow.setInterrupt(Self.viaInterrupt, heathrow.via.irq)
         heathrow.setInterrupt(Self.videoInterrupt, video.interruptAsserted)
+        if let card = radeon7000, !card.agp { heathrow.setInterrupt(Self.radeon7000Interrupt, card.interruptAsserted) }
         cpu.externalInterrupt = heathrow.interruptPending
     }
 }

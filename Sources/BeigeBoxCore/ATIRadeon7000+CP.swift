@@ -125,6 +125,29 @@ extension ATIRadeon7000 {
         return (page & ~0xFFF) | (address & 0xFFF)
     }
 
+    /// Store one scratch register, little-endian, at SCRATCH_ADDR + 4n (card address:
+    /// frame buffer, AGP aperture or PCI GART, as for command fetches).
+    func scratchWriteback(_ n: Int, _ word: UInt32) throws {
+        let address = (reg(0x774) & ~0x1F) &+ UInt32(n * 4)
+        let fb = reg(0x148), fbStart = (fb & 0xFFFF) << 16, fbTop = (fb >> 16) << 16 | 0xFFFF
+        if address >= fbStart && address <= fbTop {
+            let offset = Int(address - fbStart)
+            guard offset + 4 <= Self.vramSize else { throw cpFault(String(format: "scratch write 0x%08X", address)) }
+            for i in 0..<4 { vram[offset + i] = UInt8(truncatingIfNeeded: word >> (8 * i)) }
+        } else {
+            let agpLoc = reg(0x14C), agpStart = (agpLoc & 0xFFFF) << 16, agpTop = (agpLoc >> 16) << 16 | 0xFFFF
+            let physical: UInt32
+            if let agpTranslate, agpLoc != 0, address >= agpStart, address <= agpTop {
+                physical = try agpTranslate(reg(0x170) &+ (address - agpStart))
+            } else {
+                physical = try gartPhysical(address)
+            }
+            guard let store = systemStore else { throw cpFault("no system memory connection for scratch write-back") }
+            try store(physical, word.byteSwapped)
+        }
+        scratchWritebacks &+= 1
+    }
+
     func systemRead32(_ physical: UInt32) throws -> UInt32 {
         guard let read = systemMemory else { throw cpFault("no system memory connection") }
         return try read(physical)

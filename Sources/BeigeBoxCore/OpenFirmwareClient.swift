@@ -289,6 +289,13 @@ public final class OpenFirmwareClient {
             20: ["name": text("nvram"), "device_type": text("nvram"),
                  "reg": cell(0x6_0000) + cell(0x2_0000)]
         ]
+        // The card's FCode publishes the attached display's EDID as "EDID" (ATIRage
+        // makeExpansionROM); direct boot never runs that FCode. Tiger's ATI NDRV carries
+        // the same "EDID" string and without it fell back to the sense code, naming the
+        // display "Multiple Scan Display" instead of the EDID's "BeigeBox 21".
+        if machine.displayCard == .mach64 && !machine.video.edid.isEmpty {
+            properties[6]?["EDID"] = machine.video.edid
+        }
         if machine.displayCard == .rage128Pro {
             let path = "/pci/ATY,Rage128Ps@E"
             packagePaths.removeValue(forKey: "/ATY,mach64_3DUPro")

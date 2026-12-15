@@ -191,6 +191,9 @@ final class DirectBootTests: XCTestCase {
             XCTAssertEqual(try interpret("\" \(name)\" 6 get-package-property drop decode-int nip nip",
                                          returns: 2, machine: machine, client: client), [0, value], name)
         }
+        let edid = try interpret("\" EDID\" 6 get-package-property", returns: 4, machine: machine, client: client)
+        XCTAssertEqual(Array(edid.prefix(3)), [0, 0, UInt32(ATIRage.displayEDID.count)])
+        XCTAssertEqual(Array(machine.bus.ram[Int(edid[3])..<(Int(edid[3]) + ATIRage.displayEDID.count)]), ATIRage.displayEDID)
         try machine.bus.write(base, value: 0x0012_3456)
         XCTAssertEqual((0..<4).map { machine.video.vram[$0] }, [0x56, 0x34, 0x12, 0])
         XCTAssertEqual(try machine.bus.read(base), 0x0012_3456)
@@ -363,7 +366,7 @@ final class DirectBootTests: XCTestCase {
                         2: ["bootargs", "bootpath", "machargs", "memory", "mmu", "name", "stdout"],
                         3: ["device_type", "name", "reg"],
                         4: ["model", "name"], 5: ["device_type", "name"],
-                        6: ["AAPL,address", "AAPL,interrupts", "AAPL,slot-name", "address", "assigned-addresses", "class-code", "compatible",
+                        6: ["AAPL,address", "AAPL,interrupts", "AAPL,slot-name", "EDID", "address", "assigned-addresses", "class-code", "compatible",
                             "depth", "device-id", "device_type", "height", "interrupts", "linebytes",
                             "name", "reg", "revision-id", "vendor-id", "width"],
                         7: ["AAPL,address", "device_type", "name"],

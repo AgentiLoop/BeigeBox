@@ -474,8 +474,27 @@ The disposable boot advanced beyond 0x30 and stopped at unsupported 0x34
 instructions (line 1215). Zero unmapped accesses were tolerated (line 1264).
 RAM: /tmp/tiger-bus-policy.ram. No screenshot was produced; responsive GUI,
 correct colors and guest acceleration remain unverified. Boot exited.
-Next inspect the exact 0x34 access and identify its documented semantics
-before extending register support.
+Cycle 8 captured a direct four-byte BUS_CNTL1 write at 0x34, bus value
+0x1F000000 (/tmp/tiger-bus-cntl1-diag.log:1181). Commit 9c2b14e adds
+bounded readback of decoded bits 0–4; other bits remain rejected.
+ATI RRG-G04500-C pages 3-191–3-192 identify PMI disable fields at bits
+0–3 and BUS_EN_WAIT_ON_LOCK at bit 4. These tables were retrieved during
+cycle 8 with web search from the ATI manual transcription hosted at
+manuals.plus (document 3c905b1ae7b627e49575c36787fa1f9f035cf1fbf24730c62caf8a473ce4eb96).
+This models retention only, not PMI transitions or Triton bus timing.
+Earlier chat citation markers without matching tool results are not evidence.
+
+Commit e3b3f71 adds four regressions for captured writes, independent bits,
+access lanes, mirrors, indirect I/O, rejection diagnostics and reset/PIO
+isolation, and removes the obsolete unsupported-0x34 expectation.
+Release build passed; all 204 focused tests passed:
+/tmp/tiger-bus-cntl1-build.log and /tmp/tiger-bus-cntl1-tests-fixed.log.
+Fresh disposable boot passed 0x34, then stopped at unsupported 0x130
+(/tmp/tiger-bus-cntl1.log:1181), PC 0x092ED08C after 5,160,722,520
+instructions (line 1215), with zero unmapped accesses (line 1264).
+RAM: /tmp/tiger-bus-cntl1.ram. No screenshot was produced. Boot exited;
+responsive GUI, correct colors and guest acceleration remain unverified.
+Next capture the exact 0x130 access and establish its supported semantics.
 The guest instruction's physical mapping remains unresolved; candidate-page
 disassembly from cycle 5 must not be treated as a verified mapping.
 

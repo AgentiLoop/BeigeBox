@@ -208,11 +208,28 @@ final class Radeon2DTests: XCTestCase {
         XCTAssertEqual((0..<3).map { px(c, $0, 0) }, [0x1111_1111, 0x2222_2222, 0x1111_1111])
     }
 
-    func testTiledSurfaceStops() throws {
+    func testMicroTiledSurfaceStops() throws {
         let (m, _) = try card()
-        try w(m, 0x142C, 0x4000_0000 | 16 << 22)
+        try w(m, 0x142C, 0x8000_0000 | 16 << 22)
         try w(m, 0x146C, 0x52F0_36D3)
         XCTAssertThrowsError(try w(m, 0x1598, 1 << 16 | 1))
+    }
+
+    /// CPU writes through a tiled SURFACE and a blit from the same memory as a
+    /// macro-tiled source agree, whatever the tile geometry.
+    func testSurfaceWritesAndTiledBlitSourceAgree() throws {
+        let (m, c) = try card()
+        let base: UInt32 = 0x9000_0000, src = 0x10_0000, pitch = 1024
+        try w(m, 0xB04, UInt32(src)); try w(m, 0xB08, UInt32(src + pitch * 16 - 1))
+        try w(m, 0xB0C, UInt32(pitch / 16))
+        for y in 0..<16 { for x in 0..<8 {
+            try m.bus.write(base + UInt32(src + y * pitch + x * 4), value: UInt32(y << 8 | x).byteSwapped)
+        } }
+        XCTAssertNotEqual(c.vram[src + 1 * pitch], 1) // row 1 is not stored linearly
+        try w(m, 0x1428, 0x4000_0000 | UInt32(pitch / 64) << 22 | UInt32(src >> 10))
+        try w(m, 0x146C, 0x52CC_36F3)
+        try w(m, 0x1590, 2 << 16 | 9); try w(m, 0x1594, 0); try w(m, 0x1598, 3 << 16 | 1)
+        XCTAssertEqual((0..<3).map { px(c, $0, 0) }, [0x0902, 0x0903, 0x0904])
     }
 
     func testRop3Formula() {

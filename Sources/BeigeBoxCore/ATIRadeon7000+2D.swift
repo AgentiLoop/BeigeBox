@@ -67,10 +67,15 @@ extension ATIRadeon7000 {
         }
     }
 
-    /// (offset, pitch) from a pitch/offset word; tiled surfaces are not modelled.
-    private func surface(_ word: UInt32) throws -> (Int, Int) {
-        guard word >> 30 == 0 else { throw engineFault(String(format: "tiled surface 0x%08X", word)) }
-        return (Int(word & 0x3F_FFFF) << 10, Int(word >> 22 & 0xFF) * 64)
+    /// (offset, pitch, macro-tiled) from a pitch/offset word; micro tiling is not modelled.
+    private func surface(_ word: UInt32) throws -> (Int, Int, Bool) {
+        guard word >> 31 == 0 else { throw engineFault(String(format: "micro-tiled surface 0x%08X", word)) }
+        return (Int(word & 0x3F_FFFF) << 10, Int(word >> 22 & 0xFF) * 64, word >> 30 & 1 != 0)
+    }
+
+    private func address(_ base: Int, _ pitch: Int, _ tiled: Bool, x: Int, y: Int, bpp: Int) -> Int {
+        let linear = base + y * pitch + x * bpp
+        return tiled ? Self.macroTiled(linear, pitch: pitch) : linear
     }
 
     private func engineFault(_ what: String) -> EmulationError {
@@ -100,7 +105,7 @@ extension ATIRadeon7000 {
     }
 
     private struct Setup {
-        var dst = 0, pitch = 0, bpp = 0, rop: UInt32 = 0
+        var dst = 0, pitch = 0, bpp = 0, rop: UInt32 = 0, tiled = false
         var clip = (left: 0, top: 0, right: 0, bottom: 0)
         var mask: UInt32 = 0xFFFF_FFFF
         var needsS = false, needsP = false
@@ -109,7 +114,7 @@ extension ATIRadeon7000 {
     private func setup() throws -> Setup {
         let m = master
         var s = Setup()
-        (s.dst, s.pitch) = try surface(m & 2 != 0 ? reg(0x142C) : reg(0x16E0))
+        (s.dst, s.pitch, s.tiled) = try surface(m & 2 != 0 ? reg(0x142C) : reg(0x16E0))
         s.bpp = try bytesPerPixel(m >> 8 & 0xF)
         s.rop = m >> 16 & 0xFF
         s.needsS = (s.rop >> 2 ^ s.rop) & 0x33 != 0
@@ -140,7 +145,7 @@ extension ATIRadeon7000 {
 
     private func store(_ s: Setup, x: Int, y: Int, p: UInt32, src: UInt32) {
         guard x >= s.clip.left, x < s.clip.right, y >= s.clip.top, y < s.clip.bottom else { return }
-        let address = s.dst + y * s.pitch + x * s.bpp
+        let address = self.address(s.dst, s.pitch, s.tiled, x: x, y: y, bpp: s.bpp)
         let d = readPixel(address, s.bpp)
         let r = Self.rop3(s.rop, p, src, d)
         writePixel(address, s.bpp, (r & s.mask) | (d & ~s.mask))
@@ -161,13 +166,13 @@ extension ATIRadeon7000 {
         if s.needsS {
             guard m >> 24 & 7 == 2 else { throw engineFault("source \(m >> 24 & 7)") }
             guard m >> 12 & 3 == 3 else { throw engineFault("mono memory source") }
-            let (src, pitch) = try surface(m & 1 != 0 ? reg(0x1428) : reg(0x16E0))
+            let (src, pitch, tiled) = try surface(m & 1 != 0 ? reg(0x1428) : reg(0x16E0))
             let sx = Int(reg(0x1414)), sy = Int(reg(0x1418))
             // Read the whole source first, so overlapping copies in either direction
             // give the result DP_CNTL's direction bits exist to guarantee.
             var source = [UInt32](repeating: 0, count: w * h)
             for row in 0..<h {
-                for col in 0..<w { source[row * w + col] = readPixel(src + (sy + row) * pitch + (sx + col) * s.bpp, s.bpp) }
+                for col in 0..<w { source[row * w + col] = readPixel(address(src, pitch, tiled, x: sx + col, y: sy + row, bpp: s.bpp), s.bpp) }
             }
             for row in 0..<h {
                 for col in 0..<w {

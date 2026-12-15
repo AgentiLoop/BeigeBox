@@ -51,6 +51,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private var microcode = [UInt32](repeating: 0, count: 512)
     var parser = CommandParser()
     var host: HostBlit?
+    private var vblankPhase = false
     /// 2D rectangles drawn (fills, copies and host blits started).
     public internal(set) var rectangles: UInt64 = 0
     /// The attached display, answering DDC on GPIO_VGA_DDC (the VGA connector). The DVI
@@ -182,9 +183,39 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     /// Surfaces (SURFACE0..7 ranges) are not modelled; setting any rejects in writeRegister.
     private func pixelAddress(_ offset: UInt32) throws -> Int {
         let view = offset / Self.viewSize
-        let swap = reg(0xB00) >> (20 + view * 2) & 3
+        let linear = Int(offset % UInt32(Self.vramSize))
+        var swap = reg(0xB00) >> (20 + view * 2) & 3
+        var address = linear
+        // SURFACE0–7: CPU accesses inside [LOWER, UPPER] use that surface's swap and,
+        // with a pitch, its macro tiling (on R100 tile mode 0 = COLOR_MACRO; Linux
+        // r100_set_surface_reg sets pitch/16 in bits 9:0).
+        if reg(0xB00) & 0x100 == 0 {
+            for i in 0..<8 {
+                let info = reg(0xB0C + i * 16), lower = Int(reg(0xB04 + i * 16)), upper = Int(reg(0xB08 + i * 16))
+                guard info != 0 || lower != 0 || upper != 0, linear >= lower, linear <= upper else { continue }
+                swap = info >> (20 + view * 2) & 3
+                let pitch = Int(info & 0x3FF) * 16
+                if pitch > 0 {
+                    guard info >> 16 & 3 == 0 else { throw unsupported(0xB0C + i * 16, width: 4, value: info, write: false) }
+                    address = Self.macroTiled(linear & ~3, pitch: pitch) | linear & 3
+                }
+                break
+            }
+        }
         guard swap != 3 else { throw unsupported(0xB00, width: 4, value: reg(0xB00), write: false) }
-        return Int(offset % UInt32(Self.vramSize)) ^ (swap == 1 ? 1 : swap == 2 ? 3 : 0)
+        return address ^ (swap == 1 ? 1 : swap == 2 ? 3 : 0)
+    }
+
+    /// Macro tiling as modelled: 256-byte by 8-row tiles (2 KiB), tiles of a band laid
+    /// out left to right, bands top to bottom, applied to the absolute linear address
+    /// (row = address / pitch). The CPU surface path and the 2D engine use this same
+    /// function, so data written through one reads back correctly through the other.
+    /// The real RV100 tile geometry is NOT established; scanout and 3D of tiled
+    /// surfaces will need it.
+    static func macroTiled(_ linear: Int, pitch: Int) -> Int {
+        guard pitch % 256 == 0 else { return linear }
+        let y = linear / pitch, x = linear % pitch
+        return (y / 8) * pitch * 8 + (x / 256) * 2048 + (y % 8) * 256 + x % 256
     }
 
     public func decodesIO(_ port: UInt32) -> Bool {
@@ -230,6 +261,10 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         0x23C,  // DISPLAY_BASE_ADDR
         0x260, 0x264, 0x268, 0x26C, 0x270, // CUR_OFFSET, POSN, OFF, CLR0, CLR1
         0xB00,  // SURFACE_CNTL (non-surface swaps only)
+        0xB04, 0xB08, 0xB0C, 0xB14, 0xB18, 0xB1C, 0xB24, 0xB28, 0xB2C, 0xB34, 0xB38, 0xB3C, // SURFACE0–3
+        0xB44, 0xB48, 0xB4C, 0xB54, 0xB58, 0xB5C, 0xB64, 0xB68, 0xB6C, 0xB74, 0xB78, 0xB7C, // SURFACE4–7
+        0x140, 0x144, 0x158, // MEM_CNTL, MEM_TIMING_CNTL, MEM_SDRAM_MODE_REG (read as programmed; 0 at reset)
+        0x210, 0x300, // CRTC_VLINE_CRNT_VLINE, CRTC2_* (read by the NDRV; stored)
         // Command processor configuration. Stored only: the CP does not execute, so a
         // write that would hand it work (CP_RB_WPTR ahead of CP_RB_RPTR while CP_CSQ_CNTL
         // enables a queue) stops in writeRegister instead.
@@ -241,17 +276,44 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         0x774,  // SCRATCH_ADDR
         0x1720, // WAIT_UNTIL (no wait condition is ever pending: no engine work exists)
         0x738,  // CP_IB_BASE
+        // Configuration Tiger's ATIRadeon.kext and RV100 NDRV program (Linux radeon_reg.h
+        // names). Stored only: it routes or times outputs this model does not simulate
+        // separately (one CRT on the primary DAC, synchronous memory controller).
+        0x10, 0x14, 0x18, 0x1C,         // BIOS_0–3_SCRATCH
+        0x34,   // BUS_CNTL1
+        0x40,   // GEN_INT_CNTL (no interrupt is raised yet)
+        0x7C,   // DAC_CNTL2
+        0xEC,   // RBBM_CNTL
+        0x130,  // HOST_PATH_CNTL
+        0x168,  // PAD_CTLR_STRENGTH
+        0x170, 0x174, // AGP_BASE, AGP_CNTL
+        0x1C0,  // MPP_TB_CONFIG
+        0x1D0, 0x1D8, 0x1DC, 0x1E0, // AIC_CNTL, AIC_PT_BASE, AIC_LO/HI_ADDR (PCI GART, used by the CP)
+        0x218,  // CRTC_GUI_TRIG_VLINE
+        0x230, 0x234, 0x238, // OVR_CLR, OVR_WID_LEFT_RIGHT, OVR_WID_TOP_BOTTOM
+        0x250, 0x254, 0x258, 0x25C, 0x278, 0x27C, 0x284, 0x28C, 0x290, 0x294, 0x2A4, 0x2C4, 0x2C8,
+                // FP_*/CRT_* timing copies, CRTC_MORE_CNTL, FP_GEN_CNTL, TMDS (no flat panel)
+        0x2F0, 0x3F0, // GRPH_BUFFER_CNTL, GRPH2_BUFFER_CNTL
+        0x328, 0x33C, 0x3F8, // CRTC2_OFFSET_CNTL, CRTC2_DISPLAY_BASE_ADDR, CRTC2_GEN_CNTL (second head unused)
+        0x43C,  // OV0_BASE_ADDR (overlay not modelled)
+        0x800, 0x88C, // TV_MASTER_CNTL, TV_DAC_CNTL (no TV attached: comparator reads 0)
+        0x910,  // FCP_CNTL
+        0xD00, 0xD04, 0xD14, 0xD64, // DISP_MISC_CNTL, DAC_MACRO_CNTL, DISP_HW_DEBUG, DISP_OUTPUT_CNTL
+        0x1710, 0x1724, // FLUSH_4, CACHE_CNTL (synchronous: nothing to flush)
+        // 3D state stored for the 3D stage: SE_VF_CNTL, SE_CNTL_STATUS, RB3D_DSTCACHE_MODE.
+        0x2084, 0x2140, 0x3258,
+        // Unnamed in the Linux headers; written by ATIRadeon.kext, stored only.
+        0x790, 0x7B0, 0x7D0, 0x19E4, 0x3268,
         0x15E0, 0x15E4, 0x15E8, 0x15EC, 0x15F0, 0x15F4, // SCRATCH_REG0–5
     ]
 
     /// Engine set-up registers ATIRadeon::stop_promo4_engine and its successor clear
     /// before loading CP microcode (Tiger 10.4.11 ATIRadeon.kext text 0x18B48–0x18BC8):
-    /// 3D render backend 0x1C38/0x1C3C/0x1C48/0x1C4C, 0x19D8, 0x2084, 0x26F0 and 2D
-    /// 0x1590, 0x16C0, 0x1700, 0x1704. Zero is the disabled/default state and is
+    /// 3D render backend 0x1C38/0x1C3C/0x1C4C, 0x19D8, 0x26F0 and 0x1700, 0x1704 (others
+    /// in that list now have their own models). Zero is the disabled/default state and is
     /// accepted; any other value configures engine behaviour that is not modelled and
     /// stops. Reads return the stored zero.
-    private static let zeroOnly: Set<Int> = [0x1700, 0x1704, 0x19D8,
-                                             0x1C38, 0x1C3C, 0x1C48, 0x1C4C, 0x2084, 0x26F0]
+    private static let zeroOnly: Set<Int> = [0x1700, 0x1704, 0x19D8, 0x1C38, 0x1C3C, 0x1C4C, 0x26F0]
 
     private func registerWord(_ offset: Int) throws -> UInt32 {
         // DAC_CNTL: with DAC_CMP_EN (bit 3) set the primary DAC's load comparator reports
@@ -269,6 +331,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x0C: return pll[Int(reg(0x08) & 0x3F)]              // CLOCK_CNTL_DATA
         case 0xB0: return UInt32(paletteIndex)                    // PALETTE_INDEX
         case 0xF8: return reg(0xF8)                               // CONFIG_MEMSIZE
+        case 0xB8: return 0                                       // PALETTE_30_DATA (write-only here)
         // RBBM_STATUS: CMDFIFO_AVAIL = 64, GUI_ACTIVE clear. True of this model: no
         // engine register is accepted yet, so nothing is ever queued or running.
         case 0xE40: return 0x40
@@ -286,6 +349,16 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x740: return reg(0x740) & 0xF000_0000 | (primaryPIO ? Self.pioCapacity : 0)
         case 0x73C: return reg(0x73C)                             // CP_IB_BUFSZ
         case 0x7F8: return 0                                      // CP_CSQ_STAT: queue empty, pointers 0
+        case 0x7C0: return 0                                      // CP_STAT: idle
+        case 0xE7C: return 0                                      // RBBM_CMDFIFO_STAT
+        case 0x1D4: return 0                                      // AIC_STAT: no faults
+        case 0x150: return 0x4                                    // MC_STATUS: MC_IDLE
+        case 0x44: return reg(0x44)                               // GEN_INT_STATUS
+        // CRTC_STATUS: no raster timing is simulated, so VBLANK_CUR alternates on every
+        // read, letting a driver's wait-for-vertical-blank loop see one begin and end.
+        case 0x5C:
+            vblankPhase.toggle()
+            return (vblankPhase ? 1 : 0) | 2
         case 0x7D4, 0x7D8: return reg(offset)                     // CP_ME_RAM_ADDR / RADDR
         case 0x7DC: return microcode[Int(reg(0x7D8) & 0xFF) * 2]  // CP_ME_RAM_DATAH
         case 0x7E0:                                               // CP_ME_RAM_DATAL
@@ -362,6 +435,13 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let index = Int(reg(0x08) & 0x3F)
             pll[index] = index == 3 ? word & ~0x8000 : word
         case 0xB0: paletteIndex = Int(word & 0xFF)     // PALETTE_W_INDEX (write index)
+        case 0x44: put(base, reg(base) & ~word)        // GEN_INT_STATUS: write 1 to acknowledge
+        case 0x5C: break                               // CRTC_STATUS: VBLANK_SAVE_CLEAR
+        case 0xB8:                                     // PALETTE_30_DATA: 10-10-10, advances
+            let i = paletteIndex * 3
+            palette[i] = UInt8(word >> 22 & 0xFF); palette[i + 1] = UInt8(word >> 12 & 0xFF); palette[i + 2] = UInt8(word >> 2 & 0xFF)
+            paletteIndex = (paletteIndex + 1) & 255
+            drawCount &+= 1
         case 0x714:
             if survey && reg(0x740) >> 28 != 0 && word != reg(0x710) {
                 note("CP", 0x714, word); put(base, word); put(0x710, word); return
@@ -402,8 +482,8 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let index = Int(reg(0x7D4)); microcode[index * 2 + 1] = word
             put(0x7D4, UInt32((index + 1) & 0xFF))
         case 0xB00:
-            // Only non-surface aperture swaps (bits 20–23) are modelled.
-            guard word & ~0x00F0_0000 == 0 else { throw unsupported(offset, width: width, value: value, write: true) }
+            // Non-surface aperture swaps (bits 20–23) and SURF_TRANSLATION_DIS (bit 8).
+            guard word & ~0x00F0_0100 == 0 else { throw unsupported(offset, width: width, value: value, write: true) }
             put(base, word)
         case 0xF8, 0x100, 0x104, 0x108, 0x10C, 0x110: break // read-only configuration
         case _ where Self.zeroOnly.contains(base):

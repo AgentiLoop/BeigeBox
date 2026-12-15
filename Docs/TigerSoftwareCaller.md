@@ -69,12 +69,51 @@ Mac OS X; Safe Boot; Ink Pen; Password:; Back; Log In.
 This supports reaching the login UI, not its responsiveness or correct colors.
 No password was entered. The bounded run ended; no VM remains running from it.
 
+## Normal-boot recovery — cycle 3
+
+Commit 873913b adds `patches/tiger-disable-ragepro.py`. Run it only against a
+mounted disposable clone, never the original installation. It replaces the one
+`0x47501002` Rage Pro accelerator PCI match with `0xffffffff` in both the kext
+Info.plist and the gzip-compressed Extensions.kextcache, preserving timestamps
+and backing up each original. It leaves Extensions.mkext and other personalities
+unchanged. The script validates both inputs before writing either file.
+
+Three bounded comparisons used direct graphics, mach64, RAM512, speed4.5, JIT,
+BEIGEBOX_FAST=1 and the normal boot arguments above **without -x**:
+
+1. Changing only Info.plist on /tmp/tiger-no-accelerator.img still hit the drawing
+   guard at PC 0x1FADFDC0, 4,914,137,391 retired instructions
+   (/tmp/tiger-no-accelerator.log:1184–1186,1230).
+2. Renaming Extensions.kextcache and Extensions.mkext on that clone avoided the
+   guard but did not recover graphics. WindowServer's new 18:00:48 entry says
+   it cannot open a framebuffer and selects VirtualDisplay. Screenshot OCR
+   contains console text and shutdown messages, not a desktop
+   (/tmp/tiger-no-accelerator-uncached.png). This is not a clean single-variable
+   comparison: it reused the first boot's clone and removed both caches.
+3. Fresh /tmp/tiger-no-accelerator-cache.img and .nvram clones of tiger-origin-trace
+   were patched with the script, retaining the existing caches. The normal boot
+   reached a Finder desktop. OCR of /tmp/tiger-no-accelerator-cache.png includes
+   Finder, File, Edit, View, Go, Window, Help, Desktop, Documents, Applications,
+   and a home-folder window reporting 9 items. No password was entered and no
+   account configuration was changed. WindowServer's new 18:06:37 entry selects
+   MappedDisplay, 1024x768, base address 0xb0015000.
+
+The third run exhausted a 48-billion-attempt budget with 9,887,479,706 retired
+instructions and zero Mach64 rectangles (/tmp/tiger-no-accelerator-cache.log:
+1184–1185,1196,1234–1235). It exited; no live VM from this experiment remains.
+The screenshot establishes desktop appearance, not input responsiveness or color
+correctness. No pixel rotation or accelerator implementation was changed.
+
+Release build passed (/tmp/tiger-no-accelerator-build.log); all 222 focused tests
+passed (/tmp/tiger-no-accelerator-tests.log). Temporary-directory script checks
+passed for exact replacement, gzip roundtrip, original backups, timestamp
+preservation, repeat refusal, and invalid-cache rejection before modification.
+
 ## Next
 
-Reproduce this Safe Boot in a live window and test input; use an authorized login
-if available, without guessing credentials. Compare actual framebuffer pixels
-and scanout before applying any channel rotation. Then isolate the accelerator
-match on a disposable normal-boot clone so recovery is not dependent on Safe Boot.
-Installer media and the two earlier off-color desktop launch recipes are still
-not reproduced. Rage 128 was untouched. No parity destination was supplied or
-identified; assumed unconfigured.
+Use the recovered normal-boot clone to verify input and compare known guest
+framebuffer pixels with scanout before any channel-order change. Only then
+re-enable native acceleration independently. The installer and earlier off-color
+launch recipes remain unreproduced. Rage128 and unrelated working-tree files
+were untouched. No parity folder is configured in the supplied task; assumed
+unconfigured, so no mirroring was performed.

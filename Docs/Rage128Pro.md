@@ -452,8 +452,30 @@ Build/test logs: /tmp/tiger-bus-access-build.log and
 /tmp/tiger-bus-access-tests-fixed.log. No screenshot was produced;
 responsive GUI, colors and guest acceleration remain unverified.
 
-Next validate the fields of the decoded BUS_CNTL word 0x71B3A340 against
-primary register documentation before implementing additional controls.
+Cycle 7 retains BUS_CNTL transaction policy bits 0, 6, 8–11, 13–21 and
+23–31 (mask 0xFFBFEF41), including the captured word 0x71B3A340.
+Reference: ATI RAGE 128 PRO Register Reference Guide, RRG-G04500-C,
+Rev 1.01, January 2000, section 3.18, pages 3-106–3-108; Bitsavers copy
+retrieved through web search/open. Direct curl downloads failed with HTTP
+401/403; the extracted manual text was available through the web tool.
+Reset/flush, queue controls, ROM controls and suspend remain rejected.
+Retention is bounded model policy: bus timing and DMA are not implemented,
+and the zero reset value is not a hardware reset-default claim.
+Implementation: Sources/BeigeBoxCore/ATIRage128Pro.swift:920–930.
+Coverage: Tests/BeigeBoxCoreTests/Rage128BusControlTests.swift:61–173.
+
+Commits decb85f and 836f588 add the policy and four new regression tests,
+including the exact captured bus-endian write, independent policy bits,
+indirect byte/halfword lanes, and reset retention. Release build passed;
+200 focused DirectBootTests|Rage128 tests passed. Logs:
+/tmp/tiger-bus-policy-build.log and /tmp/tiger-bus-policy-tests.log.
+The disposable boot advanced beyond 0x30 and stopped at unsupported 0x34
+(/tmp/tiger-bus-policy.log:1181), PC 0x092ED08C, after 5,208,232,857
+instructions (line 1215). Zero unmapped accesses were tolerated (line 1264).
+RAM: /tmp/tiger-bus-policy.ram. No screenshot was produced; responsive GUI,
+correct colors and guest acceleration remain unverified. Boot exited.
+Next inspect the exact 0x34 access and identify its documented semantics
+before extending register support.
 The guest instruction's physical mapping remains unresolved; candidate-page
 disassembly from cycle 5 must not be treated as a verified mapping.
 

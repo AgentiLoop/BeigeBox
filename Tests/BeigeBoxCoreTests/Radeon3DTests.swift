@@ -206,4 +206,57 @@ final class Radeon3DTests: XCTestCase {
             } }
         }
     }
+    func testAGPTextureEndianAcrossNoncontiguousPagesAndTexelSizes() throws {
+        for (format, bytes) in [(UInt32(0), 1), (1, 2), (6, 4)] {
+            for endian in 0..<4 {
+                let c = card()
+                c.put(0x14C, 0x1000_1000)
+                c.put(0x170, 0x2000_0000)
+                c.put(0x1C38, 1 << 4 | 1 << 12)
+                c.put(0x1C50, 1 << 8)
+                c.put(0x1C58, 0xC0 | format | UInt32(endian) << 26)
+                c.put(0x1C5C, 0x1000_0FE0)
+                c.put(0x1D04, 3 << 16 | 3)
+                c.put(0x1D08, 64) // 96-byte rows cross an AGP page after row zero.
+                c.put(0x1C60, 10 << 10 | 1 << 23)
+                c.put(0x1C64, 5 << 8 | 1 << 23)
+                var memory: [UInt32: UInt8] = [:]
+                var expected: [[UInt8]] = []
+                for y in 0..<4 { for x in 0..<4 {
+                    let intensity = UInt8(24 + y * 16 + x * 3)
+                    let alpha = bytes == 1 ? intensity : UInt8(128 + y * 8 + x)
+                    let texel: [UInt8] = bytes == 1 ? [intensity]
+                        : bytes == 2 ? [intensity, alpha]
+                        : [intensity, intensity + 16, intensity + 32, alpha]
+                    expected.append(bytes == 4 ? [alpha, intensity + 32, intensity + 16, intensity]
+                                    : [alpha, intensity, intensity, intensity])
+                    for k in 0..<bytes {
+                        let offset = 0xFE0 + ((y * 96 + x * bytes + k) ^ [0, 1, 3, 2][endian])
+                        let physical = UInt32(offset < 4096 ? 0x9000 : 0x3000) + UInt32(offset & 0xFFF)
+                        memory[physical] = texel[k]
+                    }
+                } }
+                var translated: Set<UInt32> = []
+                c.agpTranslate = { address in
+                    translated.insert(address)
+                    XCTAssertTrue(address == 0x2000_0000 || address == 0x2000_1000)
+                    return address == 0x2000_0000 ? 0x9000 : 0x3000
+                }
+                c.systemMemory = { address in
+                    XCTAssertEqual(address & 3, 0)
+                    return (0..<4).reduce(UInt32(0)) { word, k in
+                        word << 8 | UInt32(memory[address + UInt32(k)] ?? 0xED)
+                    }
+                }
+                try quad(c, color: 0xFFFF_FFFF, textured: true)
+                XCTAssertEqual(translated, [0x2000_0000, 0x2000_1000])
+                for y in 0..<4 { for x in 0..<4 {
+                    XCTAssertEqual(pixelBytes(c, x: x, y: y), expected[y * 4 + x],
+                                   "format \(format), endian \(endian), pixel \(x),\(y)")
+                } }
+                XCTAssertEqual(pixelBytes(c, x: 4, y: 0), [0, 0, 0, 0])
+                XCTAssertEqual(pixelBytes(c, x: 0, y: 4), [0, 0, 0, 0])
+            }
+        }
+    }
 }

@@ -62,13 +62,12 @@ final class Rage128BusControlTests: XCTestCase {
         let card = ATIRage128Pro()
         try configure(card)
         try set(card, 0x30, 0x40)
-        for bit in 0..<32 where bit != 6 {
+        for bit in [1, 2, 3, 4, 5, 7, 12, 22] {
             XCTAssertThrowsError(try set(card, 0x30, 0x40 | (UInt32(1) << bit)))
             XCTAssertEqual(try get(card, 0x30), 0x40)
         }
-        for lane: UInt32 in 1...3 {
-            XCTAssertThrowsError(try card.memoryWrite(mmio + 0x30 + lane, width: 1, value: 1))
-            try card.memoryWrite(mmio + 0x30 + lane, width: 1, value: 0)
+        for (lane, value) in [(UInt32(0), UInt32(2)), (1, 0x10), (2, 0x40)] {
+            XCTAssertThrowsError(try card.memoryWrite(mmio + 0x30 + lane, width: 1, value: value))
             XCTAssertEqual(try get(card, 0x30), 0x40)
         }
     }
@@ -93,10 +92,10 @@ final class Rage128BusControlTests: XCTestCase {
         try set(card, 0x704, 0x1000_0000)
         try set(card, 0x1000, 0x147C / 4)
         try set(card, 0, 0x30)
-        XCTAssertThrowsError(try card.memoryWrite(mmio + 5, width: 1, value: 1)) { error in
+        XCTAssertThrowsError(try card.memoryWrite(mmio + 5, width: 1, value: 0x10)) { error in
             let message = String(describing: error)
             XCTAssertTrue(message.contains("offset=0x0031 width=1"), message)
-            XCTAssertTrue(message.contains("busValue=0x00000001 mergedWord=0x00000140"), message)
+            XCTAssertTrue(message.contains("busValue=0x00000010 mergedWord=0x00001040"), message)
             XCTAssertTrue(message.contains("previousWord=0x00000040 indirect=1"), message)
         }
         XCTAssertEqual(try get(card, 0x30), 0x40)
@@ -105,12 +104,62 @@ final class Rage128BusControlTests: XCTestCase {
         XCTAssertEqual(try get(card, 0x147C), 0x1234_5678)
     }
 
+    func testTransactionPolicyBitsReadBackIndependently() throws {
+        let card = ATIRage128Pro()
+        try configure(card)
+        let bits = [0, 6] + Array(8...11) + Array(13...21) + Array(23...31)
+        for bit in bits {
+            let value = UInt32(1) << bit
+            try set(card, 0x30, value)
+            XCTAssertEqual(try get(card, 0x30), value)
+            try set(card, 0x30, 0)
+            XCTAssertEqual(try get(card, 0x30), 0)
+        }
+    }
+
+    func testCapturedTigerBusWriteRetainsDecodedPolicy() throws {
+        let card = ATIRage128Pro()
+        try configure(card)
+        try card.memoryWrite(mmio + 0x30, width: 4, value: 0x40A3_B371)
+        XCTAssertEqual(try get(card, 0x30), 0x71B3_A340)
+        XCTAssertEqual(try card.memoryRead(mmio + 0x2030, width: 4), 0x40A3_B371)
+        try set(card, 0x30, get(card, 0x30) & ~0x40)
+        XCTAssertEqual(try get(card, 0x30), 0x71B3_A300)
+    }
+
+    func testPolicyByteAndHalfwordLanesThroughIndirectIO() throws {
+        let card = ATIRage128Pro()
+        try configure(card)
+        try set(card, 0, 0x30)
+        for (lane, value) in [UInt32(0x40), 0xA3, 0xB3, 0x71].enumerated() {
+            try card.ioWrite(io + 4 + UInt32(lane), width: 1, value: value)
+        }
+        XCTAssertEqual(try get(card, 0x30), 0x71B3_A340)
+        try card.memoryWrite(mmio + 0x2032, width: 2, value: 0xBFFF)
+        XCTAssertEqual(try get(card, 4), 0xFFBF_A340)
+        try card.ioWrite(io + 4, width: 2, value: 0x41EF)
+        XCTAssertEqual(try get(card, 0x30), 0xFFBF_EF41)
+    }
+
+    func testPolicySurvivesGUIResetButNotCardReset() throws {
+        let card = ATIRage128Pro()
+        try configure(card)
+        try set(card, 0x30, 0x71B3_A340)
+        try set(card, 0xF0, 1)
+        XCTAssertEqual(try get(card, 0x30), 0x71B3_A340)
+        try set(card, 0xF0, 0)
+        XCTAssertEqual(try get(card, 0x30), 0x71B3_A340)
+        card.reset()
+        try configure(card)
+        XCTAssertEqual(try get(card, 0x30), 0)
+    }
+
     func testControlDoesNotEnableDMAOrDiscardPIO() throws {
         let card = ATIRage128Pro()
         try configure(card)
         try set(card, 0x704, 0x1000_0000)
         try set(card, 0x1000, 0x147C / 4)
-        for control: UInt32 in [0x40, 0] {
+        for control: UInt32 in [0x40, 0, 0x71B3_A340, 0xFFBF_EF41] {
             try set(card, 0x30, control)
             XCTAssertThrowsError(try set(card, 0x700, 0x1000))
             XCTAssertThrowsError(try set(card, 0x714, 1))

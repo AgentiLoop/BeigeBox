@@ -66,7 +66,7 @@ final class Radeon7000Tests: XCTestCase {
         XCTAssertThrowsError(try write(machine, 0x1404, 0x1234)) { error in
             XCTAssertTrue("\(error)".contains("offset=0x1404"), "\(error)")
         }
-        XCTAssertThrowsError(try read(machine, 0xE40))
+        XCTAssertThrowsError(try read(machine, 0x1D80)) // RB3D_ROPCNTL: not modelled
     }
 
     func testPLLIndexDataAndAtomicUpdateReadsComplete() throws {
@@ -114,5 +114,29 @@ final class Radeon7000Tests: XCTestCase {
         XCTAssertEqual([state.width, state.height, state.depth, state.pitch, state.start], [1152, 870, 4, 2304, 0x1000])
         try write(machine, 0x54, 0x400) // CRTC_DISPLAY_DIS
         XCTAssertNil(card.displayState())
+    }
+
+    func testCommandProcessorConfigurationLatchesButSubmissionStops() throws {
+        let (machine, _) = try mapped()
+        try write(machine, 0x7D4, 0)
+        for i in 0..<3 { try write(machine, 0x7DC, UInt32(0x100 + i)); try write(machine, 0x7E0, UInt32(i)) }
+        try write(machine, 0x7D8, 1)
+        XCTAssertEqual(try read(machine, 0x7DC), 0x101)
+        XCTAssertEqual(try read(machine, 0x7E0), 1)
+        XCTAssertEqual(try read(machine, 0xE40), 0x40) // idle, 64 FIFO entries free
+        try write(machine, 0x700, 0x0010_0000)
+        try write(machine, 0x714, 0)                   // queue disabled: accepted
+        try write(machine, 0x740, 0x1000_0000)         // primary ring enabled
+        try write(machine, 0x714, 0)                   // WPTR == RPTR: nothing submitted
+        XCTAssertThrowsError(try write(machine, 0x714, 4)) { error in
+            XCTAssertTrue("\(error)".contains("command processor"), "\(error)")
+        }
+    }
+
+    func testEngineSetupAcceptsOnlyZero() throws {
+        let (machine, _) = try mapped()
+        try write(machine, 0x1C3C, 0)
+        XCTAssertEqual(try read(machine, 0x1C3C), 0)
+        XCTAssertThrowsError(try write(machine, 0x1C3C, 1))
     }
 }

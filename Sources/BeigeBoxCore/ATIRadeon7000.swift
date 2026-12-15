@@ -31,6 +31,8 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private var pll = [UInt32](repeating: 0, count: 64)
     private var palette = [UInt8](repeating: 0, count: 768)
     private var paletteIndex = 0, paletteComponent = 0
+    /// CP micro-engine RAM (CP_ME_RAM_ADDR/DATAH/DATAL): stored only, never executed.
+    private var microcode = [UInt32](repeating: 0, count: 512)
 
     public init() {
         vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: 16384)
@@ -49,6 +51,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         pll = [UInt32](repeating: 0, count: 64)
         palette = [UInt8](repeating: 0, count: 768)
         paletteIndex = 0; paletteComponent = 0; drawCount = 0
+        microcode = [UInt32](repeating: 0, count: 512)
         put(0xF8, UInt32(Self.vramSize))
     }
 
@@ -184,10 +187,30 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         0x23C,  // DISPLAY_BASE_ADDR
         0x260, 0x264, 0x268, 0x26C, 0x270, // CUR_OFFSET, POSN, OFF, CLR0, CLR1
         0xB00,  // SURFACE_CNTL (non-surface swaps only)
+        // Command processor configuration. Stored only: the CP does not execute, so a
+        // write that would hand it work (CP_RB_WPTR ahead of CP_RB_RPTR while CP_CSQ_CNTL
+        // enables a queue) stops in writeRegister instead.
+        0x700,  // CP_RB_BASE
+        0x704,  // CP_RB_CNTL
+        0x70C,  // CP_RB_RPTR_ADDR
+        0x710,  // CP_RB_RPTR
+        0x740,  // CP_CSQ_CNTL
+        0x770,  // SCRATCH_UMSK
+        0x774,  // SCRATCH_ADDR
+        0x1720, // WAIT_UNTIL (no wait condition is ever pending: no engine work exists)
     ]
 
+    /// Engine set-up registers ATIRadeon::stop_promo4_engine and its successor clear
+    /// before loading CP microcode (Tiger 10.4.11 ATIRadeon.kext text 0x18B48–0x18BC8):
+    /// 3D render backend 0x1C38/0x1C3C/0x1C48/0x1C4C, 0x19D8, 0x2084, 0x26F0 and 2D
+    /// 0x1590, 0x16C0, 0x1700, 0x1704. Zero is the disabled/default state and is
+    /// accepted; any other value configures engine behaviour that is not modelled and
+    /// stops. Reads return the stored zero.
+    private static let zeroOnly: Set<Int> = [0x1590, 0x16C0, 0x1700, 0x1704, 0x19D8,
+                                             0x1C38, 0x1C3C, 0x1C48, 0x1C4C, 0x2084, 0x26F0]
+
     private func registerWord(_ offset: Int) throws -> UInt32 {
-        if Self.latched.contains(offset) { return reg(offset) }
+        if Self.latched.contains(offset) || Self.zeroOnly.contains(offset) { return reg(offset) }
         if (0xF00..<0x1000).contains(offset) { return configWord(UInt32(offset - 0xF00)) }
         switch offset {
         case 0x00: return reg(0)                                  // MM_INDEX
@@ -195,6 +218,15 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x0C: return pll[Int(reg(0x08) & 0x3F)]              // CLOCK_CNTL_DATA
         case 0xB0: return UInt32(paletteIndex)                    // PALETTE_INDEX
         case 0xF8: return reg(0xF8)                               // CONFIG_MEMSIZE
+        // RBBM_STATUS: CMDFIFO_AVAIL = 64, GUI_ACTIVE clear. True of this model: no
+        // engine register is accepted yet, so nothing is ever queued or running.
+        case 0xE40: return 0x40
+        case 0x714: return reg(0x714)                             // CP_RB_WPTR
+        case 0x7D4, 0x7D8: return reg(offset)                     // CP_ME_RAM_ADDR / RADDR
+        case 0x7DC: return microcode[Int(reg(0x7D8) & 0xFF) * 2]  // CP_ME_RAM_DATAH
+        case 0x7E0:                                               // CP_ME_RAM_DATAL
+            let index = Int(reg(0x7D8) & 0xFF); put(0x7D8, UInt32((index + 1) & 0xFF))
+            return microcode[index * 2 + 1]
         case 0x100: return memoryBase                             // CONFIG_APER_0_BASE
         case 0x104: return memoryBase + Self.viewSize             // CONFIG_APER_1_BASE
         case 0x108: return Self.viewSize                          // CONFIG_APER_SIZE
@@ -241,7 +273,10 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             drawCount &+= 1
             return
         }
-        let word = merge(try registerWord(base), offset: offset & 3, width: width, value: value)
+        guard let previous = try? registerWord(base) else {
+            throw unsupported(offset, width: width, value: value, write: true)
+        }
+        let word = merge(previous, offset: offset & 3, width: width, value: value)
         switch base {
         case 0x00: put(0, word)
         case 0x08: put(0x08, word & 0xBF)              // PLL_ADDR 5:0, PLL_WR_EN bit 7
@@ -252,11 +287,27 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let index = Int(reg(0x08) & 0x3F)
             pll[index] = index == 3 ? word & ~0x8000 : word
         case 0xB0: paletteIndex = Int(word & 0xFF)     // PALETTE_W_INDEX (write index)
+        case 0x714:
+            guard reg(0x740) >> 28 == 0 || word == reg(0x710) else {
+                throw EmulationError.configuration(String(format:
+                    "Radeon 7000: command processor submission (CP_RB_WPTR=0x%X, RPTR=0x%X, CSQ_CNTL=0x%08X, RB_BASE=0x%08X) — the CP is not implemented yet.",
+                    word, reg(0x710), reg(0x740), reg(0x700)))
+            }
+            put(base, word)
+        case 0x7D4: put(base, word & 0xFF); put(0x7D8, word & 0xFF)
+        case 0x7D8: put(base, word & 0xFF)
+        case 0x7DC: microcode[Int(reg(0x7D4)) * 2] = word
+        case 0x7E0:                                    // DATAL write advances the address
+            let index = Int(reg(0x7D4)); microcode[index * 2 + 1] = word
+            put(0x7D4, UInt32((index + 1) & 0xFF))
         case 0xB00:
             // Only non-surface aperture swaps (bits 20–23) are modelled.
             guard word & ~0x00F0_0000 == 0 else { throw unsupported(offset, width: width, value: value, write: true) }
             put(base, word)
         case 0xF8, 0x100, 0x104, 0x108, 0x10C, 0x110: break // read-only configuration
+        case _ where Self.zeroOnly.contains(base):
+            guard word == 0 else { throw unsupported(offset, width: width, value: value, write: true) }
+            put(base, 0)
         default:
             guard Self.latched.contains(base) else { throw unsupported(offset, width: width, value: value, write: true) }
             put(base, word)

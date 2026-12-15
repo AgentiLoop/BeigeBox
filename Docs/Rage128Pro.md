@@ -394,6 +394,31 @@ unverified. Linux's same header names 0x1748 PC_GUI_CTLSTAT; inspect the
 guest operation and cache-control semantics before implementing it. 
 
 
+GUI pixel-cache flush
+
+PC_GUI_CTLSTAT (0x1748) accepts low-byte flush requests and reads zero
+because accepted drawing writes VRAM synchronously. It shares the bounded
+flush policy of PC_NGUI_CTLSTAT (0x184); it does not complete or discard
+partial PM4 packets. Controls outside the low byte remain unsupported.
+Register lanes, mirrors and indirect MMIO/I/O use the same behavior.
+Implementation: Sources/BeigeBoxCore/ATIRage128Pro.swift:787,928–931.
+Regression coverage: Tests/BeigeBoxCoreTests/Rage128CacheTests.swift:32–112.
+
+Encoding reference: Linux v6.1 drivers/gpu/drm/r128/r128_drv.h,
+lines 251–256 (one-based): PC_GUI_CTLSTAT, PC_NGUI_CTLSTAT,
+PC_FLUSH_ALL and PC_BUSY. This establishes encodings, not hardware timing.
+
+Release build passed; 190 DirectBootTests|Rage128 tests passed.
+A disposable Tiger clone passed the 0x1748 flush and stopped at unsupported
+0x30, PC 0x1FAE389C, after 4,885,826,018 retired instructions.
+Evidence: /tmp/tiger-gui-cache.log:1181,1215,1264 (zero unmapped accesses),
+/tmp/tiger-gui-cache.ram, /tmp/tiger-gui-cache-build.log and
+/tmp/tiger-gui-cache-tests.log. No screenshot was created; GUI, colors and
+guest acceleration remain unverified. Next inspect the guest access to 0x30
+(BUS_CNTL in the same Linux header) before extending the register model.
+
+### 
+
 ### Single-texture subset
 
 - One linear, tightly packed, power-of-two image, up to 1024 by 1024 pixels.

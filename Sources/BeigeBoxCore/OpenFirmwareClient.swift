@@ -156,6 +156,8 @@ public final class OpenFirmwareClient {
         // The display's identity as its PCI configuration space gives it (lane order).
         let displayID = ((try? machine.video.read(offset: 0x00, width: 4)) ?? 0).byteSwapped
         let displayClass = ((try? machine.video.read(offset: 0x08, width: 4)) ?? 0).byteSwapped
+        let macIOID = ((try? machine.heathrow.read(offset: 0x00, width: 4)) ?? 0).byteSwapped
+        let macIOClass = ((try? machine.heathrow.read(offset: 0x08, width: 4)) ?? 0).byteSwapped
         properties = [
             // IEEE 1275-1994: the root node's name is "device-tree". Rhapsody's kernel
             // matches its IODeviceTreeBus driver on that name, and that bus is what
@@ -190,7 +192,11 @@ public final class OpenFirmwareClient {
                 "#address-cells": cell(1), "#size-cells": cell(1),
                 "AAPL,address": cell(Self.platformIOBase),
                 "reg": cell(0x8000) + cell(0) + cell(0) + cell(0) + cell(0),
-                "assigned-addresses": cell(0x8200_8010) + cell(0) + cell(Self.platformIOBase) + cell(0) + cell(0x8_0000)],
+                "assigned-addresses": cell(0x8200_8010) + cell(0) + cell(Self.platformIOBase) + cell(0) + cell(0x8_0000),
+                // PCI Bus Binding to IEEE 1275, 2.5. Tiger's System Profiler display
+                // reporter dereferences every IOPCIDevice's class-code unchecked.
+                "vendor-id": cell(macIOID & 0xFFFF), "device-id": cell(macIOID >> 16),
+                "revision-id": cell(macIOClass & 0xFF), "class-code": cell(macIOClass >> 8)],
             21: ["name": text("pci"), "device_type": text("pci"), "compatible": text("grackle"),
                  "#address-cells": cell(3), "#size-cells": cell(2), "bus-range": cell(0) + cell(0),
                  "ranges": cell(0x0100_0000) + cell(0) + cell(0) + cell(Grackle.base - 0x00C0_0000) + cell(0) + cell(0x1_0000)

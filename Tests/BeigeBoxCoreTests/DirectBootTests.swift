@@ -278,6 +278,19 @@ final class DirectBootTests: XCTestCase {
         }
     }
 
+    func testMacIOPublishesHeathrowPCIIdentity() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        // Tiger's SPDisplaysReporter reads class-code of every IOPCIDevice without a nil check.
+        for (name, value): (String, UInt32) in [("vendor-id", 0x106B), ("device-id", 0x0010),
+                                               ("revision-id", 1), ("class-code", 0xFF0000)] {
+            XCTAssertEqual(try interpret("\" \(name)\" 13 get-package-property drop decode-int nip nip",
+                                         returns: 2, machine: machine, client: client), [0, value], name)
+        }
+    }
+
     func testFirmwareTrueColorFramebufferPitchAndByteOrder() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }
@@ -322,7 +335,8 @@ final class DirectBootTests: XCTestCase {
                         10: ["AAPL,address", "AAPL,connector", "name", "reg"],
                         11: ["AAPL,address", "AAPL,interrupts", "device_type", "interrupts", "name", "reg"],
                         12: ["AAPL,address", "AAPL,interrupts", "device_type", "interrupts", "name", "reg"],
-                        13: ["#address-cells", "#size-cells", "AAPL,address", "assigned-addresses", "compatible", "device_type", "name", "ranges", "reg"],
+                        13: ["#address-cells", "#size-cells", "AAPL,address", "assigned-addresses", "class-code", "compatible",
+                             "device-id", "device_type", "name", "ranges", "reg", "revision-id", "vendor-id"],
                         14: ["device_type", "name"], 15: ["device_type", "name"], 16: ["device_type", "name"],
                         17: ["auto-boot?", "boot-args", "boot-device", "boot-file", "default-boot-device", "input-device",
                              "name", "nvramrc", "output-device", "use-nvramrc?"],

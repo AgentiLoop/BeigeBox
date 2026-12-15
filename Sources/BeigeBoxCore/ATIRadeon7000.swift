@@ -76,7 +76,17 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     /// bring-up traces (BEIGEBOX_RADEON_TRACE).
     public var writeTrace: ((Int, UInt32) -> Void)?
 
-    public init() {
+    /// True when the card sits in the emulated UniNorth AGP slot: it then reports an AGP
+    /// capability (Radeon 7000 cards were sold in both PCI and AGP versions).
+    public let agp: Bool
+    private var agpCommand: UInt32 = 0
+    /// AGP bus reads (through the bridge's GART); set by the machine for the AGP slot.
+    public var agpTranslate: ((UInt32) throws -> UInt32)?
+
+    public convenience init() { self.init(agp: false) }
+
+    public init(agp: Bool) {
+        self.agp = agp
         vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: 16384)
             .bindMemory(to: UInt8.self, capacity: Self.vramSize)
         vram.initialize(repeating: 0, count: Self.vramSize)
@@ -104,8 +114,13 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private func configWord(_ offset: UInt32) -> UInt32 {
         switch offset {
         case 0: return UInt32(Self.deviceID) << 16 | 0x1002
-        // No capability list (PM/AGP) is modelled.
-        case 4: return 0x0200_0000 | UInt32(command)
+        // PCI version: no capability list. AGP version: one AGP capability at 0x58
+        // (revision 2.0; status: request queue 32, SBA, 4x/2x/1x), no PM capability.
+        case 4: return (agp ? 0x0210_0000 : 0x0200_0000) | UInt32(command)
+        case 0x34: return agp ? 0x58 : 0
+        case 0x58: return agp ? 0x0020_0002 : 0
+        case 0x5C: return agp ? 0x1F00_0207 : 0
+        case 0x60: return agp ? agpCommand : 0
         case 8: return 0x0300_0000 | UInt32(Self.revision) // VGA-compatible display controller
         case 0x0C: return UInt32(config[12]) | UInt32(config[13]) << 8
         case 0x10: return memoryBase | 8                    // 32-bit prefetchable memory
@@ -133,6 +148,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x14: ioBase = word & ~0xFF
         case 0x18: registerBase = word & ~(Self.registerApertureSize - 1)
         case 0x3C: config[0x3C] = UInt8(truncatingIfNeeded: word)
+        case 0x60 where agp: agpCommand = word & 0xFF00_0337
         default: break
         }
     }
@@ -263,6 +279,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         0xB00,  // SURFACE_CNTL (non-surface swaps only)
         0xB04, 0xB08, 0xB0C, 0xB14, 0xB18, 0xB1C, 0xB24, 0xB28, 0xB2C, 0xB34, 0xB38, 0xB3C, // SURFACE0–3
         0xB44, 0xB48, 0xB4C, 0xB54, 0xB58, 0xB5C, 0xB64, 0xB68, 0xB6C, 0xB74, 0xB78, 0xB7C, // SURFACE4–7
+        0x178,  // MEM_REFRESH_CNTL (memory timing; nothing to refresh in this model)
         0x140, 0x144, 0x158, // MEM_CNTL, MEM_TIMING_CNTL, MEM_SDRAM_MODE_REG (read as programmed; 0 at reset)
         0x210, 0x300, // CRTC_VLINE_CRNT_VLINE, CRTC2_* (read by the NDRV; stored)
         // Command processor configuration. Stored only: the CP does not execute, so a
@@ -552,6 +569,12 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
               state.start + (state.height - 1) * state.pitch + state.width * bytes <= Self.vramSize else { return nil }
         state.palette = palette
         state.cursorPlanar = true
+        // CRTC_CUR_MODE (bits 22:20): 0 = monochrome planes, 2 = 24/32-bit colour with
+        // alpha (Linux radeon_reg.h RADEON_CRTC_CUR_MODE_24BPP). Tiger's RV100 NDRV uses 3,
+        // which is drawn as premultiplied ARGB (assumption; not documented in the headers).
+        let cursorMode = control >> 20 & 7
+        guard [0, 2, 3].contains(cursorMode) || control & 0x10000 == 0 else { return nil }
+        state.cursorARGB = cursorMode == 2 ? 1 : cursorMode == 3 ? 2 : 0
         state.cursorVisible = control & 0x10000 != 0
         state.cursorBase = Int(reg(0x260) & 0x07FF_FFF0) % Self.vramSize
         state.cursorLeft = Int(reg(0x264) >> 16 & 0x3FFF)
@@ -560,7 +583,8 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         state.cursorSkipY = Int(reg(0x268) & 0x3F)
         state.cursorColor0 = reg(0x26C) << 8
         state.cursorColor1 = reg(0x270) << 8
-        if state.cursorVisible, state.cursorBase + (64 - state.cursorSkipY) * 16 > Self.vramSize { return nil }
+        if state.cursorVisible,
+           state.cursorBase + (64 - state.cursorSkipY) * (state.cursorARGB != 0 ? 256 : 16) > Self.vramSize { return nil }
         return state
     }
 

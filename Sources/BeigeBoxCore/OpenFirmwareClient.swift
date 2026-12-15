@@ -114,6 +114,11 @@ public final class OpenFirmwareClient {
     public static let radeonRegisterBase: UInt32 = 0x9800_0000
     /// Aperture 1, which setFirmwareMode byte-swaps for big-endian pixel words.
     public static let radeonFramebufferBase: UInt32 = radeonBase + ATIRadeon7000.viewSize
+    /// The AGP Radeon's BARs, inside the UniNorth bridge's forwarded 256 MiB window.
+    public static let agpRadeonBase: UInt32 = 0xB000_0000
+    public static let agpRadeonRegisterBase: UInt32 = 0xB800_0000
+    public static let agpRadeonFramebufferBase: UInt32 = agpRadeonBase + ATIRadeon7000.viewSize
+    private static let agpBridgePackage: UInt32 = 25
     public static let displayWidth = 1024, displayHeight = 768, displayDepth = 32
     private var properties: [UInt32: [String: [UInt8]]] = [:]
     private var propertyAddresses: [UInt32: [String: UInt32]] = [:]
@@ -300,12 +305,32 @@ public final class OpenFirmwareClient {
         if machine.displayCard == .mach64 && !machine.video.edid.isEmpty {
             properties[6]?["EDID"] = machine.video.edid
         }
-        if machine.displayCard == .radeon7000 {
+        let agpRadeon = machine.displayCard == .radeon7000AGP
+        let radeonBase = agpRadeon ? Self.agpRadeonBase : Self.radeonBase
+        let radeonRegisterBase = agpRadeon ? Self.agpRadeonRegisterBase : Self.radeonRegisterBase
+        let radeonFramebufferBase = agpRadeon ? Self.agpRadeonFramebufferBase : Self.radeonFramebufferBase
+        if agpRadeon {
+            // The emulated UniNorth AGP host bridge (UniNorthAGP), as AppleMacRiscAGP
+            // expects it: name pci, compatible uni-north, I/O space at 0xF0000000 (the
+            // driver finds its configuration registers at +0x800000/+0xC00000 from it),
+            // and the 256 MiB memory window the bridge forwards.
+            let window = UniNorthAGP.ioBase
+            properties[Self.agpBridgePackage] = [
+                "name": text("pci"), "device_type": text("pci"), "compatible": text("uni-north"),
+                "model": text("AGP"), "#address-cells": cell(3), "#size-cells": cell(2),
+                "bus-range": cell(0) + cell(0),
+                "reg": cell(window) + cell(0x0100_0000),
+                "ranges": cell(0x0100_0000) + cell(0) + cell(0) + cell(window) + cell(0) + cell(0x0080_0000)
+                    + cell(0x0200_0000) + cell(0) + cell(Self.agpRadeonBase) + cell(Self.agpRadeonBase) + cell(0) + cell(0x1000_0000)]
+            packagePaths["/pci@f0000000"] = Self.agpBridgePackage
+            parents[Self.agpBridgePackage] = 1
+        }
+        if machine.displayCard == .radeon7000 || agpRadeon {
             // Stage 1 publishes one node, named after the Tiger NDRV container that
             // drives RV100 boards ("ATY,RV100ad" in ATIRuntimeDriver). A real Radeon
             // 7000 Mac Edition's FCode builds /ATY,RV100Parent@slot with display
             // children ATY,RV100ad_A/_B; that two-level tree is not reproduced yet.
-            let path = "/pci/ATY,RV100ad@F"
+            let path = agpRadeon ? "/pci@f0000000/ATY,RV100ad@10" : "/pci/ATY,RV100ad@F"
             packagePaths.removeValue(forKey: "/ATY,mach64_3DUPro")
             packagePaths[path] = 6
             properties[19]?["screen"] = text(path)
@@ -316,17 +341,18 @@ public final class OpenFirmwareClient {
             properties[6]?["device-id"] = cell(UInt32(ATIRadeon7000.deviceID))
             properties[6]?["class-code"] = cell(0x030000)
             properties[6]?["revision-id"] = cell(UInt32(ATIRadeon7000.revision))
-            let slot = UInt32(Machine.radeon7000Slot << 11)
+            if agpRadeon { parents[6] = Self.agpBridgePackage }
+            let slot = UInt32((agpRadeon ? Machine.agpSlot : Machine.radeon7000Slot) << 11)
             properties[6]?["reg"] = cell(slot) + cell(0) + cell(0) + cell(0) + cell(0)
             properties[6]?["assigned-addresses"] = cell(0xC200_0010 | slot) + cell(0)
-                + cell(Self.radeonBase) + cell(0) + cell(ATIRadeon7000.apertureSize)
-                + cell(0x8200_0018 | slot) + cell(0) + cell(Self.radeonRegisterBase)
+                + cell(radeonBase) + cell(0) + cell(ATIRadeon7000.apertureSize)
+                + cell(0x8200_0018 | slot) + cell(0) + cell(radeonRegisterBase)
                 + cell(0) + cell(ATIRadeon7000.registerApertureSize)
-            properties[6]?["address"] = cell(Self.radeonFramebufferBase)
-            properties[6]?["AAPL,address"] = cell(Self.radeonFramebufferBase)
+            properties[6]?["address"] = cell(radeonFramebufferBase)
+            properties[6]?["AAPL,address"] = cell(radeonFramebufferBase)
             // @F = third slot, C1; 0x19 follows @D 0x17 and @E 0x18 in a real Beige G3
             // dump (macrumors thread 2303689) — inferred, not observed for @F.
-            properties[6]?["AAPL,slot-name"] = text("C1")
+            properties[6]?["AAPL,slot-name"] = text(agpRadeon ? "SLOT-1" : "C1")
             properties[6]?["interrupts"] = cell(0x19)
             properties[6]?["AAPL,interrupts"] = cell(0x19)
             if !machine.video.edid.isEmpty { properties[6]?["EDID"] = machine.video.edid }
@@ -408,7 +434,7 @@ public final class OpenFirmwareClient {
             if machine.displayCard == .rage128Pro, let card = machine.rage128Pro {
                 let colors = try (0..<Int(count) * 3).map { UInt8(try machine.cpu.load(address + UInt32($0), 1)) }
                 try card.setFirmwarePalette(start: Int(start), colors: colors)
-            } else if machine.displayCard == .radeon7000, let card = machine.radeon7000 {
+            } else if machine.displayCard == .radeon7000 || machine.displayCard == .radeon7000AGP, let card = machine.radeon7000 {
                 let colors = try (0..<Int(count) * 3).map { UInt8(try machine.cpu.load(address + UInt32($0), 1)) }
                 try card.setFirmwarePalette(start: Int(start), colors: colors)
             } else {
@@ -418,7 +444,8 @@ public final class OpenFirmwareClient {
             }
         }
         let framebuffer = machine.displayCard == .rage128Pro ? Self.rage128FramebufferBase
-            : machine.displayCard == .radeon7000 ? Self.radeonFramebufferBase : Self.displayFramebufferBase
+            : machine.displayCard == .radeon7000 ? Self.radeonFramebufferBase
+            : machine.displayCard == .radeon7000AGP ? Self.agpRadeonFramebufferBase : Self.displayFramebufferBase
         forth.frameBufferAddress = { framebuffer }
         forth.setPackageProperty = { [unowned self] package, name, bytes in
             guard self.properties[package] != nil else {
@@ -607,9 +634,10 @@ public final class OpenFirmwareClient {
             try card.write(offset: 0x18, width: 4, value: rage128RegisterBase.byteSwapped)
             try card.write(offset: 4, width: 2, value: 0x0200)
             try card.setFirmwareMode(width: displayWidth, height: displayHeight, depth: displayDepth)
-        } else if machine.displayCard == .radeon7000, let card = machine.radeon7000 {
-            try card.write(offset: 0x10, width: 4, value: radeonBase.byteSwapped)
-            try card.write(offset: 0x18, width: 4, value: radeonRegisterBase.byteSwapped)
+        } else if machine.displayCard == .radeon7000 || machine.displayCard == .radeon7000AGP, let card = machine.radeon7000 {
+            let agp = machine.displayCard == .radeon7000AGP
+            try card.write(offset: 0x10, width: 4, value: (agp ? agpRadeonBase : radeonBase).byteSwapped)
+            try card.write(offset: 0x18, width: 4, value: (agp ? agpRadeonRegisterBase : radeonRegisterBase).byteSwapped)
             try card.write(offset: 4, width: 2, value: 0x0200)
             try card.setFirmwareMode(width: displayWidth, height: displayHeight, depth: displayDepth)
         } else {

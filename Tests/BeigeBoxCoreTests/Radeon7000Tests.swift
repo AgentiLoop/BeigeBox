@@ -232,6 +232,29 @@ final class Radeon2DTests: XCTestCase {
         XCTAssertEqual((0..<3).map { px(c, $0, 0) }, [0x0902, 0x0903, 0x0904])
     }
 
+    /// PIO: PACKET3 CNTL_BITBLT_MULTI and CNTL_PAINT_MULTI, layout as Linux radeon_state.c.
+    func testControlPacketsExact() throws {
+        let (m, c) = try card()
+        for x in 0..<4 { for i in 0..<4 { c.vram[x * 4 + i] = UInt8(x + 1) } }
+        try w(m, 0x740, 0x1000_0000)
+        func pio(_ d: UInt32) throws { try w(m, 0x1000, d) }
+        try pio(0xC000_9B00 | 5 << 16)                 // BITBLT_MULTI, 6 dwords
+        try pio(0x52CC_36F3); try pio(16 << 22); try pio(16 << 22)
+        try pio(0 << 16 | 0); try pio(10 << 16 | 2); try pio(3 << 16 | 1)
+        XCTAssertEqual((0..<3).map { px(c, 10 + $0, 2) & 0xFF }, [1, 2, 3])
+        try pio(0xC000_9A00 | 4 << 16)                 // PAINT_MULTI, 5 dwords
+        try pio(0x52F0_36D2); try pio(16 << 22); try pio(0x00AB_CDEF)
+        try pio(20 << 16 | 4); try pio(2 << 16 | 1)
+        XCTAssertEqual(px(c, 21, 4), 0x00AB_CDEF)
+        XCTAssertEqual(c.rectangles, 2)
+        // Tiger's own: GUI_MASTER_CNTL 0x52CC36F1 (source pitch/offset only; destination
+        // from DEFAULT_OFFSET), 5 dwords.
+        try w(m, 0x16E0, 16 << 22)
+        try pio(0xC000_9B00 | 4 << 16)
+        try pio(0x52CC_36F1); try pio(16 << 22); try pio(0); try pio(0 << 16 | 6); try pio(1 << 16 | 1)
+        XCTAssertEqual(px(c, 0, 6) & 0xFF, 1)
+    }
+
     func testRop3Formula() {
         XCTAssertEqual(ATIRadeon7000.rop3(0xCC, 0, 0x1234, 0xFFFF), 0x1234)
         XCTAssertEqual(ATIRadeon7000.rop3(0x66, 0, 0x0F0F, 0x00FF), 0x0FF0)

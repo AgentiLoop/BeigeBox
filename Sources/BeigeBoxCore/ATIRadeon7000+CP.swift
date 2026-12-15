@@ -107,6 +107,12 @@ extension ATIRadeon7000 {
             guard offset + 4 <= Self.vramSize else { throw cpFault(String(format: "VRAM read 0x%08X", address)) }
             return (0..<4).reduce(0) { $0 << 8 | UInt32(vram[offset + $1]) }
         }
+        // AGP aperture (MC_AGP_LOCATION, same 64 KiB start/top encoding), forwarded at
+        // AGP_BASE on the AGP bus and translated by the host bridge's GART.
+        let agpLoc = reg(0x14C), agpStart = (agpLoc & 0xFFFF) << 16, agpTop = (agpLoc >> 16) << 16 | 0xFFFF
+        if let agpTranslate, agpLoc != 0, address >= agpStart, address <= agpTop {
+            return try systemRead32(try agpTranslate(reg(0x170) &+ (address - agpStart)))
+        }
         return try systemRead32(try gartPhysical(address))
     }
 
@@ -132,10 +138,50 @@ extension ATIRadeon7000 {
     /// counted in survey mode) so the next one needed is known exactly.
     func executePacket3(_ opcode: Int, _ body: [UInt32]) throws {
         if opcode == 0x10 { return } // NOP
+        if opcode == 0x9A || opcode == 0x9B { try controlBlit(opcode, body); return }
         guard survey else {
             throw cpFault(String(format: "unsupported PACKET3 opcode 0x%02X with %d dwords (first 0x%08X)",
                                  opcode, body.count, body.first ?? 0))
         }
         noteSurvey("P3_", opcode, UInt32(body.count))
+    }
+
+    /// CNTL_PAINT_MULTI (0x9A) and CNTL_BITBLT_MULTI (0x9B): GUI_MASTER_CNTL, then
+    /// SRC_PITCH_OFFSET / DST_PITCH_OFFSET when its bits 0 / 1 are set, the brush colour
+    /// for a solid brush, then per rectangle (x << 16 | y) for the source (blits only),
+    /// (x << 16 | y) for the destination and (w << 16 | h). Layout as Linux
+    /// radeon_state.c (v3.10) emits them (radeon_cp_dispatch_clear/_texture).
+    /// Clipping words, other brushes and mono sources are not decoded and stop.
+    func controlBlit(_ opcode: Int, _ body: [UInt32]) throws {
+        var words = body.map { $0 }[...]
+        func next() throws -> UInt32 {
+            guard let w = words.popFirst() else { throw cpFault(String(format: "PACKET3 0x%02X too short (%d dwords)", opcode, body.count)) }
+            return w
+        }
+        let master = try next()
+        guard master & 0xC == 0, master >> 12 & 3 == 3 else {
+            throw cpFault(String(format: "PACKET3 0x%02X with GUI_MASTER_CNTL 0x%08X (clipping or mono source)", opcode, master))
+        }
+        put(0x146C, master)
+        if master & 1 != 0 { put(0x1428, try next()) }
+        if master & 2 != 0 { put(0x142C, try next()) }
+        switch master >> 4 & 0xF {
+        case 13: put(0x147C, try next())
+        case 15: break
+        default: throw cpFault(String(format: "PACKET3 0x%02X brush type %d", opcode, master >> 4 & 0xF))
+        }
+        let perRectangle = opcode == 0x9B ? 3 : 2
+        guard words.count % perRectangle == 0 else {
+            throw cpFault(String(format: "PACKET3 0x%02X: %d trailing dwords", opcode, words.count))
+        }
+        while !words.isEmpty {
+            if opcode == 0x9B {
+                let src = try next(); put(0x1414, src >> 16 & 0x3FFF); put(0x1418, src & 0x3FFF)
+            }
+            let dst = try next(), size = try next()
+            put(0x141C, dst >> 16 & 0x3FFF); put(0x1420, dst & 0x3FFF)
+            put(0x140C, size >> 16 & 0x3FFF); put(0x1410, size & 0x3FFF)
+            try drawRectangle()
+        }
     }
 }

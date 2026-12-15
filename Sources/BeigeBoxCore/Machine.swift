@@ -170,26 +170,30 @@ public final class Machine {
     public private(set) var rage128Pro: ATIRage128Pro?
     /// Optional experimental PCI Radeon 7000 Mac Edition (RV100).
     public private(set) var radeon7000: ATIRadeon7000?
-    public enum DisplayCard: String, Sendable { case mach64, rage128Pro = "rage128p", radeon7000 }
+    public enum DisplayCard: String, Sendable { case mach64, rage128Pro = "rage128p", radeon7000, radeon7000AGP = "radeon7000-agp" }
+    /// Emulated UniNorth AGP bridge (a Beige G3 has none), present with the AGP Radeon.
+    public private(set) var uniNorth: UniNorthAGP?
+    public static let agpSlot = 16
     public private(set) var displayCard: DisplayCard = .mach64
 
     /// Choose before boot and before creating a renderer over the selected VRAM.
     public func selectDisplay(_ card: DisplayCard) throws {
         if card == .rage128Pro && rage128Pro == nil { try attachRage128Pro() }
         if card == .radeon7000 && radeon7000 == nil { try attachRadeon7000() }
+        if card == .radeon7000AGP && radeon7000 == nil { try attachRadeon7000(agp: true) }
         displayCard = card
     }
 
     public var displayMemory: (pointer: UnsafeMutablePointer<UInt8>, size: Int) {
         if displayCard == .rage128Pro, let card = rage128Pro { return (card.vram, ATIRage128Pro.vramSize) }
-        if displayCard == .radeon7000, let card = radeon7000 { return (card.vram, ATIRadeon7000.vramSize) }
+        if displayCard == .radeon7000 || displayCard == .radeon7000AGP, let card = radeon7000 { return (card.vram, ATIRadeon7000.vramSize) }
         return (video.vram, ATIRage.vramSize)
     }
 
     public func displayState() -> DisplayState? {
         switch displayCard {
         case .rage128Pro: return rage128Pro?.displayState()
-        case .radeon7000: return radeon7000?.displayState()
+        case .radeon7000, .radeon7000AGP: return radeon7000?.displayState()
         case .mach64: return video.displayState()
         }
     }
@@ -197,7 +201,7 @@ public final class Machine {
     public var displayDrawCount: UInt64 {
         switch displayCard {
         case .rage128Pro: return rage128Pro?.drawCount ?? 0
-        case .radeon7000: return radeon7000?.drawCount ?? 0
+        case .radeon7000, .radeon7000AGP: return radeon7000?.drawCount ?? 0
         case .mach64: return video.drawCount &+ UInt64(video.rectangleCount)
         }
     }
@@ -209,11 +213,11 @@ public final class Machine {
 
     /// Attach before boot so PCI enumeration can discover the card.
     /// Attachment alone leaves the onboard display selected.
-    public func attachRadeon7000() throws {
+    public func attachRadeon7000(agp: Bool = false) throws {
         guard radeon7000 == nil else {
             throw EmulationError.configuration("A Radeon 7000 card is already attached")
         }
-        let card = ATIRadeon7000()
+        let card = ATIRadeon7000(agp: agp)
         card.systemMemory = { [unowned self] physical in
             guard UInt64(physical) + 4 <= UInt64(self.bus.ramSize) else {
                 throw EmulationError.configuration(String(format: "Radeon 7000: bus-master read outside RAM at 0x%08X", physical))
@@ -221,7 +225,16 @@ public final class Machine {
             let p = self.bus.ramPointer + Int(physical)
             return UInt32(p[0]) << 24 | UInt32(p[1]) << 16 | UInt32(p[2]) << 8 | UInt32(p[3])
         }
-        try grackle.attachPCIConfiguration(device: Self.radeon7000Slot, configuration: card)
+        if agp {
+            let bridge = UniNorthAGP(memoryWindow: 0xB000_0000)
+            bridge.systemMemory = card.systemMemory
+            try bridge.attach(device: Self.agpSlot, configuration: card)
+            pciMemory.attach(bridge)
+            card.agpTranslate = { [unowned bridge] bus in try bridge.translate(bus) }
+            uniNorth = bridge
+        } else {
+            try grackle.attachPCIConfiguration(device: Self.radeon7000Slot, configuration: card)
+        }
         pciMemory.attach(card)
         pciIO.attach(card)
         radeon7000 = card
@@ -259,7 +272,7 @@ public final class Machine {
     public func reset() {
         resetRequested = false
         resetCount += 1
-        cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset(); usb?.reset(); rage128Pro?.reset(); radeon7000?.reset()
+        cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset(); usb?.reset(); rage128Pro?.reset(); radeon7000?.reset(); uniNorth?.reset()
         viaPhase = 0; ethernetPhase = 0; videoBlank = false
     }
 

@@ -80,7 +80,7 @@ public final class MetalScanout: @unchecked Sendable {
             memcpy(frames[free].buffer.contents() + from, vram.contents() + from, length)
         }
         copy(state.start, state.pitch * state.height)
-        if state.cursorVisible { copy(state.cursorBase, 1024) }
+        if state.cursorVisible { copy(state.cursorBase, state.cursorARGB != 0 ? 64 * 256 : 1024) }
         lock.withLock { latest = (free, state) }
         return true
     }
@@ -182,7 +182,7 @@ public final class MetalScanout: @unchecked Sendable {
          UInt32(state.pitch), UInt32(state.dacMask), state.eightBitDAC ? 1 : 0,
          state.cursorVisible ? 1 : 0, UInt32(state.cursorBase), UInt32(state.cursorLeft),
          UInt32(state.cursorTop), UInt32(state.cursorSkipX), UInt32(state.cursorSkipY),
-         state.cursorColor0, state.cursorColor1, state.cursorPlanar ? 1 : 0]
+         state.cursorColor0, state.cursorColor1, state.cursorPlanar ? 1 : 0, UInt32(state.cursorARGB)]
     }
 
     private static func shader(vramSize: Int) -> String {
@@ -194,7 +194,7 @@ public final class MetalScanout: @unchecked Sendable {
         struct Screen {
             uint width, height, depth, start, pitch, dacMask, eightBitDAC;
             uint cursorVisible, cursorBase, cursorLeft, cursorTop, cursorSkipX, cursorSkipY;
-            uint cursorColor0, cursorColor1, cursorPlanar;
+            uint cursorColor0, cursorColor1, cursorPlanar, cursorARGB;
         };
         vertex V guestVertex(uint id [[vertex_id]]) {
             float2 p[4] = { float2(-1,-1), float2(1,-1), float2(-1,1), float2(1,1) };
@@ -242,7 +242,13 @@ public final class MetalScanout: @unchecked Sendable {
             // mach64 packs two-bit pixels, low bits first.
             if (s.cursorVisible != 0 && x >= s.cursorLeft && y >= s.cursorTop) {
                 uint column = x - s.cursorLeft + s.cursorSkipX, line = y - s.cursorTop + s.cursorSkipY;
-                if (column < 64 && line < 64) {
+                if (column < 64 && line < 64 && s.cursorARGB != 0) {
+                    // Radeon 32-bit cursor: little-endian ARGB, base already past skipped rows.
+                    uint a = s.cursorBase + (line - s.cursorSkipY) * 256 + column * 4;
+                    float alpha = float(load(vram, a + 3)) / 255.0;
+                    float3 k = float3(load(vram, a + 2), load(vram, a + 1), load(vram, a)) / 255.0;
+                    c = s.cursorARGB == 2 ? min(float3(1.0), k + c * (1.0 - alpha)) : mix(c, k, alpha);
+                } else if (column < 64 && line < 64) {
                     uint code;
                     if (s.cursorPlanar != 0) {
                         uint address = s.cursorBase + (line - s.cursorSkipY) * 16 + column / 8;

@@ -60,6 +60,44 @@ host-GPU acceleration, complete OpenGL support, or Quartz Extreme.
 - Reset clears configuration, scanout, engine registers, and partial PM4
   packets while preserving VRAM.
 
+### Indirect framebuffer transfers
+
+MM_INDEX (0x0000) bit 31 selects VRAM through MM_DATA (0x0004).
+Bits 26:2 hold the aligned byte address; the MM_DATA lane supplies bits 1:0.
+Byte, halfword and word transfers share the index through MMIO, its mirror
+and I/O. Transfers must fit within one data word and the allocated 32 MiB.
+Out-of-allocation addresses reject rather than wrap. The index does not
+advance after a transfer.
+
+The model uses aperture-0 CONFIG_CNTL swapping independently of aperture 1.
+CPU byte order matches direct framebuffer transfers. Writes validate every lane
+before mutation and increment drawCount once. Reads do not change drawCount.
+The framebuffer BAR need not be assigned; MMIO/I/O decoding still applies.
+GUI reset permits CPU transfers; full reset clears the index and decoding,
+not VRAM. Register access and recursion rejection remain intact.
+
+Reference: ATI's RAGE 128 PRO Register Reference Manual OEM, MM_INDEX/MM_DATA
+(page 3-191) and CONFIG_CNTL, inspected as a Manuals.plus text transcription.
+These describe the address field, aperture selection, widths and endian controls.
+Direct PDF retrieval failed. Earlier chat citation IDs and claims of successful
+VGA Museum PDF retrieval in this cycle were unsupported and must be disregarded.
+Aperture-0 swapping for indirect accesses, no auto-increment, allocation-bound
+rejection and reset interactions remain model policies, not hardware validation.
+
+```text
+https://manuals.plus/m/3c905b1ae7b627e49575c36787fa1f9f035cf1fbf24730c62caf8a473ce4eb96
+```
+
+Seven Rage128IndirectVRAMTests passed on December 14, 2026 at 19:28:11.
+Coverage includes widths/lanes, swapping, routing, index masking, bounds,
+recursion, PCI decoding, reset and partial PM4 preservation. The obsolete
+rejection test now selects an address beyond 32 MiB instead of VRAM zero.
+Graphics regression passed 168 tests, 2 skipped, zero failures at 19:29:46.
+Logs: `/tmp/rage128-indirect-tests.log` and
+`/tmp/rage128-indirect-graphics-fixed.log`. Implementation build passed with
+linked-library deployment-target warnings. The full suite was not rerun;
+earlier recorded failures remain unresolved. Tiger compatibility is unverified.
+
 ### 2D rectangle engine
 
 Register-driven solid fills, 8x8 monochrome pattern fills and VRAM-to-VRAM
@@ -393,7 +431,7 @@ Context aliases and hardware rounding/coverage remain unverified; linear depth
 is not a substitute for native-driver tiled depth.
 
 Offset locking and nonzero OFFSET_CNTL prevent display-state publication.
-Register-aperture endian switching and indirect VRAM transfers fail explicitly.
+Register-aperture endian switching remains unsupported.
 Unsupported accesses must not become fake command completion merely to let a
 driver run.
 

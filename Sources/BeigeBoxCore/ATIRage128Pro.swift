@@ -9,6 +9,9 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     public static let vramSize = 32 * 1024 * 1024
     public static let apertureSize: UInt32 = 0x0400_0000
     public static let registerApertureSize: UInt32 = 0x4000
+    public static let expansionROMSize: UInt32 = 0x20000
+    private var expansionROM: [UInt8] = []
+    private var romBAR: UInt32 = 0
     public let vram: UnsafeMutablePointer<UInt8>
     public private(set) var memoryBase: UInt32 = 0
     public private(set) var registerBase: UInt32 = 0
@@ -34,10 +37,22 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
 
     deinit { vram.deallocate() }
 
-    /// Keep VRAM, but disable decoding and scanout. MEMSIZE is preinitialized for
-    /// this fixed 32 MiB model; there is not yet a board ROM to discover it.
+    /// Install caller-supplied ROM bytes before boot; empty removes the image.
+    /// This maps bytes only: it neither validates nor executes Mac firmware.
+    public func installExpansionROM(_ image: [UInt8]) throws {
+        guard image.count <= Int(Self.expansionROMSize) else {
+            throw EmulationError.configuration("Rage 128 Pro: expansion ROM exceeds 128 KiB")
+        }
+        expansionROM = image.isEmpty ? [] : image + [UInt8](repeating: 0xFF,
+            count: Int(Self.expansionROMSize) - image.count)
+        romBAR = 0
+    }
+
+    /// Keep VRAM and installed ROM, but disable decoding and scanout.
+    /// MEMSIZE is preinitialized for this fixed 32 MiB model.
     public func reset() {
         memoryBase = 0; registerBase = 0; ioBase = 0; command = 0x80
+        romBAR = 0
         config = [UInt8](repeating: 0, count: 256)
         registers = [UInt32](repeating: 0, count: 0x800)
         pll = [UInt32](repeating: 0, count: 16)
@@ -68,8 +83,9 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x10: return memoryBase | 8
         case 0x14: return ioBase | 1
         case 0x18: return registerBase
+        case 0x30: return romBAR
         case 0x3C: return UInt32(config[0x3C])
-        default: return 0 // No expansion ROM or interrupt source in this increment.
+        default: return 0
         }
     }
 
@@ -88,6 +104,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x10: memoryBase = word & ~(Self.apertureSize - 1)
         case 0x14: ioBase = word & ~0xFF
         case 0x18: registerBase = word & ~(Self.registerApertureSize - 1)
+        case 0x30: romBAR = expansionROM.isEmpty ? 0 : word & 0xFFFE_0001
         case 0x3C: config[0x3C] = UInt8(truncatingIfNeeded: word)
         default: break
         }
@@ -97,9 +114,14 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         base != 0 && address >= base && address - base < size
     }
 
+    private func containsROM(_ address: UInt32) -> Bool {
+        !expansionROM.isEmpty && romBAR & 1 != 0
+            && contains(address, base: romBAR & ~1, size: Self.expansionROMSize)
+    }
+
     public func decodes(_ address: UInt32) -> Bool {
         command & 2 != 0 && (contains(address, base: registerBase, size: Self.registerApertureSize)
-            || contains(address, base: memoryBase, size: Self.apertureSize))
+            || containsROM(address) || contains(address, base: memoryBase, size: Self.apertureSize))
     }
 
     public func memoryRead(_ address: UInt32, width: Int) throws -> UInt32 {
@@ -108,6 +130,14 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let offset = address - registerBase
             try validate(offset, width: width, limit: Self.registerApertureSize, write: false)
             return try readRegister(Int(offset & 0x1FFF), width: width)
+        }
+        // Deterministic overlap policy: registers, then ROM, then framebuffer.
+        if containsROM(address) {
+            let offset = address - (romBAR & ~1)
+            try validate(offset, width: width, limit: Self.expansionROMSize, write: false, register: false)
+            var value: UInt32 = 0
+            for lane in 0..<width { value = value << 8 | UInt32(expansionROM[Int(offset) + lane]) }
+            return value
         }
         let offset = address - memoryBase
         try validate(offset, width: width, limit: Self.apertureSize, write: false, register: false)
@@ -123,6 +153,11 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             try validate(offset, width: width, limit: Self.registerApertureSize, write: true)
             try writeRegister(Int(offset & 0x1FFF), width: width, value: value)
             return
+        }
+        if containsROM(address) {
+            try validate(address - (romBAR & ~1), width: width, limit: Self.expansionROMSize,
+                write: true, register: false)
+            return // Read-only image; no flash programming or framebuffer fallthrough.
         }
         let offset = address - memoryBase
         try validate(offset, width: width, limit: Self.apertureSize, write: true, register: false)

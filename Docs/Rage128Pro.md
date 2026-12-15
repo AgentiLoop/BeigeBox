@@ -515,7 +515,30 @@ Fresh disposable boot passed 0x130, then stopped at unsupported 0x128
 instructions (line 1215), zero unmapped accesses (line 1264).
 RAM: /tmp/tiger-host-path.ram. No screenshot was produced; boot exited.
 Responsive GUI, correct colors and guest acceleration remain unverified.
-Next capture the exact 0x128 access and verify its semantics.
+Cycle 10 captured a direct four-byte HW_DEBUG write at 0x128, bus value
+0x08006900 (/tmp/tiger-hw-debug-diag.log:1181). Commit c25bba7 adds
+bit-3 readback and diagnostics for rejected controls; commit 770f0fe adds
+four regressions covering lanes, indirect I/O, captured-write rejection,
+pending PIO preservation and reset behavior.
+
+The ATI RRG-G04500-C transcription identified above was retrieved with
+web.run open/find in this cycle. Pages 3-134–3-136 (transcription lines
+7684–7688, 7764–7788, 7792–7796) describe bit 3 as a pixel-cache fix,
+but provide no behavior descriptions for bits 16, 19, 21 and 22.
+Only bit 3 is retained in this synchronous model; unknown controls remain
+rejected. This does not implement a hardware cache or its stalls.
+
+Release build passed; all 212 focused tests passed:
+/tmp/tiger-hw-debug-build.log and /tmp/tiger-hw-debug-tests.log.
+Fresh disposable boot still stops at 0x128: decoded word 0x00690008,
+unsupported bits 0x00690000, previous value zero, direct width-4 write
+(/tmp/tiger-hw-debug.log:1181). PC 0x092ED08C after 5,119,866,649
+instructions (line 1215); zero unmapped accesses (line 1264).
+RAM: /tmp/tiger-hw-debug.ram. No screenshot was produced; boot exited.
+GUI, colors and guest acceleration remain unverified. This cycle improves
+diagnostics and bounded coverage but does not advance the boot boundary.
+Next investigate the four unknown HW_DEBUG controls using other primary
+driver sources or guest-driver analysis; the available manual is insufficient.
 The guest instruction's physical mapping remains unresolved; candidate-page
 disassembly from cycle 5 must not be treated as a verified mapping.
 

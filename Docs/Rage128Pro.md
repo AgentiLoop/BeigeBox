@@ -417,7 +417,33 @@ Evidence: /tmp/tiger-gui-cache.log:1181,1215,1264 (zero unmapped accesses),
 guest acceleration remain unverified. Next inspect the guest access to 0x30
 (BUS_CNTL in the same Linux header) before extending the register model.
 
+### Bounded bus-master disable control
+
+BUS_CNTL (0x30) now retains BUS_MASTER_DIS (bit 6). Other bits remain
+unsupported. Both accepted values leave DMA modes and nonzero display-list
+pointers rejected; this is control readback, not bus-master execution.
+Implementation: Sources/BeigeBoxCore/ATIRage128Pro.swift:794,920–924.
+Tests: Tests/BeigeBoxCoreTests/Rage128BusControlTests.swift:1–93.
+Encoding reference: Linux v6.1 drivers/gpu/drm/r128/r128_drv.h,
+one-based lines 198–199, retrieved directly during final cycle verification.
+Zero reset state and retention are bounded model policy, not hardware-verified
+reset defaults.
+
+Release build passed and 194 DirectBootTests|Rage128 tests passed.
+The disposable Tiger boot stopped again at 0x30, but at PC 0x092ED08C
+rather than 0x1FAE389C. It retired 5,145,535,565 instructions; zero unmapped
+accesses were tolerated. Evidence: /tmp/tiger-bus-control.log:1181,1215,1264;
+RAM: /tmp/tiger-bus-control.ram. No screenshot was produced. GUI, colors
+and guest acceleration remain unverified.
+
+Next resolve the new stopped instruction and its bus-control value before
+expanding the supported mask. The register dump includes r3=0x40A3B371
+and r5=0x71B3A340 (log lines 1218–1219), but these alone do not prove the
+access width or value. Candidate physical-page disassembly did not resolve
+the stopped instruction; do not treat those candidates as a verified mapping.
+
 ### 
+
 
 ### Single-texture subset
 

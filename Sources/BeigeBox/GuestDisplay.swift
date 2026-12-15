@@ -645,7 +645,8 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
                          .separator(),
                          submenu("Video Card (Applies on Next Start)", [
                              item("Onboard Mach64", #selector(setVideoCard(_:)), value: "mach64"),
-                             item("Rage 128 Pro (Experimental)", #selector(setVideoCard(_:)), value: "rage128p")]),
+                             item("Rage 128 Pro (Experimental)", #selector(setVideoCard(_:)), value: "rage128p"),
+                             item("Radeon 7000 Mac Edition (Experimental)", #selector(setVideoCard(_:)), value: "radeon7000")]),
                          item("Graphics (Applies on Next Start)", nil)]
                          + LaunchSettings.graphicsModes.map { item($0.1, #selector(setGraphics(_:)), value: $0.0) })
         _ = top("Debug", [item(Self.nextStart, nil),

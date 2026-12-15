@@ -168,30 +168,57 @@ public final class Machine {
 
     /// Optional experimental PCI card, separate from onboard mach64.
     public private(set) var rage128Pro: ATIRage128Pro?
-    public enum DisplayCard: String, Sendable { case mach64, rage128Pro = "rage128p" }
+    /// Optional experimental PCI Radeon 7000 Mac Edition (RV100).
+    public private(set) var radeon7000: ATIRadeon7000?
+    public enum DisplayCard: String, Sendable { case mach64, rage128Pro = "rage128p", radeon7000 }
     public private(set) var displayCard: DisplayCard = .mach64
 
     /// Choose before boot and before creating a renderer over the selected VRAM.
     public func selectDisplay(_ card: DisplayCard) throws {
         if card == .rage128Pro && rage128Pro == nil { try attachRage128Pro() }
+        if card == .radeon7000 && radeon7000 == nil { try attachRadeon7000() }
         displayCard = card
     }
 
     public var displayMemory: (pointer: UnsafeMutablePointer<UInt8>, size: Int) {
         if displayCard == .rage128Pro, let card = rage128Pro { return (card.vram, ATIRage128Pro.vramSize) }
+        if displayCard == .radeon7000, let card = radeon7000 { return (card.vram, ATIRadeon7000.vramSize) }
         return (video.vram, ATIRage.vramSize)
     }
 
     public func displayState() -> DisplayState? {
-        displayCard == .rage128Pro ? rage128Pro?.displayState() : video.displayState()
+        switch displayCard {
+        case .rage128Pro: return rage128Pro?.displayState()
+        case .radeon7000: return radeon7000?.displayState()
+        case .mach64: return video.displayState()
+        }
     }
 
     public var displayDrawCount: UInt64 {
-        displayCard == .rage128Pro ? rage128Pro?.drawCount ?? 0 : video.drawCount &+ UInt64(video.rectangleCount)
+        switch displayCard {
+        case .rage128Pro: return rage128Pro?.drawCount ?? 0
+        case .radeon7000: return radeon7000?.drawCount ?? 0
+        case .mach64: return video.drawCount &+ UInt64(video.rectangleCount)
+        }
     }
 
     /// Model-assigned slot, separate from onboard video (18) and USB (13).
     public static let rage128ProSlot = 14
+    /// Third slot (@F, slot name C1), so it never collides with the Rage 128 Pro (@E).
+    public static let radeon7000Slot = 15
+
+    /// Attach before boot so PCI enumeration can discover the card.
+    /// Attachment alone leaves the onboard display selected.
+    public func attachRadeon7000() throws {
+        guard radeon7000 == nil else {
+            throw EmulationError.configuration("A Radeon 7000 card is already attached")
+        }
+        let card = ATIRadeon7000()
+        try grackle.attachPCIConfiguration(device: Self.radeon7000Slot, configuration: card)
+        pciMemory.attach(card)
+        pciIO.attach(card)
+        radeon7000 = card
+    }
 
     /// Attach before boot so PCI enumeration can discover the card.
     /// Attachment alone leaves the onboard display selected.
@@ -225,7 +252,7 @@ public final class Machine {
     public func reset() {
         resetRequested = false
         resetCount += 1
-        cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset(); usb?.reset(); rage128Pro?.reset()
+        cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset(); usb?.reset(); rage128Pro?.reset(); radeon7000?.reset()
         viaPhase = 0; ethernetPhase = 0; videoBlank = false
     }
 

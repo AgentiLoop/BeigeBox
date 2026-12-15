@@ -1,0 +1,357 @@
+import Foundation
+
+/// Experimental PCI ATI Radeon 7000 Mac Edition (RV100, device 0x5159, 32 MiB), separate
+/// from the onboard mach64. Identity from a real card's System Profiler report (Apple
+/// Community thread 1263298): "ATY,RV100", device 0x5159, revision 0, 32 MB, PCI.
+/// Register offsets follow the R100/RV100 MMIO map (Linux drivers/video/fbdev/aty/
+/// radeon.h and include/video/radeon.h names are used in comments).
+///
+/// Stage 1: PCI configuration, a 128 MiB two-view frame buffer aperture over 32 MiB of
+/// VRAM, a 64 KiB register aperture, linear CRTC scanout, palette, PLL index/data and a
+/// monochrome cursor. No 2D engine, command processor or 3D engine yet: every register
+/// not listed here stops the emulation with its offset and value rather than silently
+/// accepting work the card cannot perform.
+public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarget {
+    public static let deviceID: UInt16 = 0x5159
+    public static let revision: UInt8 = 0
+    public static let vramSize = 32 * 1024 * 1024
+    /// BAR0: two 64 MiB views (aperture 0 and 1) with independent byte swapping
+    /// (SURFACE_CNTL NONSURF_AP0/AP1 bits); each view mirrors VRAM.
+    public static let apertureSize: UInt32 = 0x0800_0000
+    public static let viewSize: UInt32 = 0x0400_0000
+    public static let registerApertureSize: UInt32 = 0x1_0000
+    public let vram: UnsafeMutablePointer<UInt8>
+    public private(set) var memoryBase: UInt32 = 0
+    public private(set) var registerBase: UInt32 = 0
+    public private(set) var ioBase: UInt32 = 0
+    public private(set) var command: UInt16 = 0
+    public private(set) var drawCount: UInt64 = 0
+    private var config = [UInt8](repeating: 0, count: 256)
+    private var registers = [UInt32](repeating: 0, count: 0x4000)
+    private var pll = [UInt32](repeating: 0, count: 64)
+    private var palette = [UInt8](repeating: 0, count: 768)
+    private var paletteIndex = 0, paletteComponent = 0
+
+    public init() {
+        vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: 16384)
+            .bindMemory(to: UInt8.self, capacity: Self.vramSize)
+        vram.initialize(repeating: 0, count: Self.vramSize)
+        reset()
+    }
+
+    deinit { vram.deallocate() }
+
+    /// Keep VRAM; disable decoding and scanout. CONFIG_MEMSIZE reports the fixed 32 MiB.
+    public func reset() {
+        memoryBase = 0; registerBase = 0; ioBase = 0; command = 0
+        config = [UInt8](repeating: 0, count: 256)
+        registers = [UInt32](repeating: 0, count: 0x4000)
+        pll = [UInt32](repeating: 0, count: 64)
+        palette = [UInt8](repeating: 0, count: 768)
+        paletteIndex = 0; paletteComponent = 0; drawCount = 0
+        put(0xF8, UInt32(Self.vramSize))
+    }
+
+    // MARK: PCI configuration (little-endian lanes)
+
+    private func configWord(_ offset: UInt32) -> UInt32 {
+        switch offset {
+        case 0: return UInt32(Self.deviceID) << 16 | 0x1002
+        // No capability list (PM/AGP) is modelled.
+        case 4: return 0x0200_0000 | UInt32(command)
+        case 8: return 0x0300_0000 | UInt32(Self.revision) // VGA-compatible display controller
+        case 0x0C: return UInt32(config[12]) | UInt32(config[13]) << 8
+        case 0x10: return memoryBase | 8                    // 32-bit prefetchable memory
+        case 0x14: return ioBase | 1
+        case 0x18: return registerBase
+        case 0x2C: return UInt32(Self.deviceID) << 16 | 0x1002
+        case 0x3C: return UInt32(config[0x3C]) | 1 << 8     // INTA
+        default: return 0
+        }
+    }
+
+    public func read(offset: UInt32, width: Int) throws -> UInt32 {
+        try validate(offset, width: width, limit: 256, write: false)
+        return busValue(configWord(offset & ~3), offset: Int(offset & 3), width: width)
+    }
+
+    public func write(offset: UInt32, width: Int, value: UInt32) throws {
+        try validate(offset, width: width, limit: 256, write: true)
+        let base = offset & ~3
+        let word = merge(configWord(base), offset: Int(offset & 3), width: width, value: value)
+        switch base {
+        case 4: command = UInt16(word & 0x7)
+        case 0x0C: config[12] = UInt8(truncatingIfNeeded: word); config[13] = UInt8(truncatingIfNeeded: word >> 8)
+        case 0x10: memoryBase = word & ~(Self.apertureSize - 1)
+        case 0x14: ioBase = word & ~0xFF
+        case 0x18: registerBase = word & ~(Self.registerApertureSize - 1)
+        case 0x3C: config[0x3C] = UInt8(truncatingIfNeeded: word)
+        default: break
+        }
+    }
+
+    // MARK: Bus decoding
+
+    private func contains(_ address: UInt32, base: UInt32, size: UInt32) -> Bool {
+        base != 0 && address >= base && address - base < size
+    }
+
+    public func decodes(_ address: UInt32) -> Bool {
+        command & 2 != 0 && (contains(address, base: registerBase, size: Self.registerApertureSize)
+            || contains(address, base: memoryBase, size: Self.apertureSize))
+    }
+
+    public func memoryRead(_ address: UInt32, width: Int) throws -> UInt32 {
+        guard decodes(address) else { throw EmulationError.bus(address: address, width: width, write: false) }
+        if contains(address, base: registerBase, size: Self.registerApertureSize) {
+            let offset = address - registerBase
+            try validate(offset, width: width, limit: Self.registerApertureSize, write: false)
+            return try readRegister(Int(offset), width: width)
+        }
+        let offset = address - memoryBase
+        try validate(offset, width: width, limit: Self.apertureSize, write: false, register: false)
+        var value: UInt32 = 0
+        for lane in 0..<width { value = value << 8 | UInt32(vram[try pixelAddress(offset + UInt32(lane))]) }
+        return value
+    }
+
+    public func memoryWrite(_ address: UInt32, width: Int, value: UInt32) throws {
+        guard decodes(address) else { throw EmulationError.bus(address: address, width: width, write: true) }
+        if contains(address, base: registerBase, size: Self.registerApertureSize) {
+            let offset = address - registerBase
+            try validate(offset, width: width, limit: Self.registerApertureSize, write: true)
+            try writeRegister(Int(offset), width: width, value: value)
+            return
+        }
+        let offset = address - memoryBase
+        try validate(offset, width: width, limit: Self.apertureSize, write: true, register: false)
+        let addresses = try (0..<width).map { try pixelAddress(offset + UInt32($0)) }
+        for (lane, destination) in addresses.enumerated() {
+            vram[destination] = UInt8(truncatingIfNeeded: value >> ((width - 1 - lane) * 8))
+        }
+        drawCount &+= 1
+    }
+
+    /// SURFACE_CNTL (0xB00): NONSURF_AP0_SWP_16BPP bit 20, _32BPP bit 21; AP1 bits 22/23.
+    /// Surfaces (SURFACE0..7 ranges) are not modelled; setting any rejects in writeRegister.
+    private func pixelAddress(_ offset: UInt32) throws -> Int {
+        let view = offset / Self.viewSize
+        let swap = reg(0xB00) >> (20 + view * 2) & 3
+        guard swap != 3 else { throw unsupported(0xB00, width: 4, value: reg(0xB00), write: false) }
+        return Int(offset % UInt32(Self.vramSize)) ^ (swap == 1 ? 1 : swap == 2 ? 3 : 0)
+    }
+
+    public func decodesIO(_ port: UInt32) -> Bool {
+        command & 1 != 0 && contains(port, base: ioBase, size: 256)
+    }
+
+    public func ioRead(_ port: UInt32, width: Int) throws -> UInt32 {
+        guard decodesIO(port) else { throw EmulationError.bus(address: port, width: width, write: false) }
+        let offset = port - ioBase
+        try validate(offset, width: width, limit: 256, write: false)
+        return try readRegister(Int(offset), width: width)
+    }
+
+    public func ioWrite(_ port: UInt32, width: Int, value: UInt32) throws {
+        guard decodesIO(port) else { throw EmulationError.bus(address: port, width: width, write: true) }
+        let offset = port - ioBase
+        try validate(offset, width: width, limit: 256, write: true)
+        try writeRegister(Int(offset), width: width, value: value)
+    }
+
+    // MARK: Registers (little-endian, as on the PCI bus)
+
+    private func reg(_ offset: Int) -> UInt32 { registers[offset / 4] }
+    private func put(_ offset: Int, _ value: UInt32) { registers[offset / 4] = value }
+
+    private func unsupported(_ offset: Int, width: Int, value: UInt32, write: Bool) -> EmulationError {
+        .configuration(String(format: "Radeon 7000: unsupported register %@ offset=0x%04X width=%d value=0x%08X; outside the implemented stage-1 subset (scanout, palette, PLL, cursor).",
+                              write ? "write" : "read", offset, width, value))
+    }
+
+    /// Registers whose stored value is the whole model (no side effects yet).
+    private static let latched: Set<Int> = [
+        0x30,   // BUS_CNTL
+        0x50,   // CRTC_GEN_CNTL
+        0x54,   // CRTC_EXT_CNTL
+        0x58,   // DAC_CNTL
+        0x148,  // MC_FB_LOCATION
+        0x14C,  // MC_AGP_LOCATION
+        0x200, 0x204, 0x208, 0x20C, // CRTC_H/V_TOTAL_DISP, H/V_SYNC_STRT_WID
+        0x224,  // CRTC_OFFSET
+        0x228,  // CRTC_OFFSET_CNTL
+        0x22C,  // CRTC_PITCH
+        0x23C,  // DISPLAY_BASE_ADDR
+        0x260, 0x264, 0x268, 0x26C, 0x270, // CUR_OFFSET, POSN, OFF, CLR0, CLR1
+        0xB00,  // SURFACE_CNTL (non-surface swaps only)
+    ]
+
+    private func registerWord(_ offset: Int) throws -> UInt32 {
+        if Self.latched.contains(offset) { return reg(offset) }
+        if (0xF00..<0x1000).contains(offset) { return configWord(UInt32(offset - 0xF00)) }
+        switch offset {
+        case 0x00: return reg(0)                                  // MM_INDEX
+        case 0x08: return reg(0x08)                               // CLOCK_CNTL_INDEX
+        case 0x0C: return pll[Int(reg(0x08) & 0x3F)]              // CLOCK_CNTL_DATA
+        case 0xB0: return UInt32(paletteIndex)                    // PALETTE_INDEX
+        case 0xF8: return reg(0xF8)                               // CONFIG_MEMSIZE
+        case 0x100: return memoryBase                             // CONFIG_APER_0_BASE
+        case 0x104: return memoryBase + Self.viewSize             // CONFIG_APER_1_BASE
+        case 0x108: return Self.viewSize                          // CONFIG_APER_SIZE
+        case 0x10C: return registerBase                           // CONFIG_REG_1_BASE
+        case 0x110: return Self.registerApertureSize              // CONFIG_REG_APER_SIZE
+        default: throw unsupported(offset, width: 4, value: 0, write: false)
+        }
+    }
+
+    private func readRegister(_ offset: Int, width: Int) throws -> UInt32 {
+        let base = offset & ~3
+        if base == 0x04 { // MM_DATA: indirect register access through MM_INDEX
+            let index = Int(reg(0) & 0x7FFF_FFFC)
+            guard index != 4, index < Int(Self.registerApertureSize) else {
+                throw unsupported(offset, width: width, value: reg(0), write: false)
+            }
+            return try readRegister(index | offset & 3, width: width)
+        }
+        if base == 0xB4 { // PALETTE_DATA: 8-8-8 read of the current index
+            guard width == 4 else { throw unsupported(offset, width: width, value: 0, write: false) }
+            let i = paletteIndex * 3
+            let word = UInt32(palette[i]) << 16 | UInt32(palette[i + 1]) << 8 | UInt32(palette[i + 2])
+            return busValue(word, offset: 0, width: 4)
+        }
+        return busValue(try registerWord(base), offset: offset & 3, width: width)
+    }
+
+    private func writeRegister(_ offset: Int, width: Int, value: UInt32) throws {
+        let base = offset & ~3
+        if base == 0x04 {
+            let index = Int(reg(0) & 0x7FFF_FFFC)
+            guard index != 4, index < Int(Self.registerApertureSize) else {
+                throw unsupported(offset, width: width, value: value, write: true)
+            }
+            try writeRegister(index | offset & 3, width: width, value: value)
+            return
+        }
+        if base == 0xB4 { // PALETTE_DATA: 0x00RRGGBB, advances PALETTE_INDEX
+            guard width == 4 else { throw unsupported(offset, width: width, value: value, write: true) }
+            let word = value.byteSwapped
+            let i = paletteIndex * 3
+            palette[i] = UInt8(word >> 16 & 0xFF); palette[i + 1] = UInt8(word >> 8 & 0xFF); palette[i + 2] = UInt8(word & 0xFF)
+            paletteIndex = (paletteIndex + 1) & 255
+            drawCount &+= 1
+            return
+        }
+        let word = merge(try registerWord(base), offset: offset & 3, width: width, value: value)
+        switch base {
+        case 0x00: put(0, word)
+        case 0x08: put(0x08, word & 0xBF)              // PLL_ADDR 5:0, PLL_WR_EN bit 7
+        case 0x0C:
+            guard reg(0x08) & 0x80 != 0 else { throw unsupported(offset, width: width, value: value, write: true) }
+            // Clocks are latched only: no timing is simulated. PPLL_REF_DIV (index 3)
+            // ATOMIC_UPDATE_R (bit 15) reads back clear, the update having completed.
+            let index = Int(reg(0x08) & 0x3F)
+            pll[index] = index == 3 ? word & ~0x8000 : word
+        case 0xB0: paletteIndex = Int(word & 0xFF)     // PALETTE_W_INDEX (write index)
+        case 0xB00:
+            // Only non-surface aperture swaps (bits 20–23) are modelled.
+            guard word & ~0x00F0_0000 == 0 else { throw unsupported(offset, width: width, value: value, write: true) }
+            put(base, word)
+        case 0xF8, 0x100, 0x104, 0x108, 0x10C, 0x110: break // read-only configuration
+        default:
+            guard Self.latched.contains(base) else { throw unsupported(offset, width: width, value: value, write: true) }
+            put(base, word)
+            drawCount &+= 1
+        }
+    }
+
+    // MARK: Host firmware support (direct boot)
+
+    /// Direct-boot setup in place of the card's FCode: a linear mode in aperture 0's VRAM,
+    /// big-endian pixel words through aperture 1, grey-ramp palette.
+    public func setFirmwareMode(width: Int, height: Int, depth: Int) throws {
+        guard width > 0, width <= 2048, width % 8 == 0, height > 0, height <= 2048,
+              [8, 15, 16, 32].contains(depth) else {
+            throw EmulationError.configuration("Radeon 7000: unsupported firmware display mode")
+        }
+        let code: UInt32 = depth == 8 ? 2 : depth == 15 ? 3 : depth == 16 ? 4 : 6
+        let bytes = depth == 15 ? 2 : depth / 8
+        guard width * height * bytes <= Self.vramSize else {
+            throw EmulationError.configuration("Radeon 7000: firmware display exceeds VRAM")
+        }
+        put(0x50, 0x0300_0000 | code << 8)
+        put(0x54, 0)
+        put(0x200, UInt32(width / 8 - 1) << 16)
+        put(0x208, UInt32(height - 1) << 16)
+        put(0x224, 0); put(0x228, 0); put(0x22C, UInt32(width / 8))
+        put(0xB00, (bytes == 4 ? 2 : bytes == 2 ? 1 : 0) << 22)
+        for index in 0..<256 { for c in 0..<3 { palette[index * 3 + c] = UInt8(index) } }
+        drawCount &+= 1
+    }
+
+    public func setFirmwarePalette(start: Int, colors: [UInt8]) throws {
+        guard (0...256).contains(start), colors.count % 3 == 0, colors.count / 3 <= 256 - start else {
+            throw EmulationError.configuration("Radeon 7000: invalid firmware palette")
+        }
+        palette.replaceSubrange(start * 3..<start * 3 + colors.count, with: colors)
+        drawCount &+= 1
+    }
+
+    /// Linear, non-interlaced, untiled scanout with the 2-bpp (AND/XOR) cursor.
+    public func displayState() -> DisplayState? {
+        let control = reg(0x50)
+        // CRTC_EN (25) and CRTC_EXT_DISP_EN (24) set, display requests not disabled (26),
+        // no interlace/double scan; CRTC_DISPLAY_DIS (CRTC_EXT_CNTL bit 10) clear; no tiling.
+        guard control & 0x0700_0000 == 0x0300_0000, control & 0x3 == 0,
+              reg(0x54) & 0x400 == 0, reg(0x228) & 0x8000 == 0 else { return nil }
+        let depth = Int(control >> 8 & 0xF)
+        guard (2...6).contains(depth) else { return nil }
+        let bytes = [0, 0, 1, 2, 2, 3, 4][depth]
+        var state = DisplayState()
+        state.width = (Int(reg(0x200) >> 16 & 0x1FF) + 1) * 8
+        state.height = Int(reg(0x208) >> 16 & 0xFFF) + 1
+        state.depth = depth
+        state.start = Int(reg(0x224) & 0x07FF_FFF0) % Self.vramSize
+        state.pitch = Int(reg(0x22C) & 0x7FF) * 8 * bytes
+        guard state.pitch >= state.width * bytes,
+              state.start + (state.height - 1) * state.pitch + state.width * bytes <= Self.vramSize else { return nil }
+        state.palette = palette
+        state.cursorPlanar = true
+        state.cursorVisible = control & 0x10000 != 0
+        state.cursorBase = Int(reg(0x260) & 0x07FF_FFF0) % Self.vramSize
+        state.cursorLeft = Int(reg(0x264) >> 16 & 0x3FFF)
+        state.cursorTop = Int(reg(0x264) & 0x3FFF)
+        state.cursorSkipX = Int(reg(0x268) >> 16 & 0x3F)
+        state.cursorSkipY = Int(reg(0x268) & 0x3F)
+        state.cursorColor0 = reg(0x26C) << 8
+        state.cursorColor1 = reg(0x270) << 8
+        if state.cursorVisible, state.cursorBase + (64 - state.cursorSkipY) * 16 > Self.vramSize { return nil }
+        return state
+    }
+
+    // MARK: Helpers
+
+    private func validate(_ address: UInt32, width: Int, limit: UInt32, write: Bool, register: Bool = true) throws {
+        guard [1, 2, 4].contains(width), UInt64(address) + UInt64(width) <= UInt64(limit),
+              !register || Int(address & 3) + width <= 4 else {
+            throw EmulationError.bus(address: address, width: width, write: write)
+        }
+    }
+
+    /// Register words are stored as the little-endian value the card holds; a CPU access
+    /// of `width` bytes at `offset` sees its bytes in address order.
+    private func busValue(_ word: UInt32, offset: Int, width: Int) -> UInt32 {
+        var result: UInt32 = 0
+        for lane in 0..<width { result = result << 8 | (word >> ((offset + lane) * 8) & 0xFF) }
+        return result
+    }
+
+    private func merge(_ word: UInt32, offset: Int, width: Int, value: UInt32) -> UInt32 {
+        var result = word
+        for lane in 0..<width {
+            let shift = (offset + lane) * 8
+            let byte = value >> ((width - 1 - lane) * 8) & 0xFF
+            result = (result & ~(0xFF << shift)) | byte << shift
+        }
+        return result
+    }
+}

@@ -200,6 +200,37 @@ final class DirectBootTests: XCTestCase {
         XCTAssertFalse(machine.video.mach64Enabled)
     }
 
+    func testRadeon7000FirmwareTreeMatchesSelectedPCIFramebuffer() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let machine = try machine()
+        try machine.selectDisplay(.radeon7000)
+        let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+        let card = try XCTUnwrap(machine.radeon7000)
+        let state = try XCTUnwrap(machine.displayState())
+        XCTAssertEqual([state.width, state.height, state.pitch, state.depth], [1024, 768, 4096, 6])
+        XCTAssertEqual(card.memoryBase, OpenFirmwareClient.radeonBase)
+        XCTAssertEqual(card.registerBase, OpenFirmwareClient.radeonRegisterBase)
+        XCTAssertEqual(try interpret("\" screen\" open-dev ihandle>phandle", returns: 2, machine: machine, client: client), [0, 6])
+        for (name, value) in [("name", "ATY,RV100ad\0"), ("compatible", "ATY,RV100ad\0pci1002,5159\0"),
+                              ("AAPL,slot-name", "C1\0")] {
+            let result = try interpret("\" \(name)\" 6 get-package-property", returns: 4, machine: machine, client: client)
+            XCTAssertEqual(Array(result.prefix(3)), [0, 0, UInt32(value.utf8.count)], name)
+            XCTAssertEqual(Array(machine.bus.ram[Int(result[3])..<(Int(result[3]) + Int(result[2]))]), Array(value.utf8))
+        }
+        let base = OpenFirmwareClient.radeonFramebufferBase
+        for (name, value): (String, UInt32) in [("vendor-id", 0x1002), ("device-id", 0x5159), ("revision-id", 0),
+                                               ("class-code", 0x030000), ("address", base), ("AAPL,interrupts", 0x19)] {
+            XCTAssertEqual(try interpret("\" \(name)\" 6 get-package-property drop decode-int nip nip",
+                                         returns: 2, machine: machine, client: client), [0, value], name)
+        }
+        // Aperture 1 takes big-endian 32-bit pixels: the first pixel's bytes land in VRAM
+        // in the card's little-endian order.
+        try machine.bus.write(base, value: 0x0012_3456)
+        XCTAssertEqual((0..<4).map { card.vram[$0] }, [0x56, 0x34, 0x12, 0])
+        XCTAssertEqual(try machine.bus.read(base), 0x0012_3456)
+    }
+
     func testRage128FirmwareTreeMatchesSelectedPCIFramebuffer() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }

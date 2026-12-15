@@ -98,8 +98,10 @@ struct BeigeBoxCommand {
               --nvram PATH  keep the 8 KiB NVRAM (Open Firmware settings, nvramrc) in this file:
                            loaded at the start, written back at a restart, a shutdown and the
                            end of the run (same as BEIGEBOX_NVRAM=PATH, which it overrides)
-              --video-card mach64|rage128p  display card, default mach64.
+              --video-card mach64|rage128p|radeon7000  display card, default mach64.
                            rage128p: experimental Rage 128 Pro in PCI slot 14, 32 MiB VRAM.
+                           radeon7000: experimental Radeon 7000 Mac Edition (RV100, PCI)
+                           in slot 15, 32 MiB VRAM; scanout only, no drawing engines yet.
                            Host direct-boot framebuffer supported; no expansion ROM supplied.
                            Native OS drivers and Tiger OpenGL/Quartz Extreme are unverified.
                            --graphics modes apply only to the onboard mach64.
@@ -212,7 +214,7 @@ struct BeigeBoxCommand {
             throw EmulationError.configuration("--graphics requires direct|standard|mach")
         }
         guard let videoCard = Machine.DisplayCard(rawValue: options["--video-card"] ?? "mach64") else {
-            throw EmulationError.configuration("--video-card requires mach64|rage128p")
+            throw EmulationError.configuration("--video-card requires mach64|rage128p|radeon7000")
         }
         guard videoCard == .mach64 || graphics == "mach" else {
             throw EmulationError.configuration("--graphics direct|standard requires --video-card mach64")

@@ -366,7 +366,33 @@ stopped next at unsupported 0x710, PC 0x1FAE36D4. Logs:
 No screenshot was produced. GUI, native-driver completion, colors and guest
 acceleration remain unverified.
 
-### 
+###Bounded PM4 pointer reset
+
+PM4_BUFFER_OFFSET (0x0700) and PM4_BUFFER_DL_RPTR (0x0710) now
+read zero and accept only full-word zero writes. Nonzero addresses/pointers
+remain rejected; no DMA is executed or acknowledged. PM4_BUFFER_CNTL
+(0x0704) accepts NOUPDATE (bit 27) with disabled or PIO mode. Toggling
+NOUPDATE alone retains an incomplete PIO packet; changing mode or rewriting
+the same control word retains the existing packet-discard policy. Held GUI
+reset rejects these writes. These are bounded model policies, not verified
+hardware timing or reset semantics.
+
+Encoding reference: Linux v6.1, drivers/gpu/drm/r128/r128_drv.h,
+R128_PM4_BUFFER_OFFSET, R128_PM4_BUFFER_DL_RPTR and
+R128_PM4_BUFFER_CNTL_NOUPDATE. Earlier chat citation markers were invalid;
+this header was subsequently retrieved directly. No ATI manual verification
+is claimed here.
+
+Release build passed and 186 DirectBootTests|Rage128 tests passed after
+updating the unsupported-register regression to use 0x0708. A disposable
+Tiger clone passed the previous pointer/reset sequence and stopped at
+unsupported 0x1748, PC 0x1FAE3820, after 5,224,885,115 instructions.
+Evidence: /tmp/tiger-pm4-reset.log:1181,1215 and
+/tmp/tiger-pm4-reset.ram; test log: /tmp/tiger-pm4-reset-tests-fixed.log.
+No screenshot was created; GUI, colors and guest acceleration remain
+unverified. Linux's same header names 0x1748 PC_GUI_CTLSTAT; inspect the
+guest operation and cache-control semantics before implementing it. 
+
 
 ### Single-texture subset
 

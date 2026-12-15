@@ -28,6 +28,88 @@ final class Rage128CacheTests: XCTestCase {
             try set(card, offset, value)
         }
     }
+    func testGUIFlushPreservesCompletedDrawingAndPartialPacket() throws {
+        let card = ATIRage128Pro()
+        try configure(card)
+        try setupFill(card)
+        try set(card, 0x140C, 2)
+        let pixels = Array(UnsafeBufferPointer(start: card.vram, count: 256))
+        let draws = card.drawCount
+        try set(card, 0x704, 0x1000_0000)
+        try set(card, 0x1000, 0x147C / 4)
+        for request: UInt32 in 0...255 {
+            try set(card, 0x1748, request)
+            XCTAssertEqual(try get(card, 0x1748), 0)
+            XCTAssertEqual(try get(card, 0x7B8), 192 | 1 << 16)
+        }
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: card.vram, count: 256)), pixels)
+        XCTAssertEqual(card.drawCount, draws)
+        try set(card, 0x1004, 0xABCD_EF01)
+        XCTAssertEqual(try get(card, 0x147C), 0xABCD_EF01)
+        XCTAssertEqual(try get(card, 0x7B8), 192)
+    }
+
+    func testGUIFlushLanesMirrorsAndIndirectAccess() throws {
+        let card = ATIRage128Pro()
+        try configure(card)
+        for offset: UInt32 in [0x1748, 0x3748] {
+            for width in [1, 2, 4] {
+                for lane in 0...(4 - width) {
+                    let value: UInt32 = lane == 0 ? 0xFF << ((width - 1) * 8) : 0
+                    try card.memoryWrite(mmio + offset + UInt32(lane), width: width, value: value)
+                    XCTAssertEqual(try card.memoryRead(mmio + offset + UInt32(lane), width: width), 0)
+                }
+            }
+        }
+        try set(card, 0, 0x1748)
+        try set(card, 4, 0xFF)
+        XCTAssertEqual(try get(card, 4), 0)
+        try card.ioWrite(io + 4, width: 4, value: UInt32(0xFF).byteSwapped)
+        XCTAssertEqual(try card.ioRead(io + 4, width: 4), 0)
+        XCTAssertEqual(try get(card, 0x1748), 0)
+    }
+
+    func testGUIFlushRejectsUnsupportedControlsWithoutDiscardingPacket() throws {
+        let card = ATIRage128Pro()
+        try configure(card)
+        card.vram[0] = 0xA5
+        try set(card, 0x704, 0x1000_0000)
+        try set(card, 0x1000, 0x147C / 4)
+        try set(card, 0, 0x1748)
+        for bit in 8...31 {
+            XCTAssertThrowsError(try set(card, 0x1748, (UInt32(1) << bit) | 0xFF))
+            XCTAssertThrowsError(try set(card, 4, UInt32(1) << bit))
+        }
+        for lane: UInt32 in 1...3 {
+            XCTAssertThrowsError(try card.memoryWrite(mmio + 0x3748 + lane, width: 1, value: 1))
+            XCTAssertThrowsError(try card.ioWrite(io + 4 + lane, width: 1, value: 1))
+        }
+        XCTAssertEqual(try get(card, 0x1748), 0)
+        XCTAssertEqual(try get(card, 0x7B8), 192 | 1 << 16)
+        XCTAssertEqual(card.vram[0], 0xA5)
+        XCTAssertEqual(card.drawCount, 0)
+        try set(card, 0x1004, 0x1234_5678)
+        XCTAssertEqual(try get(card, 0x147C), 0x1234_5678)
+    }
+
+    func testGUIFlushResetDecodeAndPacketDestinationGates() throws {
+        let card = ATIRage128Pro()
+        try configure(card)
+        try set(card, 0xF0, 1)
+        try set(card, 0x1748, 0xFF)
+        XCTAssertEqual(try get(card, 0x1748), 0)
+        try set(card, 0xF0, 0)
+        try set(card, 0x704, 0x1000_0000)
+        try set(card, 0x1000, 0x1748 / 4)
+        XCTAssertThrowsError(try set(card, 0x1004, 0xFF))
+        card.reset()
+        XCTAssertThrowsError(try get(card, 0x1748))
+        try configure(card)
+        XCTAssertEqual(try get(card, 0x1748), 0)
+        XCTAssertEqual(try get(card, 0x7B8), 192)
+    }
+
+
 
     func testDriverStyleFlushPreservesCompletedDrawingAndState() throws {
         let card = ATIRage128Pro()

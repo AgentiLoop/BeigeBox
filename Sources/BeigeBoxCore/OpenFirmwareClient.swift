@@ -221,8 +221,8 @@ public final class OpenFirmwareClient {
             // not have: it left the pixel mask 0 and the screen white), one for
             // ATY,mach64_3DU and one for ATY,mach64_3DUPro. The kernel matches its own
             // framebuffer driver on device_type display.
-            6: ["name": text("ATY,mach64_3DUPro"), "device_type": text("display"),
-                 "compatible": text("ATY,mach64_3DUPro"),
+            6: ["name": text(machine.softwareDrawing ? "display" : "ATY,mach64_3DUPro"), "device_type": text("display"),
+                 "compatible": text(machine.softwareDrawing ? "display" : "ATY,mach64_3DUPro"),
                  "reg": cell(0x9000) + cell(0) + cell(0) + cell(0) + cell(0),
                  "assigned-addresses": cell(0x8200_9010) + cell(0) + cell(Self.displayBase) + cell(0) + cell(0x100_0000)
                     + cell(0x8200_9018) + cell(0) + cell(Self.displayRegisterBase) + cell(0) + cell(0x1000),

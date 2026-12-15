@@ -455,9 +455,9 @@ responsive GUI, colors and guest acceleration remain unverified.
 Cycle 7 retains BUS_CNTL transaction policy bits 0, 6, 8–11, 13–21 and
 23–31 (mask 0xFFBFEF41), including the captured word 0x71B3A340.
 Reference: ATI RAGE 128 PRO Register Reference Guide, RRG-G04500-C,
-Rev 1.01, January 2000, section 3.18, pages 3-106–3-108; Bitsavers copy
-retrieved through web search/open. Direct curl downloads failed with HTTP
-401/403; the extracted manual text was available through the web tool.
+Rev 1.01, January 2000, section 3.18, pages 3-106–3-108. Field tables
+verified from web-search excerpts of the Bitsavers and VGA Museum copies.
+Direct PDF open failed; curl downloads failed with HTTP 401/403.
 Reset/flush, queue controls, ROM controls and suspend remain rejected.
 Retention is bounded model policy: bus timing and DMA are not implemented,
 and the zero reset value is not a hardware reset-default claim.

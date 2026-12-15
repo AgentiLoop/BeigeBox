@@ -2,6 +2,9 @@
 extension Machine {
     public func diagnostics() -> String {
         var lines: [String] = []
+        if let card = radeon7000 {
+            lines.append("DIAG Radeon 7000: \(card.rectangles) 2D rectangles, \(card.indirectBuffers) indirect buffers; DDC \(card.ddcReport)")
+        }
         if let card = radeon7000, card.survey {
             lines.append("DIAG Radeon DDC: " + card.ddcReport)
             lines.append("DIAG Radeon survey:\n" + card.surveyReport)

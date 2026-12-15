@@ -60,18 +60,266 @@ host-GPU acceleration, complete OpenGL support, or Quartz Extreme.
 - Reset clears configuration, scanout, engine registers, and partial PM4
   packets while preserving VRAM.
 
+### Indirect framebuffer transfers
+
+MM_INDEX (0x0000) bit 31 selects VRAM through MM_DATA (0x0004).
+Bits 26:2 hold the aligned byte address; the MM_DATA lane supplies bits 1:0.
+Byte, halfword and word transfers share the index through MMIO, its mirror
+and I/O. Transfers must fit within one data word and the allocated 32 MiB.
+Out-of-allocation addresses reject rather than wrap. The index does not
+advance after a transfer.
+
+The model uses aperture-0 CONFIG_CNTL swapping independently of aperture 1.
+CPU byte order matches direct framebuffer transfers. Writes validate every lane
+before mutation and increment drawCount once. Reads do not change drawCount.
+The framebuffer BAR need not be assigned; MMIO/I/O decoding still applies.
+GUI reset permits CPU transfers; full reset clears the index and decoding,
+not VRAM. Register access and recursion rejection remain intact.
+
+Reference: ATI's RAGE 128 PRO Register Reference Manual OEM, MM_INDEX/MM_DATA
+(page 3-191) and CONFIG_CNTL, inspected as a Manuals.plus text transcription.
+These describe the address field, aperture selection, widths and endian controls.
+Direct PDF retrieval failed. Earlier chat citation IDs and claims of successful
+VGA Museum PDF retrieval in this cycle were unsupported and must be disregarded.
+Aperture-0 swapping for indirect accesses, no auto-increment, allocation-bound
+rejection and reset interactions remain model policies, not hardware validation.
+
+```text
+https://manuals.plus/m/3c905b1ae7b627e49575c36787fa1f9f035cf1fbf24730c62caf8a473ce4eb96
+```
+
+Seven Rage128IndirectVRAMTests passed on December 14, 2026 at 19:28:11.
+Coverage includes widths/lanes, swapping, routing, index masking, bounds,
+recursion, PCI decoding, reset and partial PM4 preservation. The obsolete
+rejection test now selects an address beyond 32 MiB instead of VRAM zero.
+Graphics regression passed 168 tests, 2 skipped, zero failures at 19:29:46.
+Logs: `/tmp/rage128-indirect-tests.log` and
+`/tmp/rage128-indirect-graphics-fixed.log`. Implementation build passed with
+linked-library deployment-target warnings. The full suite was not rerun;
+earlier recorded failures remain unresolved. Tiger compatibility is unverified.
+
+### CRTC framebuffer-offset locking
+
+CRTC_OFFSET (0x0224) and CRTC_OFFSET_CNTL (0x0228) expose a shared
+modeled lock at bit 31 and read-only pending status at bit 30. Offset data
+is masked to 0x01FFFFF8. Locked offset writes update register readback while
+scanout retains its previously published address. Writing either register with
+the lock clear publishes the offset synchronously and clears pending status.
+A control-only lock does not itself mark an offset pending. Partial writes
+preserve untouched lanes; software cannot directly set or clear pending status.
+
+The active address is used for scanout bounds checks. Locking alone no longer
+suppresses display-state publication; nonzero lower OFFSET_CNTL controls still
+do. MMIO, its mirror and indirect I/O share the latch. GUI reset retains it;
+full device reset and firmware mode setup clear it. Offset programming does not
+write VRAM or increment drawCount.
+
+Reference check: the retrieved NetBSD xsrc copy of X.Org `r128_reg.h`, lines
+343–344 (one-based), confirms the two register addresses. It does not establish
+the lock/pending semantics. The ATI register guide was not verified for this
+increment. Shared bits, read-only pending behavior, masks, reset retention
+and immediate publication are therefore documented as unverified model policies,
+not hardware guarantees. There is no horizontal/vertical blank clock, timed
+page flip, or Tiger native-driver validation.
+
+Six `Rage128OffsetTests` passed on December 14, 2026 at 19:39:21. They cover
+both unlock aliases, read-only status, partial writes, mirrors, indirect I/O,
+active bounds, unsupported controls, rejected transactions, PCI decoding,
+reset and firmware setup, and VRAM/drawCount preservation. Graphics regression
+passed 174 tests, with 2 skipped and zero failures at 19:39:54. Logs:
+`/tmp/rage128-offset-tests.log` and `/tmp/rage128-offset-graphics.log`.
+The implementation build passed with linked-library deployment-target warnings.
+The full suite was not rerun; its earlier recorded failures remain unresolved.
+
 ### 2D rectangle engine
 
-Register-driven solid fills and VRAM-to-VRAM copies support indexed 8-bit,
-RGB555, RGB565, and 32-bit pixels, ternary raster operations, write masks,
-destination scissors, surface offsets/pitches, coordinate aliases, and
-directional overlapping copies. Source-dependent operations require a color
-VRAM source; brush-dependent operations require a solid brush. Width writes at
-DST_WIDTH, DST_HEIGHT_WIDTH, or DST_WIDTH_HEIGHT trigger drawing.
+Register-driven solid fills, 8x8 monochrome pattern fills and VRAM-to-VRAM
+copies support indexed 8-bit, RGB555, RGB565, and 32-bit pixels, ternary raster
+operations, write masks, destination scissors, surface offsets/pitches,
+coordinate aliases, and directional overlapping copies. Source-dependent
+operations require a color VRAM source. Brush-dependent operations accept a
+solid brush or the monochrome modes below. Width writes at DST_WIDTH,
+DST_HEIGHT_WIDTH, or DST_WIDTH_HEIGHT trigger drawing.
 
 Surface bounds are checked first. Unsupported brush/source modes, tiled
-surfaces, auxiliary clipping, and color comparison fail explicitly. Accepted
-operations finish synchronously; GUI_STAT reports 64 free FIFO slots.
+surfaces and auxiliary clipping fail explicitly. Accepted operations finish
+synchronously; GUI_STAT reports 64 free FIFO slots.
+
+#### 8x8 monochrome brushes
+
+Brush types 0 and 1 select opaque foreground/background and transparent
+background respectively. BRUSH_DATA0/1 (0x1480/0x1484) hold eight pattern rows;
+the model maps each word's low-to-high bytes to four successive rows.
+DP_BRUSH_FRGD_CLR/BKGD_CLR (0x147C/0x1478) supply packed destination colors.
+Master-control bit 14 (DP_DATATYPE bit 30) selects LSB-first when set and
+MSB-first when clear within each row byte.
+
+BRUSH_Y_X (0x1474) accepts X phase in bits 2:0 and Y phase in bits 10:8.
+The model adds these phases to destination coordinates modulo eight, without
+restarting at clipping boundaries or when traversal direction changes.
+Other offset bits are retained on write but reject a draw using the pattern.
+Transparent zero bits preserve destination pixels even for pattern-independent
+ROPs. Nontransparent pixels use the existing source comparison, ternary ROP,
+and write-mask path. Opaque patterns are ignored when the ROP does not use them.
+All surface validation still happens before writes; these new registers share
+word-only writes, mirrors, indirect I/O, PM4 and reset with the rectangle engine.
+
+Reference cross-check: X.Org `r128_reg.h` defines brush selectors and byte
+order; `r128_accel.c` functions `R128SetupForMono8x8PatternFill` and
+`R128SubsequentMono8x8PatternFillRect` program the two words, colors and
+`(patterny << 8) | patternx`. XAA's `XAA.HOWTO` describes byte bit order and
+screen-relative offsets; `xaaFillRect.c` negates the requested origin modulo
+eight before passing it to the driver. Addition of the phase is inferred from
+that caller/driver pairing. These references do not establish hardware-exact
+reserved-bit behavior, all transparency/ROP combinations, timing or Tiger
+compatibility. Master-control brush-load side effects are not modeled.
+
+```text
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_reg.h
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xf86-video-r128/dist/src/r128_accel.c
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xorg-server/dist/hw/xfree86/xaa/XAA.HOWTO
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xorg-server/dist/hw/xfree86/xaa/xaaFillRect.c
+```
+
+Six tests in `Tests/BeigeBoxCoreTests/Rage128BrushTests.swift` passed on
+December 14, 2026. They cover all supported depths, both byte bit orders, all
+64 phases, transparency, clipping, four directions, ROP/write masks, comparison,
+register routing, reset and atomic rejection/recovery. The older rejection
+test now uses unsupported color-brush type 10 instead of newly supported type 0.
+The graphics regression command in the verification section passed 147 tests,
+2 skipped, zero failures at 18:58:09. Logs: `/tmp/rage128-brush-tests.log` and
+`/tmp/rage128-brush-graphics-final.log`. Build passed with linked-library
+minimum-deployment warnings. The full suite was not rerun; its earlier failures
+remain unresolved. No hardware-oracle or Tiger native-driver test was performed.
+
+#### Source color comparison
+
+The rectangle engine accepts CLR_CMP_CNTL (0x15C0) values zero (disabled),
+0x01000004 (draw equal source pixels), and 0x01000005 (draw unequal source
+pixels). CLR_CMP_CLR_SRC (0x15C4) supplies the key and CLR_CMP_MASK (0x15CC)
+selects compared bits. The model compares `(source & mask) == (key & mask)`
+on packed pixels before the raster operation and destination write mask.
+A zero comparison mask therefore passes every pixel in equality mode and
+none in inequality mode. Indexed 8-bit, RGB555, RGB565 and 32-bit rectangles
+use the existing packed source reads; hardware treatment of unused high key
+bits at narrow depths has not been validated.
+
+Comparison requires a supported color VRAM source even for source-independent
+raster operations. Source bounds are checked before drawing. Clipping retains
+the source-to-destination coordinate mapping, and overlapping copies compare
+source pixels in the programmed traversal order. Other selectors, destination
+comparison, combined comparison and 3D color comparison remain unsupported.
+Unsupported control values reject the draw without changing VRAM or its draw
+counter; the triggering width/height write is rolled back. Register storage,
+word-only writes, mirrors, indirect I/O, PM4 submission, master-control clearing
+and reset use the existing engine paths.
+
+Encoding reference: X.Org's `r128_reg.h` defines source equality as 4,
+inequality as 5 and source selection as bit 24. The NetBSD `netbsd-7` copy of
+`r128_accel.c`, `R128SetupForScreenToScreenCopy`, programs the source key,
+comparison mask and source inequality for transparent copies. These driver
+references establish encodings and a programming pattern, not hardware-exact
+mask behavior, overlap timing or Tiger compatibility.
+
+```text
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_reg.h
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xf86-video-r128/dist/src/r128_accel.c
+```
+
+`Tests/BeigeBoxCoreTests/Rage128ColorKeyTests.swift` adds six model tests for
+formats, equality/inequality/disabled modes, full/partial/zero masks, ROP/write
+mask ordering, clipping, directional overlap, source-independent ROPs, register
+routing, PM4, reset, atomic rejection and recovery. On December 14, 2026, all
+six passed; the broader graphics command listed in the cursor verification
+section passed 141 tests with 2 skipped and zero failures at 18:44:58.
+Logs: `/tmp/rage128-colorkey-tests.log` and `/tmp/rage128-colorkey-graphics.log`.
+The build passed with linked-library deployment-target warnings. The full suite
+was not rerun for this increment; the earlier failures recorded below remain
+unresolved. No guest/native-driver or hardware-oracle validation was performed.
+
+Non-GUI pixel-cache flush
+
+PC_NGUI_CTLSTAT (0x0184) accepts low-byte requests (mask 0xFF), including
+zero, and reads as zero immediately. Accepted drawing already writes VRAM
+synchronously, so there is no dirty cache to drain. Flushes do not modify
+pixels, display state, engine registers, drawCount, or incomplete PM4 packets.
+PM4 status continues to report a partial packet until its remaining words arrive.
+This register is not added to the accepted PM4 register-packet destinations.
+
+Byte, halfword and word accesses use the existing little-endian register lanes
+through MMIO, its mirror and MM_INDEX/MM_DATA (including indirect I/O).
+Nonzero bits outside 0xFF, including writes setting busy bit 31, are rejected
+without changing state. Immediate zero readback, acceptance of every low-byte
+combination and rejection of other bits are bounded model policies, not verified
+hardware reserved-bit or timing behavior. PCI decode gates still apply.
+
+Reference checked for this increment: X.Org's NetBSD xsrc `r128_reg.h`,
+PC_NGUI_CTLSTAT definitions, gives offset 0x0184, FLUSH_ALL 0x00FF and BUSY
+bit 31. The `netbsd-7` `r128_accel.c` function `R128EngineFlush` performs a
+masked flush request followed by busy polling. These support the register
+encoding and normal driver sequence, not Tiger compatibility.
+
+```text
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_reg.h
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xf86-video-r128/dist/src/r128_accel.c
+```
+
+Six `Rage128CacheTests` passed on December 14, 2026 at 19:08:46. They cover
+flush/poll, all low-byte requests, completed pixels and state, partial PM4
+preservation/completion, aliases, byte lanes, rejected controls, reset and decode.
+The graphics regression command in the verification section passed 153 tests,
+with 2 skipped and zero failures at 19:09:14. Logs:
+`/tmp/rage128-cache-tests.log` and `/tmp/rage128-cache-graphics.log`.
+Build passed with linked-library deployment-target warnings. The full suite
+was not rerun; earlier recorded failures remain unresolved. No hardware-oracle
+or Tiger native-driver validation was performed for this increment.
+
+### GUI soft reset and clock-force controls
+
+GEN_RESET_CNTL (0x00F0) accepts only SOFT_RESET_GUI, bit 0. Assertion
+synchronously discards an incomplete PM4 packet. The reset level reads back
+until software clears it. While held, engine/render register writes, both FIFO
+ports and PM4 mode writes reject explicitly through direct, mirrored and
+indirect access. Reads remain available. Clearing reset permits fresh packets
+and drawing with retained state.
+
+This bounded model preserves completed VRAM pixels, drawCount, engine/render
+registers, PM4 mode and display state. CPU framebuffer writes remain available.
+Unsupported reset bits reject before changing the reset level or pending packet.
+Byte, halfword and word lanes share MMIO, mirrored MMIO, direct I/O and
+MM_INDEX/MM_DATA routing. Full device reset remains distinct: it disables
+PCI decoding and clears the register banks while retaining VRAM.
+
+MCLK_CNTL at indexed clock register 15 accepts FORCE_GCP and FORCE_PIPE3D_CP
+(bits 16 and 17, mask 0x00030000). These are retained controls, not simulated
+clocks. Existing write-enable and lane rules apply; other bits, including
+FORCE_RCP, remain unsupported. GUI reset does not clear this bank.
+
+Reference check: the NetBSD xsrc copies of X.Org r128_reg.h define the reset
+register/bit at lines 627–632 and MCLK index/force bits at lines 712–715.
+The netbsd-7 r128_accel.c R128EngineReset routine (lines 137–161) flushes,
+saves controls, forces clocks, asserts/releases GUI reset with readbacks and
+restores controls. The sources were retrieved for this check; earlier chat
+citation markers without corresponding retrieval were unsupported. These
+references establish encodings and a driver sequence, not hardware-exact
+state retention, reset timing or Tiger compatibility.
+
+```text
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_reg.h
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xf86-video-r128/dist/src/r128_accel.c
+```
+
+Eight Rage128ResetTests passed on December 14, 2026 at 19:18:47. Coverage
+includes the driver-style sequence, partial-packet cancellation and recovery,
+held-reset submission rejection, completed pixels/display preservation,
+register lanes/routing, invalid-bit atomicity, MCLK write-enable and masks,
+and full reset/PCI decode gates. The graphics regression command below passed
+161 tests, with 2 skipped and zero failures at 19:19:13. Logs:
+`/tmp/rage128-reset-tests.log` and `/tmp/rage128-reset-graphics.log`.
+The implementation build passed with linked-library deployment-target warnings.
+The full suite was not rerun; earlier recorded failures remain unresolved.
+No hardware-oracle or Tiger native-driver validation was performed. 
+
 
 ### PM4 and triangles
 
@@ -142,6 +390,7 @@ Supported indices and accepted masks:
 | 4–7 | PPLL_DIV_0 through PPLL_DIV_3 | 0x000707FF: feedback/post divider |
 | 8 | VCLK_ECP_CNTL | 0x00000303: source and ECP divider |
 | 9 | HTOTAL_CNTL | Zero only |
+| 15 | MCLK_CNTL | 0x00030000: FORCE_GCP and FORCE_PIPE3D_CP; no clock timing |
 
 Post-divider encoding 5 and VCLK source selections other than 0/3 are rejected.
 Unsupported indices and enabled writes with unsupported bits throw without
@@ -154,6 +403,46 @@ or clock-based scanout gating. Reset/sleep/source controls are retained but do
 not change DisplayState. Zero bank reset values are model defaults, not verified
 board power-on values. These policies do not establish native-driver compatibility.
 
+### Monochrome hardware cursor
+
+CRTC_GEN_CNTL bit 16 enables the modeled 64x64 two-color cursor; mode bits
+19:17 must remain zero. MMIO, its mirror and indirect MM_INDEX/MM_DATA access
+(including I/O) share byte, halfword and word transfers for:
+
+| Register | Offset | Retained data bits |
+| --- | --- | --- |
+| CUR_OFFSET | 0x260 | 0x01FFFFF0: 16-byte-aligned VRAM byte address |
+| CUR_HORZ_VERT_POSN | 0x264 | 0x07FF07FF: X high, Y low |
+| CUR_HORZ_VERT_OFF | 0x268 | 0x003F003F: horizontal/vertical clipping offsets |
+| CUR_CLR0 / CUR_CLR1 | 0x26C / 0x270 | 0x00FFFFFF: RGB colors independent of framebuffer depth |
+
+Bit 31 in the three geometry registers is modeled as one shared CUR_LOCK.
+Readback exposes pending geometry; scanout keeps the last unlocked group.
+Writing any geometry register with the lock clear publishes all three values
+synchronously. Partial writes preserve the other lanes, including the lock.
+Colors and cursor enable are independent of that geometry latch. Reset clears
+both pending and active geometry, colors and lock while retaining VRAM.
+
+Each image row contains eight MSB-first AND-mask bytes followed by eight
+MSB-first source/XOR bytes. The four mask/source pairs select color 0,
+color 1, transparency or inverted framebuffer RGB. The Metal renderer retains
+the existing packed mach64 cursor path separately. Cursor data and state are
+included in immutable window captures, including images above the first 8 MiB.
+
+CUR_OFFSET already includes the guest's adjustment for clipped top rows;
+CUR_VERT_OFF reduces the visible height rather than advancing that address
+again. Horizontal clipping skips source columns. An enabled cursor whose
+remaining rows exceed VRAM prevents display-state publication; a disabled
+cursor does not. Reserved bits are masked, not interpreted as extra features.
+
+This is a synchronous model, not raster-timed cursor hardware. Shared-lock
+readback, unlocking through any geometry register, retained masks, reset values
+and immediate publication remain model policies rather than hardware-oracle
+results. The driver references below support the normal programming sequence,
+not every register behavior or the inverted-pixel case. Hardware traces and
+Tiger native-driver cursor operation remain unverified. Other cursor modes,
+interlace and double-scan are unsupported.
+
 ## Deliberate limitations
 
 This is a PCI-only, non-legacy-VGA model (display class 0380), not a complete
@@ -162,19 +451,20 @@ unimplemented register reset values and hardware strap behavior are absent.
 Supported scratch/control registers do not enforce every reserved-bit mask.
 The PCI command bus-master bit can be retained, but no DMA engine executes.
 There are no AGP/PM capabilities, interrupt source, expansion ROM, NDRV, timed PLL,
-DDC/EDID transport, VGA ports, hardware cursor, overlay, gamma correction,
+DDC/EDID transport, VGA ports, overlay, gamma correction,
 interlace, tiled scanout, or raster timing. Memory/system and secondary pixel
 PLLs remain unsupported.
 
 Drawing does not support mipmaps, multitexturing, border colors, paletted or
 compressed textures, stencil, fog, dithering, antialiasing, points/lines,
 indexed vertices, DMA/ring fetching, PM4 microcode, context save/restore,
-host-data blits, or patterned brushes. Nonzero 3D window offsets are rejected.
+host-data blits, color patterns, or monochrome brushes other than 8x8.
+Nonzero 3D window offsets are rejected.
 Context aliases and hardware rounding/coverage remain unverified; linear depth
 is not a substitute for native-driver tiled depth.
 
-Offset locking and nonzero OFFSET_CNTL prevent display-state publication.
-Register-aperture endian switching and indirect VRAM transfers fail explicitly.
+Nonzero lower OFFSET_CNTL controls prevent display-state publication; offset locking alone does not.
+Register-aperture endian switching remains unsupported.
 Unsupported accesses must not become fake command completion merely to let a
 driver run.
 
@@ -182,7 +472,8 @@ Remaining hardware and guest-validation work:
 
 1. Implement and validate native-driver setup and a Mac expansion-ROM display
    path. The host direct-boot framebuffer does not provide timed PLL behavior,
-   monitor discovery, cursor, interrupts, or a card NDRV.
+   monitor discovery, interrupts, or a card NDRV. Validate the cursor with the
+   intended guest driver.
 2. Extend submission/rendering against traces and references, including tiled
    depth, DMA, mipmaps, and additional texture stages.
 3. Boot and exercise the intended guest before claiming compatibility.
@@ -224,6 +515,16 @@ update polling helpers). These define the accepted fields, reserved post-divider
 selector 5, and the reset/program/update/source-switch sequence. Synchronous
 completion and zero reset defaults are emulator policies, not hardware timing.
 
+The cursor increment was cross-checked against the NetBSD xsrc copy of X.Org
+`r128_cursor.c`: `r128_crtc_set_cursor_position` writes locked clipping and
+position followed by an unlocked image address advanced by `yorigin * 16`.
+`R128CursorInit` requests 64x64 cursors, 64-bit source/mask interleaving, swapped
+source/mask order, an inverted mask and MSB-first bits on little-endian hosts.
+`r128_crtc_set_cursor_colors` writes background and foreground separately.
+`r128_reg.h` defines enable bit 16 and lock bit 31. These driver patterns support
+the ordinary cursor path; they do not verify shared-lock readback, all masks,
+all four pixel combinations, timing, or Tiger compatibility.
+
 These references support register encodings and selected driver patterns, not
 exact sampling precision, hardware rasterization, or Mac-driver compatibility.
 
@@ -234,18 +535,38 @@ https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128
 https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_exa_render.c
 https://raw.githubusercontent.com/notaz/mesa/mesa-7.11/src/mesa/drivers/dri/r128/r128_texstate.c
 https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_crtc.c
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_cursor.c
 ```
 
 This is an original Swift implementation, not an imported emulator backend.
 
 ## Verification
 
-`Tests/BeigeBoxCoreTests/Rage128PLLTests.swift` adds six tests for independent
-dividers, write-enable gating, byte/halfword lanes, mirrored MMIO/I/O/indirect
-routing, synchronous update policy, unsupported-state rejection, and reset.
-On December 14, 2026, the focused Rage suites executed 55 tests with zero
-failures. The full `swift test` run executed 640 tests, with 37 skipped and zero
-failures; log: `/tmp/rage128-pll-full-suite.log`.
+`Tests/BeigeBoxCoreTests/Rage128CursorTests.swift` adds eight tests covering
+geometry/enable/colors, shared locking, byte/halfword/mirror/indirect I/O lanes,
+VRAM limits, reset and captured-frame immutability. Two Metal tests check planar
+pixels and clipping at all five framebuffer depths and a captured cursor at the
+VRAM boundary. On December 14, 2026, all eight passed without skips.
+
+The cursor graphics regression command
+`swift test --filter 'Rage128|ATIEngineTests|ATIDisplayTests|PCIConfigurationTests|MetalScanoutTests|MachineResetTests|DeviceClockTests|QuickDrawAccelerationTests'`
+executed 135 tests, with 2 skipped and zero failures at 18:34:30;
+log: `/tmp/rage128-cursor-graphics.log`.
+The full suite at 18:33:43 executed 653 tests, with 38 skipped and 12 assertion
+failures: two in `CoreTests.testReservationsSucceedAndInterveningWriteInvalidates`
+(lines 175–176) and ten in
+`DirectBootTests.testNextpropEnumeratesEveryPackageAndSupportsAliasedBuffers`
+(lines 295, 299, 301). Log: `/tmp/rage128-cursor-full-suite.log`.
+No baseline comparison was performed, so these are not classified as preexisting.
+The full suite is not green; CPU/firmware fixes are outside this cursor increment.
+
+Earlier PLL milestone: `Tests/BeigeBoxCoreTests/Rage128PLLTests.swift` adds six
+tests for independent dividers, write-enable gating, byte/halfword lanes,
+mirrored MMIO/I/O/indirect routing, synchronous update policy,
+unsupported-state rejection, and reset. On December 14, 2026, the focused Rage
+suites executed 55 tests with zero failures. That milestone's full `swift test`
+run executed 640 tests, with 37 skipped and zero failures;
+log: `/tmp/rage128-pll-full-suite.log`.
 
 `Tests/BeigeBoxCoreTests/ATIRage128ProTests.swift` has 39 tests: PCI/aperture/
 scanout, rectangles, untextured triangles, and fifteen texture tests covering

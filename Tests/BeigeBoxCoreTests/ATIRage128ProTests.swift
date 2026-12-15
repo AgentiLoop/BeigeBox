@@ -145,7 +145,7 @@ final class ATIRage128ProTests: XCTestCase {
             XCTAssertEqual(state.pitch, 672 * [0, 0, 1, 2, 2, 3, 4][Int(depth)])
             XCTAssertFalse(state.cursorVisible)
         }
-        for control: UInt32 in [0, 0x0200_0600, 0x0700_0600, 0x0300_0601, 0x0300_0602, 0x0301_0600, 0x0300_0100] {
+        for control: UInt32 in [0, 0x0200_0600, 0x0700_0600, 0x0300_0601, 0x0300_0602, 0x0302_0600, 0x0304_0600, 0x0308_0600, 0x0300_0100] {
             try set(card, 0x50, control)
             XCTAssertNil(card.displayState())
         }
@@ -223,7 +223,7 @@ final class ATIRage128ProTests: XCTestCase {
         try set(card, 0, 4)
         XCTAssertThrowsError(try get(card, 4))
         XCTAssertThrowsError(try set(card, 4, 0))
-        try set(card, 0, 0x8000_0000)
+        try set(card, 0, 0x8200_0000) // Beyond the allocated 32 MiB.
         XCTAssertThrowsError(try get(card, 4))
         XCTAssertThrowsError(try set(card, 4, .max))
         XCTAssertEqual(card.vram[0], 0)
@@ -313,7 +313,7 @@ final class ATIRage128ProTests: XCTestCase {
         try set(card, 0x1404, UInt32(ATIRage128Pro.vramSize - 16))
         XCTAssertThrowsError(try set(card, 0x143C, 2 << 16 | 8))
         try set(card, 0x1404, 0)
-        try set(card, 0x16C4, 6) // Unsupported patterned brush.
+        try set(card, 0x16C4, 0x0A06) // Unsupported color patterned brush.
         XCTAssertThrowsError(try set(card, 0x143C, 2 << 16 | 2))
         XCTAssertThrowsError(try card.memoryWrite(mmio + 0x140C, width: 2, value: 1))
         XCTAssertEqual(card.drawCount, 0)

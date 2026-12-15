@@ -9,6 +9,9 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     public static let vramSize = 32 * 1024 * 1024
     public static let apertureSize: UInt32 = 0x0400_0000
     public static let registerApertureSize: UInt32 = 0x4000
+    public static let expansionROMSize: UInt32 = 0x20000
+    private var expansionROM: [UInt8] = []
+    private var romBAR: UInt32 = 0
     public let vram: UnsafeMutablePointer<UInt8>
     public private(set) var memoryBase: UInt32 = 0
     public private(set) var registerBase: UInt32 = 0
@@ -21,6 +24,9 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private var paletteRead = 0, paletteWrite = 0
     private var pm4Packet: [UInt32] = []
     private var pm4Length = 0
+    private var offsetLocked = false
+    private var offsetPending = false
+    private var activeOffset: UInt32 = 0
 
     public init() {
         vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: 16384)
@@ -31,13 +37,28 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
 
     deinit { vram.deallocate() }
 
-    /// Keep VRAM, but disable decoding and scanout. MEMSIZE is preinitialized for
-    /// this fixed 32 MiB model; there is not yet a board ROM to discover it.
+    /// Install caller-supplied ROM bytes before boot; empty removes the image.
+    /// This maps bytes only: it neither validates nor executes Mac firmware.
+    public func installExpansionROM(_ image: [UInt8]) throws {
+        guard image.count <= Int(Self.expansionROMSize) else {
+            throw EmulationError.configuration("Rage 128 Pro: expansion ROM exceeds 128 KiB")
+        }
+        expansionROM = image.isEmpty ? [] : image + [UInt8](repeating: 0xFF,
+            count: Int(Self.expansionROMSize) - image.count)
+        romBAR = 0
+    }
+
+    /// Keep VRAM and installed ROM, but disable decoding and scanout.
+    /// MEMSIZE is preinitialized for this fixed 32 MiB model.
     public func reset() {
         memoryBase = 0; registerBase = 0; ioBase = 0; command = 0x80
+        romBAR = 0
         config = [UInt8](repeating: 0, count: 256)
         registers = [UInt32](repeating: 0, count: 0x800)
-        pll = [UInt32](repeating: 0, count: 10)
+        pll = [UInt32](repeating: 0, count: 16)
+        cursorLocked = false
+        activeCursor = [UInt32](repeating: 0, count: 3)
+        offsetLocked = false; offsetPending = false; activeOffset = 0
         registers[0x50 / 4] = 0x0400_0000
         registers[0xF8 / 4] = UInt32(Self.vramSize)
         palette = [UInt8](repeating: 0, count: 768)
@@ -62,8 +83,9 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x10: return memoryBase | 8
         case 0x14: return ioBase | 1
         case 0x18: return registerBase
+        case 0x30: return romBAR
         case 0x3C: return UInt32(config[0x3C])
-        default: return 0 // No expansion ROM or interrupt source in this increment.
+        default: return 0
         }
     }
 
@@ -82,6 +104,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x10: memoryBase = word & ~(Self.apertureSize - 1)
         case 0x14: ioBase = word & ~0xFF
         case 0x18: registerBase = word & ~(Self.registerApertureSize - 1)
+        case 0x30: romBAR = expansionROM.isEmpty ? 0 : word & 0xFFFE_0001
         case 0x3C: config[0x3C] = UInt8(truncatingIfNeeded: word)
         default: break
         }
@@ -91,9 +114,14 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         base != 0 && address >= base && address - base < size
     }
 
+    private func containsROM(_ address: UInt32) -> Bool {
+        !expansionROM.isEmpty && romBAR & 1 != 0
+            && contains(address, base: romBAR & ~1, size: Self.expansionROMSize)
+    }
+
     public func decodes(_ address: UInt32) -> Bool {
         command & 2 != 0 && (contains(address, base: registerBase, size: Self.registerApertureSize)
-            || contains(address, base: memoryBase, size: Self.apertureSize))
+            || containsROM(address) || contains(address, base: memoryBase, size: Self.apertureSize))
     }
 
     public func memoryRead(_ address: UInt32, width: Int) throws -> UInt32 {
@@ -102,6 +130,14 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let offset = address - registerBase
             try validate(offset, width: width, limit: Self.registerApertureSize, write: false)
             return try readRegister(Int(offset & 0x1FFF), width: width)
+        }
+        // Deterministic overlap policy: registers, then ROM, then framebuffer.
+        if containsROM(address) {
+            let offset = address - (romBAR & ~1)
+            try validate(offset, width: width, limit: Self.expansionROMSize, write: false, register: false)
+            var value: UInt32 = 0
+            for lane in 0..<width { value = value << 8 | UInt32(expansionROM[Int(offset) + lane]) }
+            return value
         }
         let offset = address - memoryBase
         try validate(offset, width: width, limit: Self.apertureSize, write: false, register: false)
@@ -117,6 +153,11 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             try validate(offset, width: width, limit: Self.registerApertureSize, write: true)
             try writeRegister(Int(offset & 0x1FFF), width: width, value: value)
             return
+        }
+        if containsROM(address) {
+            try validate(address - (romBAR & ~1), width: width, limit: Self.expansionROMSize,
+                write: true, register: false)
+            return // Read-only image; no flash programming or framebuffer fallthrough.
         }
         let offset = address - memoryBase
         try validate(offset, width: width, limit: Self.apertureSize, write: true, register: false)
@@ -175,12 +216,28 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     // Synchronous linear 2D engine. Coordinates and pitch are independent of scanout.
     private static let engineRegisters: Set<Int> = [
         0x1404, 0x1408, 0x140C, 0x1410, 0x1414, 0x1418, 0x141C, 0x1420,
-        0x1428, 0x142C, 0x1434, 0x1438, 0x143C, 0x146C, 0x1478, 0x147C,
+        0x1428, 0x142C, 0x1434, 0x1438, 0x143C, 0x146C, 0x1474, 0x1478, 0x147C, 0x1480, 0x1484,
         0x1590, 0x1594, 0x1598, 0x15AC, 0x15B0, 0x15C0, 0x15C4, 0x15C8,
         0x15CC, 0x15D8, 0x15DC, 0x1640, 0x1644, 0x1648, 0x164C, 0x1654,
         0x165C, 0x1660, 0x16C0, 0x16C4, 0x16C8, 0x16CC, 0x16D0,
         0x16E0, 0x16E4, 0x16E8, 0x16EC, 0x16F0, 0x16F4
     ]
+
+
+    private var cursorLocked = false
+    private var activeCursor = [UInt32](repeating: 0, count: 3)
+
+    // CUR_LOCK is shared by the three geometry registers. Reads expose pending
+    // values; scanout retains the last unlocked group. No raster timing is modeled.
+    private func writeCursor(_ offset: Int, _ word: UInt32) {
+        let mask: UInt32 = offset == 0x260 ? 0x01FF_FFF0
+            : offset == 0x264 ? 0x07FF_07FF : 0x003F_003F
+        put(offset, word & mask)
+        cursorLocked = word & 0x8000_0000 != 0
+        if !cursorLocked {
+            activeCursor = [reg(0x260), reg(0x264), reg(0x268)]
+        }
+    }
 
     private func reg(_ offset: Int) -> UInt32 { registers[offset / 4] }
     private func put(_ offset: Int, _ value: UInt32) { registers[offset / 4] = value }
@@ -275,11 +332,17 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private func drawRectangle() throws {
         let bytes = try pixelBytes(), datatype = reg(0x16C4), mix = reg(0x16C8)
         let rop = mix >> 16 & 255, brush = datatype >> 8 & 15
-        let usesSource = (rop ^ (rop >> 2)) & 0x33 != 0
+        let comparison = reg(0x15C0)
+        guard comparison == 0 || comparison == 0x0100_0004 || comparison == 0x0100_0005 else {
+            throw unsupported(0x15C0)
+        }
+        let usesSource = (rop ^ (rop >> 2)) & 0x33 != 0 || comparison != 0
         let usesBrush = (rop ^ (rop >> 4)) & 15 != 0
+        let monoBrush = brush <= 1 && (usesBrush || brush == 1)
         guard reg(0x16C0) & ~3 == 0, reg(0x1A00) & 0xC0 == 0,
-              reg(0x15C0) == 0, reg(0x1660) == 0,
-              !usesBrush || brush == 13,
+              reg(0x1660) == 0,
+              !usesBrush || brush == 13 || monoBrush,
+              !monoBrush || reg(0x1474) & ~0x0707 == 0,
               !usesSource || (datatype >> 16 & 3 == 3 && mix >> 8 & 7 == 2) else { throw unsupported(0x146C) }
         let width = Int(reg(0x140C)), height = Int(reg(0x1410))
         if width == 0 || height == 0 { return }
@@ -298,14 +361,30 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             (sourceBase, sourceStride) = try surface(0x15AC, 0x15B0, bytes: bytes, left: sx + left - x,
                 top: sy + top - y, right: sx + right - x, bottom: sy + bottom - y)
         }
-        let mask = reg(0x16CC), pattern = reg(0x147C)
+        let mask = reg(0x16CC), foreground = reg(0x147C), background = reg(0x1478)
+        let brushX = Int(reg(0x1474) & 7), brushY = Int(reg(0x1474) >> 8 & 7)
         for row in 0...(bottom - top) {
             let py = dy > 0 ? top + row : bottom - row
             for column in 0...(right - left) {
                 let px = dx > 0 ? left + column : right - column
+                var pattern = foreground
+                if monoBrush {
+                    // Screen-relative phase does not restart after clipping or reverse traversal.
+                    let bx = (px + brushX) & 7, by = (py + brushY) & 7
+                    let bits = reg(by < 4 ? 0x1480 : 0x1484)
+                    let shift = (by & 3) * 8 + (datatype & 0x4000_0000 != 0 ? bx : 7 - bx)
+                    let foregroundPixel = bits & (1 << shift) != 0
+                    if !foregroundPixel && brush == 1 { continue }
+                    pattern = foregroundPixel ? foreground : background
+                }
                 let address = base + py * stride + px * bytes
                 let d = pixel(address, bytes)
                 let s = usesSource ? pixel(sourceBase + (sy + py - y) * sourceStride + (sx + px - x) * bytes, bytes) : 0
+                if comparison != 0 {
+                    // Compare packed source bits before the ROP and destination write mask.
+                    let equal = (s & reg(0x15CC)) == (reg(0x15C4) & reg(0x15CC))
+                    if equal != (comparison & 7 == 4) { continue }
+                }
                 var result: UInt32 = 0
                 for bit in 0..<8 where rop & (1 << bit) != 0 {
                     result |= (bit & 4 != 0 ? pattern : ~pattern) & (bit & 2 != 0 ? s : ~s) & (bit & 1 != 0 ? d : ~d)
@@ -666,13 +745,13 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         if !triangles.isEmpty { drawCount &+= 1 }
     }
 
-    private var pll = [UInt32](repeating: 0, count: 10)
+    private var pll = [UInt32](repeating: 0, count: 16)
 
     // Primary pixel-clock programming subset; encodings from X.Org r128_reg.h.
     // There is no oscillator, lock delay or raster clock in this register model.
     private func pllIndex() throws -> Int {
         let index = Int(reg(0x08) & 0x3F)
-        guard (2...9).contains(index) else { throw unsupported(0x0C) }
+        guard (2...9).contains(index) || index == 15 else { throw unsupported(0x0C) }
         return index
     }
 
@@ -686,6 +765,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 3: mask = 0x0000_83FF // Reference divider and atomic-update request.
         case 4...7: mask = 0x0007_07FF // Feedback and post divider.
         case 8: mask = 0x0000_0303 // VCLK source and ECP divider.
+        case 15: mask = 0x0003_0000 // MCLK FORCE_GCP and FORCE_PIPE3D_CP; no clock timing.
         default: mask = 0 // Only disabled HTOTAL adjustment is implemented.
         }
         guard word & ~mask == 0 else { throw unsupported(0x0C) }
@@ -703,10 +783,17 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         if offset == 0x1740 { return 64 } // All accepted commands complete synchronously.
         if (0xF00..<0x1000).contains(offset) { return configWord(UInt32(offset - 0xF00)) }
         switch offset {
-        case 0x08: return reg(offset)
+        case 0x184: return 0 // No dirty pixel cache: accepted drawing writes VRAM synchronously.
+        case 0x260, 0x264, 0x268:
+            return reg(offset) | (cursorLocked ? 0x8000_0000 : 0)
+        case 0x26C, 0x270: return reg(offset)
+        case 0x224, 0x228:
+            return reg(offset) | (offsetLocked ? 0x8000_0000 : 0)
+                | (offsetPending ? 0x4000_0000 : 0)
+        case 0x08, 0xF0: return reg(offset)
         case 0x0C: return pll[try pllIndex()]
         case 0x00, 0x10, 0x14, 0x18, 0x1C, 0x50, 0x54, 0x58, 0xE0, 0xF8,
-             0x200, 0x204, 0x208, 0x20C, 0x224, 0x228, 0x22C:
+             0x200, 0x204, 0x208, 0x20C, 0x22C:
             return registers[offset / 4]
         case 0xB0: return UInt32(paletteWrite) | UInt32(paletteRead) << 16
         case 0x100: return memoryBase
@@ -722,7 +809,16 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private func readRegister(_ offset: Int, width: Int, indirect: Bool = false) throws -> UInt32 {
         let base = offset & ~3
         if base == 4 {
-            guard !indirect, registers[0] & 0x8000_0000 == 0 else { throw unsupported(offset) }
+            guard !indirect else { throw unsupported(offset) }
+            if registers[0] & 0x8000_0000 != 0 {
+                let address = (registers[0] & 0x07FF_FFFC) + UInt32(offset & 3)
+                try validate(address, width: width, limit: UInt32(Self.vramSize), write: false)
+                var value: UInt32 = 0
+                for lane in 0..<width {
+                    value = value << 8 | UInt32(vram[try pixelAddress(address + UInt32(lane))])
+                }
+                return value
+            }
             return try readRegister(Int(registers[0] & 0x1FFC) + (offset & 3), width: width, indirect: true)
         }
         if base == 0xB4 {
@@ -738,6 +834,13 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
 
     private func writeRegister(_ offset: Int, width: Int, value: UInt32, indirect: Bool = false) throws {
         let base = offset & ~3
+        // Bounded reset policy: retain programmed state, but reject engine writes
+        // and FIFO submissions until software explicitly releases GUI reset.
+        if reg(0xF0) & 1 != 0,
+           Self.engineRegisters.contains(base) || Self.renderRegisters.contains(base)
+            || base == 0x1000 || base == 0x1004 || base == 0x0704 {
+            throw unsupported(base)
+        }
         if base == 0x0C {
             try writePLL(offset, width: width, value: value)
             return
@@ -765,7 +868,18 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         }
         if base == 0x1740 || base == 0x07B8 { throw unsupported(base) }
         if base == 4 {
-            guard !indirect, registers[0] & 0x8000_0000 == 0 else { throw unsupported(offset) }
+            guard !indirect else { throw unsupported(offset) }
+            if registers[0] & 0x8000_0000 != 0 {
+                let address = (registers[0] & 0x07FF_FFFC) + UInt32(offset & 3)
+                try validate(address, width: width, limit: UInt32(Self.vramSize), write: true)
+                // Linear aperture 0 interpretation; reject out-of-allocation addresses, never wrap.
+                let addresses = try (0..<width).map { try pixelAddress(address + UInt32($0)) }
+                for (lane, destination) in addresses.enumerated() {
+                    vram[destination] = UInt8(truncatingIfNeeded: value >> ((width - 1 - lane) * 8))
+                }
+                drawCount &+= 1
+                return
+            }
             try writeRegister(Int(registers[0] & 0x1FFC) + (offset & 3), width: width, value: value, indirect: true)
             return
         }
@@ -780,6 +894,20 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         }
         let word = merge(try registerWord(base), offset: offset & 3, width: width, value: value)
         switch base {
+        case 0xF0:
+            guard word & ~1 == 0 else { throw unsupported(base) }
+            if word & 1 != 0 {
+                // Model policy: cancel pending work without erasing completed pixels
+                // or programmed engine, display and PM4 mode registers.
+                pm4Packet.removeAll(keepingCapacity: true); pm4Length = 0
+            }
+            put(base, word)
+        case 0x184:
+            // Flush requests complete immediately; do not drain an unfinished PM4 packet.
+            // Other controls, including writes setting BUSY, are outside this subset.
+            guard word & ~0xFF == 0 else { throw unsupported(base) }
+        case 0x260, 0x264, 0x268: writeCursor(base, word)
+        case 0x26C, 0x270: put(base, word & 0x00FF_FFFF)
         case 0x00: registers[0] = word & 0x87FF_FFFC
         case 0x08:
             guard word & ~0x3BF == 0 else { throw unsupported(base) }
@@ -790,7 +918,15 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             guard word & ~0xF == 0, word & 3 != 3, word >> 2 & 3 != 3 else { throw unsupported(base) }
             registers[base / 4] = word
         case 0xF8: registers[base / 4] = word & 0x03E0_0000
-        case 0x224: registers[base / 4] = word & 0x81FF_FFF8
+        case 0x224, 0x228:
+            put(base, word & (base == 0x224 ? 0x01FF_FFF8 : 0x3FFF_FFFF))
+            offsetLocked = word & 0x8000_0000 != 0
+            if base == 0x224 { offsetPending = true }
+            if !offsetLocked {
+                // Synchronous model policy: no horizontal/vertical blank clock.
+                activeOffset = reg(0x224)
+                offsetPending = false
+            }
         case 0x22C: registers[base / 4] = word & 0x3FF
         default: registers[base / 4] = word
         }
@@ -812,6 +948,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         put(0x200, UInt32(width / 8 - 1) << 16)
         put(0x208, UInt32(height - 1) << 16)
         put(0x224, 0); put(0x228, 0); put(0x22C, UInt32(width / 8))
+        offsetLocked = false; offsetPending = false; activeOffset = 0
         // The second aperture accepts CPU big-endian pixel words.
         put(0xE0, (reg(0xE0) & 3) | (bytes == 4 ? 2 : bytes == 2 ? 1 : 0) << 2)
         for index in 0..<256 {
@@ -828,13 +965,12 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         drawCount &+= 1
     }
 
-    /// Linear, noninterlaced scanout only. No cursor, tiling, offset-lock timing,
-    /// gamma correction, or VGA emulation is represented by this initial state.
+    /// Linear, noninterlaced scanout with a monochrome cursor. No tiling,
+    /// raster timing, gamma correction, or VGA emulation is represented.
     public func displayState() -> DisplayState? {
         let control = registers[0x50 / 4]
-        guard control & 0x0700_0000 == 0x0300_0000, control & 0x000F_0003 == 0,
-              registers[0x54 / 4] & 0x400 == 0, registers[0x228 / 4] == 0,
-              registers[0x224 / 4] & 0x8000_0000 == 0 else { return nil }
+        guard control & 0x0700_0000 == 0x0300_0000, control & 0x000E_0003 == 0,
+              registers[0x54 / 4] & 0x400 == 0, registers[0x228 / 4] == 0 else { return nil }
         let depth = Int(control >> 8 & 7)
         guard (2...6).contains(depth) else { return nil }
         let bytes = [0, 0, 1, 2, 2, 3, 4][depth]
@@ -842,11 +978,23 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         state.width = (Int(registers[0x200 / 4] >> 16 & 0xFF) + 1) * 8
         state.height = Int(registers[0x208 / 4] >> 16 & 0x7FF) + 1
         state.depth = depth
-        state.start = Int(registers[0x224 / 4] & 0x01FF_FFF8)
+        state.start = Int(activeOffset)
         state.pitch = Int(registers[0x22C / 4] & 0x3FF) * 8 * bytes
         guard state.pitch >= state.width * bytes,
               state.start + (state.height - 1) * state.pitch + state.width * bytes <= Self.vramSize else { return nil }
         state.palette = palette // Stored as eight-bit values even during six-bit DAC access.
+        state.cursorPlanar = true
+        state.cursorVisible = control & 0x10000 != 0
+        state.cursorBase = Int(activeCursor[0])
+        state.cursorLeft = Int(activeCursor[1] >> 16)
+        state.cursorTop = Int(activeCursor[1] & 0x7FF)
+        state.cursorSkipX = Int(activeCursor[2] >> 16)
+        state.cursorSkipY = Int(activeCursor[2] & 63)
+        state.cursorColor0 = reg(0x26C) << 8
+        state.cursorColor1 = reg(0x270) << 8
+        // CUR_OFFSET already includes the guest's adjustment for clipped top rows.
+        if state.cursorVisible,
+           state.cursorBase + (64 - state.cursorSkipY) * 16 > Self.vramSize { return nil }
         return state
     }
 }

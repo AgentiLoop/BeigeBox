@@ -405,7 +405,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     ]
 
     private func receivePM4(_ word: UInt32) throws {
-        guard reg(0x0704) == 0x1000_0000 else { throw unsupported(0x0704) }
+        guard reg(0x0704) & ~0x0800_0000 == 0x1000_0000 else { throw unsupported(0x0704) }
         if pm4Packet.isEmpty {
             let type = word >> 30
             if type == 2 { return }
@@ -777,7 +777,8 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     }
 
     private func registerWord(_ offset: Int) throws -> UInt32 {
-        if Self.renderRegisters.contains(offset) || offset == 0x0704 || offset == 0x0714 { return reg(offset) }
+        if Self.renderRegisters.contains(offset) || offset == 0x0700 || offset == 0x0704
+            || offset == 0x0710 || offset == 0x0714 { return reg(offset) }
         if offset == 0x07B8 { return 192 | (pm4Packet.isEmpty ? 0 : 1 << 16) }
         if Self.engineRegisters.contains(offset) { return engineValue(offset) }
         if offset == 0x1740 { return 64 } // All accepted commands complete synchronously.
@@ -838,7 +839,8 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         // and FIFO submissions until software explicitly releases GUI reset.
         if reg(0xF0) & 1 != 0,
            Self.engineRegisters.contains(base) || Self.renderRegisters.contains(base)
-            || base == 0x1000 || base == 0x1004 || base == 0x0704 || base == 0x0714 {
+            || base == 0x1000 || base == 0x1004 || base == 0x0700 || base == 0x0704
+            || base == 0x0710 || base == 0x0714 {
             throw unsupported(base)
         }
         if base == 0x0C {
@@ -855,6 +857,13 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             try receivePM4(value.byteSwapped)
             return
         }
+        if base == 0x0700 || base == 0x0710 {
+            // Only the zero-offset, zero-read-pointer reset subset is modeled.
+            // PIO submissions never advance a bus-master display-list pointer.
+            guard width == 4, value == 0 else { throw unsupported(offset) }
+            put(base, 0)
+            return
+        }
         if base == 0x0714 {
             // PM4_BUFFER_DL_WPTR: accept only an empty-list DL_DONE request.
             // No DMA pointer advance or partial-packet completion is fabricated.
@@ -865,9 +874,14 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             return
         }
         if base == 0x0704 {
-            guard width == 4, value.byteSwapped == 0 || value.byteSwapped == 0x1000_0000 else { throw unsupported(offset) }
-            put(base, value.byteSwapped)
-            pm4Packet.removeAll(keepingCapacity: true); pm4Length = 0
+            let word = value.byteSwapped, mode = word & ~0x0800_0000
+            guard width == 4, mode == 0 || mode == 0x1000_0000 else { throw unsupported(offset) }
+            // NOUPDATE controls read-pointer writeback, not PIO completion.
+            // Retain partial packets when only that bit changes.
+            if reg(base) & ~0x0800_0000 != mode || reg(base) == word {
+                pm4Packet.removeAll(keepingCapacity: true); pm4Length = 0
+            }
+            put(base, word)
             return
         }
         if Self.renderRegisters.contains(base) {

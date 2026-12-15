@@ -1,0 +1,444 @@
+import Foundation
+
+/// RV100 3D setup engine and pixel pipeline, rasterized on the host CPU, synchronously.
+///
+/// Scope is what Tiger's Quartz Extreme compositor (WindowServer through ATIRadeon.kext,
+/// AGP accelerator caps 1) sends: PACKET3 0x25 immediate primitives whose body is
+/// SE_VTX_FMT, SE_VF_CNTL, then vertex data (same layout as 3D_DRAW_IMMD in Linux
+/// radeon_state.c; captured from the guest, e.g. fmt 0x80004087, VF 0x00040135 = a
+/// 4-vertex fan of X Y Z W R G B A S T Q floats), one or two texture stages with the
+/// R100 combiner, alpha test, alpha blending and plane mask into an untiled or
+/// macro-tiled colour buffer. Field names and encodings: Mesa
+/// src/mesa/drivers/dri/radeon/server/radeon_reg.h (11.0).
+///
+/// Not modelled, and stopping explicitly: Z/stencil/ROP, fog, specular, TCL, lines and
+/// points, cube/compressed/YUV textures, mipmapping beyond level 0, micro tiling.
+/// Coverage follows the usual top-left rule with pixel centres at +0.5 (OGL centre,
+/// SE_CNTL bit 27) or at the integer (D3D); interpolation is affine in screen space
+/// with s/q, t/q divided per pixel when TXFORMAT_PERSPECTIVE_ENABLE is set.
+extension ATIRadeon7000 {
+    struct Vertex {
+        var x: Float = 0, y: Float = 0, z: Float = 0, w: Float = 1
+        var color = SIMD4<Float>(1, 1, 1, 1)          // r g b a
+        var tex = [SIMD3<Float>](repeating: SIMD3(0, 0, 1), count: 3)  // s t q per unit
+    }
+
+    private func fault3D(_ what: String) -> EmulationError {
+        .configuration("Radeon 7000 3D: unsupported \(what)")
+    }
+
+    // MARK: Packets
+
+    /// PACKET3 0x25 / 0x29: vertex format, VF_CNTL, vertex dwords.
+    func drawImmediate(_ body: [UInt32]) throws {
+        guard body.count >= 2 else { throw fault3D("short immediate packet") }
+        let format = body[0], vf = body[1]
+        guard vf >> 4 & 3 == 3 else { throw fault3D(String(format: "VF_CNTL walk mode 0x%08X", vf)) }
+        let count = Int(vf >> 16)
+        let size = try vertexSize(format)
+        guard body.count - 2 == count * size else {
+            throw fault3D(String(format: "immediate packet with %d dwords for %d vertices of %d (fmt 0x%08X)", body.count - 2, count, size, format))
+        }
+        var vertices: [Vertex] = []
+        vertices.reserveCapacity(count)
+        for i in 0..<count {
+            vertices.append(try decodeVertex(format, body, 2 + i * size, colorOrderRGBA: vf & 0x40 != 0))
+        }
+        try drawPrimitive(Int(vf & 0xF), vertices)
+        primitives3D &+= 1
+    }
+
+    private func vertexSize(_ f: UInt32) throws -> Int {
+        guard f & 0x0803_8000 == 0, f & 0x7000_0000 == 0 else {
+            throw fault3D(String(format: "vertex format 0x%08X (blend weights, second position or normal)", f))
+        }
+        var n = 2
+        if f & 0x8000_0000 != 0 { n += 1 }       // Z
+        if f & 0x1 != 0 { n += 1 }               // W0
+        if f & 0x2 != 0 { n += 3 }               // FPCOLOR
+        if f & 0x4 != 0 { n += 1 }               // FPALPHA
+        if f & 0x8 != 0 { n += 1 }               // PKCOLOR
+        if f & 0x10 != 0 { n += 3 }              // FPSPEC
+        if f & 0x20 != 0 { n += 1 }              // FPFOG
+        if f & 0x40 != 0 { n += 1 }              // PKSPEC
+        if f & 0x80 != 0 { n += 2 }              // ST0
+        if f & 0x4000 != 0 { n += 1 }            // Q0
+        if f & 0x100 != 0 { n += 2 }             // ST1
+        if f & 0x200 != 0 { n += 1 }             // Q1
+        if f & 0x400 != 0 { n += 2 }             // ST2
+        if f & 0x800 != 0 { n += 1 }             // Q2
+        if f & 0x3000 != 0 { throw fault3D(String(format: "texture unit 3 in vertex format 0x%08X", f)) }
+        if f & 0x4_0000 != 0 { n += 3 }          // N0
+        return n
+    }
+
+    private func decodeVertex(_ f: UInt32, _ d: [UInt32], _ start: Int, colorOrderRGBA: Bool) throws -> Vertex {
+        var i = start
+        func float() -> Float { defer { i += 1 }; return Float(bitPattern: d[i]) }
+        var v = Vertex()
+        v.x = float(); v.y = float()
+        if f & 0x8000_0000 != 0 { v.z = float() }
+        if f & 0x1 != 0 { v.w = float() }
+        if f & 0x2 != 0 { v.color.x = float(); v.color.y = float(); v.color.z = float() }
+        if f & 0x4 != 0 { v.color.w = float() }
+        if f & 0x8 != 0 {
+            let p = d[i]; i += 1
+            // Packed colour: ARGB in the dword (RGBA order when VF_CNTL bit 6 is set).
+            let c = colorOrderRGBA
+                ? SIMD4<Float>(Float(p >> 24 & 255), Float(p >> 16 & 255), Float(p >> 8 & 255), Float(p & 255))
+                : SIMD4<Float>(Float(p >> 16 & 255), Float(p >> 8 & 255), Float(p & 255), Float(p >> 24 & 255))
+            v.color = c / 255
+        }
+        if f & 0x10 != 0 { i += 3 }
+        if f & 0x20 != 0 { i += 1 }
+        if f & 0x40 != 0 { i += 1 }
+        if f & 0x80 != 0 { v.tex[0].x = float(); v.tex[0].y = float() }
+        if f & 0x4000 != 0 { v.tex[0].z = float() }
+        if f & 0x100 != 0 { v.tex[1].x = float(); v.tex[1].y = float() }
+        if f & 0x200 != 0 { v.tex[1].z = float() }
+        if f & 0x400 != 0 { v.tex[2].x = float(); v.tex[2].y = float() }
+        if f & 0x800 != 0 { v.tex[2].z = float() }
+        // Positions arrive already in window coordinates unless the viewport transform
+        // is enabled (SE_CNTL VPORT_XY_XFORM_ENABLE).
+        if reg(0x1C4C) & 0x0100_0000 != 0 {
+            v.x = v.x * Float(bitPattern: reg(0x1D98)) + Float(bitPattern: reg(0x1D9C))
+            v.y = v.y * Float(bitPattern: reg(0x1DA0)) + Float(bitPattern: reg(0x1DA4))
+        }
+        return v
+    }
+
+    private func drawPrimitive(_ type: Int, _ v: [Vertex]) throws {
+        switch type {
+        case 4: // triangle list
+            for k in stride(from: 0, to: v.count - 2, by: 3) { try triangle(v[k], v[k + 1], v[k + 2]) }
+        case 5: // fan
+            if v.count >= 3 { for k in 1..<(v.count - 1) { try triangle(v[0], v[k], v[k + 1]) } }
+        case 6: // strip
+            if v.count >= 3 { for k in 0..<(v.count - 2) { try k & 1 == 0 ? triangle(v[k], v[k + 1], v[k + 2]) : triangle(v[k + 1], v[k], v[k + 2]) } }
+        case 8: // rectangle list: three corners, the fourth implied
+            for k in stride(from: 0, to: v.count - 2, by: 3) {
+                var d = v[k + 2]
+                d.x = v[k].x + v[k + 2].x - v[k + 1].x; d.y = v[k].y + v[k + 2].y - v[k + 1].y
+                for u in 0..<3 { d.tex[u] = v[k].tex[u] + v[k + 2].tex[u] - v[k + 1].tex[u] }
+                try triangle(v[k], v[k + 1], v[k + 2]); try triangle(v[k], v[k + 2], d)
+            }
+        case 13: // quad list
+            for k in stride(from: 0, to: v.count - 3, by: 4) { try triangle(v[k], v[k + 1], v[k + 2]); try triangle(v[k], v[k + 2], v[k + 3]) }
+        default:
+            throw fault3D("primitive type \(type)")
+        }
+    }
+
+    // MARK: Textures
+
+    struct Texture {
+        var width = 1, height = 1, pitch = 0, format: UInt32 = 0, bytes = 4
+        var base: UInt32 = 0, tiled = false, endian: UInt32 = 0
+        var clampS: UInt32 = 0, clampT: UInt32 = 0, linear = false
+        var nonParametric = false, perspective = false
+        var border: UInt32 = 0
+    }
+
+    private func texture(_ unit: Int) throws -> Texture {
+        let fmt = reg(0x1C58 + unit * 0x18), filter = reg(0x1C54 + unit * 0x18), offset = reg(0x1C5C + unit * 0x18)
+        var t = Texture()
+        t.format = fmt & 0x1F
+        switch t.format {
+        case 0, 2, 8: t.bytes = 1                  // I8, RGB332, Y8
+        case 1, 3, 4, 5: t.bytes = 2               // AI88, ARGB1555, RGB565, ARGB4444
+        case 6, 7: t.bytes = 4                     // ARGB8888, RGBA8888
+        default: throw fault3D(String(format: "texture format %d (TXFORMAT 0x%08X)", t.format, fmt))
+        }
+        guard fmt & 0x6000_0000 == 0 else { throw fault3D(String(format: "chroma key/cubic TXFORMAT 0x%08X", fmt)) }
+        guard offset & 0x18 == 0 else { throw fault3D(String(format: "micro-tiled texture TXOFFSET 0x%08X", offset)) }
+        if fmt & 0x80 != 0 {                       // NON_POWER2: size and pitch registers
+            let size = reg(0x1D04 + unit * 8)
+            t.width = Int(size & 0x7FF) + 1; t.height = Int(size >> 16 & 0x7FF) + 1
+            t.pitch = Int(reg(0x1D08 + unit * 8) & 0x3FE0) + 32
+        } else {
+            t.width = 1 << Int(fmt >> 8 & 0xF); t.height = 1 << Int(fmt >> 12 & 0xF)
+            t.pitch = max(32, t.width * t.bytes)
+        }
+        t.base = offset & ~0x1F
+        t.tiled = offset & 4 != 0
+        t.endian = offset & 3
+        t.clampS = filter >> 23 & 7; t.clampT = filter >> 27 & 7
+        t.linear = filter & 1 != 0 || filter >> 1 & 0xF == 1
+        t.nonParametric = reg(0x1C50) >> (8 + unit) & 1 != 0
+        t.perspective = fmt & 0x8000_0000 != 0
+        t.border = reg(0x1D40 + unit * 4)
+        return t
+    }
+
+    /// One byte of texture memory at a card address (frame buffer, AGP or PCI GART).
+    func cardByte(_ address: UInt32, cache: inout [UInt32: Int]) throws -> UInt8 {
+        let fb = reg(0x148), fbStart = (fb & 0xFFFF) << 16, fbTop = (fb >> 16) << 16 | 0xFFFF
+        if address >= fbStart && address <= fbTop {
+            let o = Int(address - fbStart)
+            return o < Self.vramSize ? vram[o] : 0
+        }
+        let page = address & ~0xFFF
+        let physical: Int
+        if let p = cache[page] { physical = p } else {
+            let agpLoc = reg(0x14C), agpStart = (agpLoc & 0xFFFF) << 16, agpTop = (agpLoc >> 16) << 16 | 0xFFFF
+            let base: UInt32
+            if let agpTranslate, agpLoc != 0, page >= agpStart, page <= agpTop {
+                base = try agpTranslate(reg(0x170) &+ (page - agpStart))
+            } else {
+                base = try gartPhysical(page)
+            }
+            physical = Int(base & ~0xFFF); cache[page] = physical
+        }
+        guard let read = systemMemory else { throw cpFault("no system memory connection") }
+        let word = try read(UInt32(physical) | (address & 0xFFC))
+        return UInt8(truncatingIfNeeded: word >> ((3 - Int(address & 3)) * 8))
+    }
+
+    private func wrap(_ c: Int, _ size: Int, _ mode: UInt32) -> Int? {
+        switch mode {
+        case 0: return ((c % size) + size) % size                      // wrap
+        case 1: let p = ((c % (2 * size)) + 2 * size) % (2 * size)       // mirror
+            return p < size ? p : 2 * size - 1 - p
+        case 4, 5: return c < 0 || c >= size ? nil : c                   // border
+        default: return min(max(c, 0), size - 1)                         // clamp
+        }
+    }
+
+    private func texel(_ t: Texture, _ x: Int, _ y: Int, cache: inout [UInt32: Int]) throws -> SIMD4<Float> {
+        guard let tx = wrap(x, t.width, t.clampS), let ty = wrap(y, t.height, t.clampT) else {
+            return unpackARGB(t.border)
+        }
+        var linear = ty * t.pitch + tx * t.bytes
+        if t.tiled { linear = Self.macroTiled(linear & ~3, pitch: t.pitch) | linear & 3 }
+        var raw: UInt32 = 0
+        for k in 0..<t.bytes { raw |= UInt32(try cardByte(t.base &+ UInt32(linear + k), cache: &cache)) << (8 * k) }
+        switch t.endian {               // TXO_ENDIAN: undo a byte (1), word (2) or half-dword (3) swap
+        case 1: raw = t.bytes == 4 ? raw.byteSwapped : t.bytes == 2 ? UInt32(UInt16(truncatingIfNeeded: raw).byteSwapped) : raw
+        case 2, 3: raw = t.bytes == 4 ? (raw << 16 | raw >> 16) : raw
+        default: break
+        }
+        func f(_ v: UInt32, _ bits: UInt32) -> Float { Float(v) / Float((1 << bits) - 1) }
+        switch t.format {
+        case 0, 8: let i = f(raw & 255, 8); return SIMD4(i, i, i, t.format == 8 ? 1 : i)
+        case 1: let i = f(raw & 255, 8); return SIMD4(i, i, i, f(raw >> 8 & 255, 8))
+        case 2: return SIMD4(f(raw >> 5 & 7, 3), f(raw >> 2 & 7, 3), f(raw & 3, 2), 1)
+        case 3: return SIMD4(f(raw >> 10 & 31, 5), f(raw >> 5 & 31, 5), f(raw & 31, 5), raw & 0x8000 != 0 ? 1 : 0)
+        case 4: return SIMD4(f(raw >> 11 & 31, 5), f(raw >> 5 & 63, 6), f(raw & 31, 5), 1)
+        case 5: return SIMD4(f(raw >> 8 & 15, 4), f(raw >> 4 & 15, 4), f(raw & 15, 4), f(raw >> 12 & 15, 4))
+        case 7: return SIMD4(f(raw >> 24 & 255, 8), f(raw >> 16 & 255, 8), f(raw >> 8 & 255, 8), f(raw & 255, 8))
+        default: return unpackARGB(raw)
+        }
+    }
+
+    private func unpackARGB(_ p: UInt32) -> SIMD4<Float> {
+        SIMD4(Float(p >> 16 & 255), Float(p >> 8 & 255), Float(p & 255), Float(p >> 24 & 255)) / 255
+    }
+
+    private func sample(_ t: Texture, _ c: SIMD3<Float>, cache: inout [UInt32: Int]) throws -> SIMD4<Float> {
+        var s = c.x, u = c.y
+        if t.perspective && c.z != 0 { s /= c.z; u /= c.z }
+        if !t.nonParametric { s *= Float(t.width); u *= Float(t.height) }
+        if t.linear {
+            let fx = s - 0.5, fy = u - 0.5
+            let x0 = Int(fx.rounded(.down)), y0 = Int(fy.rounded(.down))
+            let ax = fx - Float(x0), ay = fy - Float(y0)
+            let a = try texel(t, x0, y0, cache: &cache), b = try texel(t, x0 + 1, y0, cache: &cache)
+            let cc = try texel(t, x0, y0 + 1, cache: &cache), d = try texel(t, x0 + 1, y0 + 1, cache: &cache)
+            return (a * (1 - ax) + b * ax) * (1 - ay) + (cc * (1 - ax) + d * ax) * ay
+        }
+        return try texel(t, Int(s.rounded(.down)), Int(u.rounded(.down)), cache: &cache)
+    }
+
+    // MARK: Combiner
+
+    private func combine(stage: Int, current: SIMD4<Float>, diffuse: SIMD4<Float>, textures: [SIMD4<Float>]) throws -> SIMD4<Float> {
+        let cb = reg(0x1C60 + stage * 0x18), ab = reg(0x1C64 + stage * 0x18)
+        let factor = unpackARGB(reg(0x1C68 + stage * 0x18))
+        func colorArg(_ sel: UInt32) throws -> SIMD3<Float> {
+            switch sel {
+            case 0: return .zero
+            case 2: return SIMD3(current.x, current.y, current.z)
+            case 3: return SIMD3(repeating: current.w)
+            case 4: return SIMD3(diffuse.x, diffuse.y, diffuse.z)
+            case 5: return SIMD3(repeating: diffuse.w)
+            case 8: return SIMD3(factor.x, factor.y, factor.z)
+            case 9: return SIMD3(repeating: factor.w)
+            case 10, 12, 14: let t = textures[Int(sel - 10) / 2]; return SIMD3(t.x, t.y, t.z)
+            case 11, 13, 15: return SIMD3(repeating: textures[Int(sel - 11) / 2].w)
+            default: throw fault3D(String(format: "colour combiner argument %d (TXCBLEND 0x%08X)", sel, cb))
+            }
+        }
+        func alphaArg(_ sel: UInt32) throws -> Float {
+            switch sel {
+            case 0: return 0
+            case 1: return current.w
+            case 2: return diffuse.w
+            case 4: return factor.w
+            case 5, 6, 7: return textures[Int(sel - 5)].w
+            default: throw fault3D(String(format: "alpha combiner argument %d (TXABLEND 0x%08X)", sel, ab))
+            }
+        }
+        func op<T: SIMD>(_ a: T, _ b: T, _ c: T, _ word: UInt32) throws -> T where T.Scalar == Float {
+            var r: T
+            switch word >> 18 & 7 {
+            case 0: r = a * b + c
+            case 1: r = a * b - c
+            case 2: r = a * b + c - T(repeating: 0.5)
+            case 3: r = a * c + b * (T(repeating: 1) - c)
+            default: throw fault3D(String(format: "combiner operation %d (0x%08X)", word >> 18 & 7, word))
+            }
+            r *= Float(1 << Int(word >> 21 & 3))
+            return r.clamped(lowerBound: T(repeating: 0), upperBound: T(repeating: 1))
+        }
+        func comp<T: SIMD>(_ v: T, _ bit: Int, _ word: UInt32) -> T where T.Scalar == Float {
+            word >> bit & 1 != 0 ? T(repeating: 1) - v : v
+        }
+        let ca = comp(try colorArg(cb & 31), 15, cb), cbb = comp(try colorArg(cb >> 5 & 31), 16, cb), cc = comp(try colorArg(cb >> 10 & 31), 17, cb)
+        let aa = comp(SIMD2(repeating: try alphaArg(ab & 15)), 15, ab), abb = comp(SIMD2(repeating: try alphaArg(ab >> 4 & 15)), 16, ab)
+        let ac = comp(SIMD2(repeating: try alphaArg(ab >> 8 & 15)), 17, ab)
+        let rgb = try op(ca, cbb, cc, cb), alpha = try op(aa, abb, ac, ab).x
+        return SIMD4(rgb.x, rgb.y, rgb.z, alpha)
+    }
+
+    // MARK: Raster
+
+    private struct Target {
+        var base = 0, pitch = 0, bytes = 4, format: UInt32 = 6, tiled = false
+        var endian = 0
+        var clip = (left: 0, top: 0, right: 0, bottom: 0)
+    }
+
+    private func target() throws -> Target {
+        let cntl = reg(0x1C3C)
+        guard cntl & 0x1C0 == 0 else { throw fault3D(String(format: "Z, stencil or ROP (RB3D_CNTL 0x%08X)", cntl)) }
+        var t = Target()
+        t.format = cntl >> 10 & 0xF
+        switch t.format { case 3, 4, 15: t.bytes = 2; case 6: t.bytes = 4
+        default: throw fault3D(String(format: "colour buffer format %d", t.format)) }
+        let fb = reg(0x148), fbStart = (fb & 0xFFFF) << 16
+        t.base = Int(reg(0x1C40) &- fbStart)
+        let pitch = reg(0x1C48)
+        t.pitch = Int(pitch & 0x1FF8) * t.bytes
+        t.tiled = pitch & 0x1_0000 != 0
+        // COLORENDIAN swaps byte lanes on both destination reads and writes.
+        t.endian = [0, 1, 3, 2][Int(pitch >> 18 & 3)]
+        let tl = reg(0x26C0), wh = reg(0x1C44)
+        t.clip = (Int(tl & 0x7FF), Int(tl >> 16 & 0x7FF), Int(wh & 0x7FF), Int(wh >> 16 & 0x7FF))
+        return t
+    }
+
+    private func triangle(_ a: Vertex, _ b: Vertex, _ c: Vertex) throws {
+        let t = try target()
+        let pp = reg(0x1C38)
+        guard pp & 0x0000_00C0 == 0 else { throw fault3D(String(format: "texture unit 2/3 (PP_CNTL 0x%08X)", pp)) }
+        var units: [Texture?] = [nil, nil, nil]
+        for u in 0..<2 where pp >> (4 + u) & 1 != 0 { units[u] = try texture(u) }
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        guard area != 0, area.isFinite else { return }
+        let center: Float = reg(0x1C4C) & 0x0800_0000 != 0 ? 0.5 : 0
+        let minX = max(t.clip.left, Int((min(a.x, b.x, c.x) - center).rounded(.down)))
+        let maxX = min(t.clip.right, Int((max(a.x, b.x, c.x) - center).rounded(.up)))
+        let minY = max(t.clip.top, Int((min(a.y, b.y, c.y) - center).rounded(.down)))
+        let maxY = min(t.clip.bottom, Int((max(a.y, b.y, c.y) - center).rounded(.up)))
+        guard minX <= maxX, minY <= maxY else { return }
+        let sign: Float = area > 0 ? 1 : -1
+        // Edge function and top-left tie-break for edge p->q (opposite vertex r).
+        func edge(_ p: Vertex, _ q: Vertex, _ x: Float, _ y: Float) -> Float {
+            ((q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x)) * sign
+        }
+        func owns(_ p: Vertex, _ q: Vertex) -> Bool {
+            let dy = (q.y - p.y) * sign, dx = (q.x - p.x) * sign
+            return dy < 0 || (dy == 0 && dx > 0)
+        }
+        let ownA = owns(b, c), ownB = owns(c, a), ownC = owns(a, b)
+        var cache: [UInt32: Int] = [:]
+        let blend = reg(0x1C3C) & 1 != 0, blendCntl = reg(0x1C20)
+        let mask: UInt32 = reg(0x1C3C) & 2 != 0 ? reg(0x1D84) : 0xFFFF_FFFF
+        let alphaTest = pp & 0x80_0000 != 0, misc = reg(0x1C14)
+        let ref = Float(misc & 255) / 255
+        let stages = (0..<3).filter { pp >> (12 + $0) & 1 != 0 }
+        let inverse = 1 / (area * sign)
+        for y in minY...maxY {
+            let py = Float(y) + center
+            for x in minX...maxX {
+                let px = Float(x) + center
+                let w0 = edge(b, c, px, py), w1 = edge(c, a, px, py), w2 = edge(a, b, px, py)
+                guard w0 > 0 || (w0 == 0 && ownA), w1 > 0 || (w1 == 0 && ownB), w2 > 0 || (w2 == 0 && ownC) else { continue }
+                let l0 = w0 * inverse, l1 = w1 * inverse, l2 = 1 - l0 - l1
+                let diffuse = a.color * l0 + b.color * l1 + c.color * l2
+                var texels = [SIMD4<Float>](repeating: SIMD4(0, 0, 0, 1), count: 3)
+                for u in 0..<2 {
+                    if let tex = units[u] {
+                        texels[u] = try sample(tex, a.tex[u] * l0 + b.tex[u] * l1 + c.tex[u] * l2, cache: &cache)
+                    }
+                }
+                var color = diffuse
+                for s in stages { color = try combine(stage: s, current: color, diffuse: diffuse, textures: texels) }
+                if alphaTest && !passes(color.w, ref, misc >> 8 & 7) { continue }
+                try writePixel(t, x, y, color, blend: blend, blendCntl: blendCntl, mask: mask)
+            }
+        }
+        drawCount &+= 1
+    }
+
+    private func passes(_ a: Float, _ ref: Float, _ op: UInt32) -> Bool {
+        switch op {
+        case 0: return false
+        case 1: return a < ref
+        case 2: return a <= ref
+        case 3: return a == ref
+        case 4: return a >= ref
+        case 5: return a > ref
+        case 6: return a != ref
+        default: return true
+        }
+    }
+
+    private func writePixel(_ t: Target, _ x: Int, _ y: Int, _ src: SIMD4<Float>, blend: Bool, blendCntl: UInt32, mask: UInt32) throws {
+        var linear = t.base + y * t.pitch + x * t.bytes
+        if t.tiled { linear = Self.macroTiled(linear & ~3, pitch: t.pitch) | linear & 3 }
+        guard linear >= 0, linear + t.bytes <= Self.vramSize else { return }
+        var old: UInt32 = 0
+        for k in 0..<t.bytes { old |= UInt32(vram[(linear + k) ^ t.endian]) << (8 * k) }
+        func f(_ v: UInt32, _ bits: UInt32) -> Float { Float(v) / Float((1 << bits) - 1) }
+        let dst: SIMD4<Float>
+        switch t.format {
+        case 3: dst = SIMD4(f(old >> 10 & 31, 5), f(old >> 5 & 31, 5), f(old & 31, 5), old & 0x8000 != 0 ? 1 : 0)
+        case 4: dst = SIMD4(f(old >> 11 & 31, 5), f(old >> 5 & 63, 6), f(old & 31, 5), 1)
+        case 15: dst = SIMD4(f(old >> 8 & 15, 4), f(old >> 4 & 15, 4), f(old & 15, 4), f(old >> 12 & 15, 4))
+        default: dst = unpackARGB(old)
+        }
+        var out = src
+        if blend {
+            func factor(_ code: UInt32) throws -> SIMD4<Float> {
+                switch code {
+                case 32: return .zero
+                case 33: return SIMD4(repeating: 1)
+                case 34: return src
+                case 35: return SIMD4(repeating: 1) - src
+                case 36: return dst
+                case 37: return SIMD4(repeating: 1) - dst
+                case 38: return SIMD4(repeating: src.w)
+                case 39: return SIMD4(repeating: 1 - src.w)
+                case 40: return SIMD4(repeating: dst.w)
+                case 41: return SIMD4(repeating: 1 - dst.w)
+                case 42: let s = min(src.w, 1 - dst.w); return SIMD4(s, s, s, 1)
+                default: throw fault3D(String(format: "blend factor %d (RB3D_BLENDCNTL 0x%08X)", code, blendCntl))
+                }
+            }
+            let s = src * (try factor(blendCntl >> 16 & 63)), d = dst * (try factor(blendCntl >> 24 & 63))
+            out = blendCntl >> 12 & 2 != 0 ? s - d : s + d
+        }
+        out = out.clamped(lowerBound: .zero, upperBound: SIMD4(repeating: 1))
+        func q(_ v: Float, _ bits: UInt32) -> UInt32 { UInt32((v * Float((1 << bits) - 1)).rounded()) }
+        var value: UInt32
+        switch t.format {
+        case 3: value = (out.w >= 0.5 ? 0x8000 : 0) | q(out.x, 5) << 10 | q(out.y, 5) << 5 | q(out.z, 5)
+        case 4: value = q(out.x, 5) << 11 | q(out.y, 6) << 5 | q(out.z, 5)
+        case 15: value = q(out.w, 4) << 12 | q(out.x, 4) << 8 | q(out.y, 4) << 4 | q(out.z, 4)
+        default: value = q(out.w, 8) << 24 | q(out.x, 8) << 16 | q(out.y, 8) << 8 | q(out.z, 8)
+        }
+        value = (value & mask) | (old & ~mask)
+        for k in 0..<t.bytes { vram[(linear + k) ^ t.endian] = UInt8(truncatingIfNeeded: value >> (8 * k)) }
+    }
+}

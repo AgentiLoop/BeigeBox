@@ -76,9 +76,14 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     public var systemStore: ((UInt32, UInt32) throws -> Void)?
     /// Scratch register write-backs performed.
     public internal(set) var scratchWritebacks: UInt64 = 0
+    /// 3D primitives (immediate packets) rasterized.
+    public internal(set) var primitives3D: UInt64 = 0
     /// Called for every register write (offset, register-order value) when set; for
     /// bring-up traces (BEIGEBOX_RADEON_TRACE).
     public var writeTrace: ((Int, UInt32) -> Void)?
+    /// Survey diagnostics: the first PACKET3 bodies with 3D state (BEIGEBOX_RADEON_P3LOG).
+    public var packetLog: ((String) -> Void)?
+    var packetsLogged = 0
 
     /// True when the card sits in the emulated UniNorth AGP slot: it then reports an AGP
     /// capability (Radeon 7000 cards were sold in both PCI and AGP versions).
@@ -259,7 +264,15 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     // MARK: Registers (little-endian, as on the PCI bus)
 
     func reg(_ offset: Int) -> UInt32 { registers[offset / 4] }
-    func put(_ offset: Int, _ value: UInt32) { registers[offset / 4] = value }
+    func put(_ offset: Int, _ value: UInt32) {
+        registers[offset / 4] = value
+        // Packed writes also update the full-precision, separate surface registers.
+        if offset == 0x1428 || offset == 0x142C {
+            let base = offset == 0x1428 ? 0x15AC : 0x1404
+            registers[base / 4] = (value & 0x3F_FFFF) << 10
+            registers[(base + 4) / 4] = (value >> 22 & 0xFF) * 64
+        }
+    }
 
     func unsupported(_ offset: Int, width: Int, value: UInt32, write: Bool) -> EmulationError {
         .configuration(String(format: "Radeon 7000: unsupported register %@ offset=0x%04X width=%d value=0x%08X; outside the implemented stage-1 subset (scanout, palette, PLL, cursor).",
@@ -333,7 +346,14 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     /// in that list now have their own models). Zero is the disabled/default state and is
     /// accepted; any other value configures engine behaviour that is not modelled and
     /// stops. Reads return the stored zero.
-    private static let zeroOnly: Set<Int> = [0x1700, 0x1704, 0x19D8, 0x1C38, 0x1C3C, 0x1C4C, 0x26F0]
+    private static let zeroOnly: Set<Int> = [0x1700, 0x1704, 0x19D8]
+
+    /// 3D pipeline state read by ATIRadeon7000+3D (PP_*, RB3D_*, RE_*, SE_*), stored as
+    /// written; the rasterizer interprets the fields it supports and stops on others.
+    /// Unnamed offsets (0x1CC4–0x1CDC, 0x1D60, 0x2694, 0x26F0, 0x2D64, 0x3230, 0x3234)
+    /// are written by Tiger's ATIRadeon with Quartz Extreme active and are stored only.
+    static let threeDState: Set<Int> = Set(stride(from: 0x1C14, through: 0x1DBC, by: 4))
+        .union([0x2080, 0x2084, 0x2264, 0x2694, 0x26C0, 0x26F0, 0x2D64, 0x3230, 0x3234, 0x3254, 0x3290])
 
     private func registerWord(_ offset: Int) throws -> UInt32 {
         // DAC_CNTL: with DAC_CMP_EN (bit 3) set the primary DAC's load comparator reports
@@ -341,7 +361,8 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         // reports a load. Tiger's RV100 NDRV powers the DAC down and leaves the CRTC
         // disabled when it reads no load.
         if offset == 0x58 { return reg(0x58) & ~0x80 | (reg(0x58) & 0x8 != 0 ? 0x80 : 0) }
-        if Self.latched.contains(offset) || Self.zeroOnly.contains(offset) || Self.engineRegisters.contains(offset) { return reg(offset) }
+        if Self.latched.contains(offset) || Self.zeroOnly.contains(offset) || Self.engineRegisters.contains(offset)
+            || Self.threeDState.contains(offset) { return reg(offset) }
         if let alias = engineAlias(offset) { return alias }
         if (0x17C0...0x17E0).contains(offset) { return 0 }
         if (0xF00..<0x1000).contains(offset) { return configWord(UInt32(offset - 0xF00)) }
@@ -518,6 +539,8 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             guard word & ~0x00F0_0100 == 0 else { throw unsupported(offset, width: width, value: value, write: true) }
             put(base, word)
         case 0xF8, 0x100, 0x104, 0x108, 0x10C, 0x110: break // read-only configuration
+        case _ where Self.threeDState.contains(base) && !Self.engineRegisters.contains(base):
+            put(base, word)
         case _ where Self.zeroOnly.contains(base):
             if survey && word != 0 { note("W", base, word); put(base, word); return }
             guard word == 0 else { throw unsupported(offset, width: width, value: value, write: true) }

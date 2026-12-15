@@ -63,10 +63,10 @@ final class Radeon7000Tests: XCTestCase {
 
     func testUnknownRegistersStopWithOffsetAndValue() throws {
         let (machine, _) = try mapped()
-        XCTAssertThrowsError(try write(machine, 0x1404, 0x1234)) { error in
-            XCTAssertTrue("\(error)".contains("offset=0x1404"), "\(error)")
+        XCTAssertThrowsError(try write(machine, 0x1800, 0x1234)) { error in
+            XCTAssertTrue("\(error)".contains("offset=0x1800"), "\(error)")
         }
-        XCTAssertThrowsError(try read(machine, 0x1D80)) // RB3D_ROPCNTL: not modelled
+        XCTAssertThrowsError(try read(machine, 0x1800)) // fog table: not modelled
     }
 
     func testPLLIndexDataAndAtomicUpdateReadsComplete() throws {
@@ -174,9 +174,9 @@ final class Radeon7000Tests: XCTestCase {
 
     func testEngineSetupAcceptsOnlyZero() throws {
         let (machine, _) = try mapped()
-        try write(machine, 0x1C3C, 0)
-        XCTAssertEqual(try read(machine, 0x1C3C), 0)
-        XCTAssertThrowsError(try write(machine, 0x1C3C, 1))
+        try write(machine, 0x1700, 0)
+        XCTAssertEqual(try read(machine, 0x1700), 0)
+        XCTAssertThrowsError(try write(machine, 0x1700, 1))
     }
 }
 

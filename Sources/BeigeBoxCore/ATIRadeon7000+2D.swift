@@ -30,6 +30,11 @@ extension ATIRadeon7000 {
         case 0x143C: return reg(0x1410) << 16 | reg(0x140C)      // DST_HEIGHT_WIDTH
         case 0x1598: return reg(0x140C) << 16 | reg(0x1410)      // DST_WIDTH_HEIGHT
         case 0x342C, 0x325C: return 0                            // DSTCACHE_CTLSTAT: never busy
+        // DST_OFFSET/DST_PITCH and SRC_OFFSET/SRC_PITCH are the two halves of the
+        // DST/SRC_PITCH_OFFSET words (offset / 1024 in bits 21:0, pitch / 64 in 29:22).
+        // Model choice: a separate PITCH write leaves the surface untiled (Tiger writes
+        // them for linear AGP sources after a tiled pitch/offset word).
+        case 0x1404, 0x1408, 0x15AC, 0x15B0: return reg(offset)
         default: return nil
         }
     }
@@ -47,6 +52,16 @@ extension ATIRadeon7000 {
         case 0x342C, 0x325C:
             // Flush/free requests: drawing writes VRAM synchronously, nothing is cached.
             guard word & ~0xF == 0 else { throw unsupported(offset, width: 4, value: word.byteSwapped, write: true) }
+        case 0x1404, 0x15AC:
+            let packed = offset == 0x1404 ? 0x142C : 0x1428
+            let pitch = reg(offset + 4)
+            put(packed, reg(packed) & ~0x3F_FFFF | word >> 10 & 0x3F_FFFF)
+            put(offset, word); put(offset + 4, pitch)
+        case 0x1408, 0x15B0:
+            let packed = offset == 0x1408 ? 0x142C : 0x1428
+            let base = reg(offset - 4)
+            put(packed, reg(packed) & 0x3F_FFFF | (word / 64 & 0xFF) << 22)
+            put(offset, word); put(offset - 4, base)
         case 0x17C0...0x17E0 where offset & 3 == 0:
             try hostData(word)
         default:
@@ -71,6 +86,13 @@ extension ATIRadeon7000 {
     private func surface(_ word: UInt32) throws -> (Int, Int, Bool) {
         guard word >> 31 == 0 else { throw engineFault(String(format: "micro-tiled surface 0x%08X", word)) }
         return (Int(word & 0x3F_FFFF) << 10, Int(word >> 22 & 0xFF) * 64, word >> 30 & 1 != 0)
+    }
+
+    private func selectedSurface(_ packed: Int, enabled: Bool) throws -> (Int, Int, Bool) {
+        guard enabled else { return try surface(reg(0x16E0)) }
+        let (_, _, tiled) = try surface(reg(packed))
+        let base = packed == 0x1428 ? 0x15AC : 0x1404
+        return (Int(reg(base)), Int(reg(base + 4)), tiled)
     }
 
     private func address(_ base: Int, _ pitch: Int, _ tiled: Bool, x: Int, y: Int, bpp: Int) -> Int {
@@ -114,7 +136,7 @@ extension ATIRadeon7000 {
     private func setup() throws -> Setup {
         let m = master
         var s = Setup()
-        (s.dst, s.pitch, s.tiled) = try surface(m & 2 != 0 ? reg(0x142C) : reg(0x16E0))
+        (s.dst, s.pitch, s.tiled) = try selectedSurface(0x142C, enabled: m & 2 != 0)
         s.bpp = try bytesPerPixel(m >> 8 & 0xF)
         s.rop = m >> 16 & 0xFF
         s.needsS = (s.rop >> 2 ^ s.rop) & 0x33 != 0
@@ -166,13 +188,37 @@ extension ATIRadeon7000 {
         if s.needsS {
             guard m >> 24 & 7 == 2 else { throw engineFault("source \(m >> 24 & 7)") }
             guard m >> 12 & 3 == 3 else { throw engineFault("mono memory source") }
-            let (src, pitch, tiled) = try surface(m & 1 != 0 ? reg(0x1428) : reg(0x16E0))
+            let (src, pitch, tiled) = try selectedSurface(0x1428, enabled: m & 1 != 0)
             let sx = Int(reg(0x1414)), sy = Int(reg(0x1418))
             // Read the whole source first, so overlapping copies in either direction
             // give the result DP_CNTL's direction bits exist to guarantee.
             var source = [UInt32](repeating: 0, count: w * h)
-            for row in 0..<h {
-                for col in 0..<w { source[row * w + col] = readPixel(address(src, pitch, tiled, x: sx + col, y: sy + row, bpp: s.bpp), s.bpp) }
+            let endian = [0, 1, 3, 2][Int(reg(0x15D4) & 3)]
+            if src < Self.vramSize {
+                for row in 0..<h {
+                    for col in 0..<w {
+                        let a = address(src, pitch, tiled, x: sx + col, y: sy + row, bpp: s.bpp)
+                        var v: UInt32 = 0
+                        for k in 0..<s.bpp {
+                            let lane = (a + k) ^ endian
+                            if lane >= 0 && lane < Self.vramSize { v |= UInt32(vram[lane]) << (8 * k) }
+                        }
+                        source[row * w + col] = v
+                    }
+                }
+            } else {
+                // Source outside the frame buffer: system memory through the AGP aperture
+                // or PCI GART (Quartz Extreme uploads window backing stores this way).
+                guard !tiled else { throw engineFault("tiled source outside the frame buffer") }
+                var cache: [UInt32: Int] = [:]
+                for row in 0..<h {
+                    for col in 0..<w {
+                        let a = UInt32(truncatingIfNeeded: src + (sy + row) * pitch + (sx + col) * s.bpp)
+                        var v: UInt32 = 0
+                        for k in 0..<s.bpp { v |= UInt32(try cardByte((a &+ UInt32(k)) ^ UInt32(endian), cache: &cache)) << (8 * k) }
+                        source[row * w + col] = v
+                    }
+                }
             }
             for row in 0..<h {
                 for col in 0..<w {

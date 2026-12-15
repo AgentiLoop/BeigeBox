@@ -1,0 +1,137 @@
+import XCTest
+@testable import BeigeBoxCore
+
+final class Radeon3DTests: XCTestCase {
+    private func card(endian: UInt32 = 2, tiled: Bool = false) -> ATIRadeon7000 {
+        let c = ATIRadeon7000(agp: true)
+        c.put(0x148, 0x01FF_0000)
+        c.put(0x1C3C, 6 << 10)
+        c.put(0x1C48, 64 | endian << 18 | (tiled ? 1 << 16 : 0))
+        c.put(0x1C44, 63 << 16 | 63)
+        c.put(0x1C4C, 1 << 27)
+        return c
+    }
+
+    private func quad(_ c: ATIRadeon7000, color: UInt32, textured: Bool = false) throws {
+        var body: [UInt32] = [0x8000_0008 | (textured ? 0x80 : 0), 4 << 16 | 0x35]
+        for (x, y) in [(Float(0), Float(0)), (4, 0), (4, 4), (0, 4)] {
+            body += [x.bitPattern, y.bitPattern, Float(0).bitPattern, color]
+            if textured { body += [x.bitPattern, y.bitPattern] }
+        }
+        try c.drawImmediate(body)
+    }
+
+    private func pixelBytes(_ c: ATIRadeon7000, x: Int, y: Int, tiled: Bool = false) -> [UInt8] {
+        let linear = y * 256 + x * 4
+        let offset = tiled ? ATIRadeon7000.macroTiled(linear, pitch: 256) : linear
+        return (0..<4).map { c.vram[offset + $0] }
+    }
+
+    func testColorBufferEndianControlsEveryByteLane() throws {
+        let expected: [[UInt8]] = [[0x33, 0x22, 0x11, 0xFF], [0x22, 0x33, 0xFF, 0x11],
+                                  [0xFF, 0x11, 0x22, 0x33], [0x11, 0xFF, 0x33, 0x22]]
+        for endian in UInt32(0)...3 {
+            for tiled in [false, true] {
+                let c = card(endian: endian, tiled: tiled)
+                try quad(c, color: 0xFF11_2233)
+                for y in 0..<4 { for x in 0..<4 {
+                    XCTAssertEqual(pixelBytes(c, x: x, y: y, tiled: tiled), expected[Int(endian)])
+                } }
+                XCTAssertEqual(pixelBytes(c, x: 4, y: 0, tiled: tiled), [0, 0, 0, 0])
+            }
+        }
+    }
+
+    func testBlendingReadsDestinationWithSameEndianAsWrites() throws {
+        let c = card()
+        try quad(c, color: 0xFF20_4060)
+        c.put(0x1C3C, 6 << 10 | 1)
+        c.put(0x1C20, 0x2721_0000) // premultiplied source + destination * (1 - source alpha)
+        try quad(c, color: 0x8000_0000)
+        XCTAssertEqual(pixelBytes(c, x: 1, y: 1), [255, 16, 32, 48])
+        XCTAssertEqual(pixelBytes(c, x: 2, y: 2), [255, 16, 32, 48]) // shared edge is drawn once
+    }
+
+    func testSeparatePitchPreservesNinetySixByteRows() throws {
+        let c = card(endian: 0)
+        c.put(0x146C, 0x42CC_36F3)
+        c.put(0x16E8, 0x3FFF_3FFF)
+        c.put(0x1428, 1 << 22 | 0x40) // source at 64 KiB
+        c.put(0x142C, 1 << 22)
+        for (offset, value) in [(0x15B0, UInt32(96)), (0x1408, 96)] {
+            try c.writeRegister(offset, width: 4, value: value.byteSwapped)
+            XCTAssertEqual(c.engineAlias(offset), value)
+        }
+        for y in 0..<3 { for x in 0..<24 {
+            let p = 0x10000 + y * 96 + x * 4
+            c.vram[p] = UInt8(y * 24 + x + 1)
+            c.vram[p + 3] = 255
+        } }
+        c.put(0x140C, 24); c.put(0x1410, 3)
+        try c.drawRectangle()
+        for y in 0..<3 { for x in 0..<24 {
+            XCTAssertEqual(c.vram[y * 96 + x * 4], UInt8(y * 24 + x + 1))
+        } }
+        // CP packed writes replace the separate pitch, not just its high bits.
+        c.put(0x1428, 2 << 22 | 0x40)
+        c.put(0x142C, 2 << 22)
+        XCTAssertEqual(c.engineAlias(0x15B0), 128)
+        XCTAssertEqual(c.engineAlias(0x1408), 128)
+    }
+
+    func testTextureAndTargetHaveIndependentByteOrders() throws {
+        let c = card()
+        c.put(0x1C38, 1 << 4 | 1 << 12)
+        c.put(0x1C50, 1 << 8)
+        c.put(0x1C58, 0xC6) // NPOT ARGB8888 with alpha
+        c.put(0x1C5C, 0x10000)
+        c.put(0x1D04, 3 << 16 | 3)
+        c.put(0x1D08, 0) // 32 bytes per row
+        c.put(0x1C60, 10 << 10 | 1 << 23) // C = texture color
+        c.put(0x1C64, 5 << 8 | 1 << 23)  // C = texture alpha
+        for y in 0..<4 { for x in 0..<4 {
+            let p = 0x10000 + y * 32 + x * 4
+            for (k, byte) in [UInt8(0x33), 0x22, 0x11, 0xFF].enumerated() { c.vram[p + k] = byte }
+        } }
+        try quad(c, color: 0xFFFF_FFFF, textured: true)
+        XCTAssertEqual(pixelBytes(c, x: 1, y: 1), [0xFF, 0x11, 0x22, 0x33])
+    }
+
+    func testBlitSourceEndianDoesNotSwapDestinationLanes() throws {
+        let lanes = [0, 1, 3, 2]
+        for system in [false, true] { for srcEndian in 0..<4 { for control in 0..<4 {
+            let c = card(endian: 0)
+            c.put(0x146C, 0x42CC_36F3)
+            c.put(0x16E8, 0x3FFF_3FFF)
+            c.put(0x1428, 1 << 22 | (system ? 0x1000_0000 : 0x10000) >> 10)
+            c.put(0x142C, 1 << 22)
+            c.put(0x15D4, UInt32(srcEndian)); c.put(0x15D0, UInt32(control))
+            c.put(0x14C, 0x1000_1000)
+            c.agpTranslate = { $0 }
+            c.systemMemory = { _ in 0x1122_3344 }
+            for k in 0..<4 { c.vram[0x10000 + k] = UInt8((k + 1) * 0x11) }
+            c.put(0x140C, 1); c.put(0x1410, 1)
+            try c.drawRectangle()
+            for k in 0..<4 {
+                XCTAssertEqual(c.vram[k], UInt8(((k ^ lanes[srcEndian]) + 1) * 0x11))
+            }
+        } } }
+    }
+
+    func testSolidFillAndMaskedCopyPreserveDestinationColorLanes() throws {
+        let c = card(endian: 0)
+        c.put(0x16E8, 0x3FFF_3FFF)
+        c.put(0x142C, 1 << 22)
+        c.put(0x15D0, 2)
+        c.put(0x146C, 0x52F0_36D2)
+        c.put(0x147C, 0xFF12_3456)
+        c.put(0x140C, 1); c.put(0x1410, 1)
+        try c.drawRectangle()
+        XCTAssertEqual((0..<4).map { c.vram[$0] }, [0x56, 0x34, 0x12, 0xFF])
+        c.put(0x146C, 0x12F0_36D2)
+        c.put(0x16CC, 0x0000_FF00)
+        c.put(0x147C, 0xFFAA_BBCC)
+        try c.drawRectangle()
+        XCTAssertEqual((0..<4).map { c.vram[$0] }, [0x56, 0xBB, 0x12, 0xFF])
+    }
+}

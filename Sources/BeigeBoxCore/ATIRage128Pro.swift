@@ -920,7 +920,11 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x30:
             // Retain BUS_MASTER_DIS only. Neither value enables unimplemented DMA;
             // nonzero display-list pointers and DMA modes remain rejected.
-            guard word & ~0x40 == 0 else { throw unsupported(base) }
+            guard word & ~0x40 == 0 else {
+                throw EmulationError.configuration(String(format:
+                    "Rage 128 Pro: unsupported BUS_CNTL write offset=0x%04X width=%d busValue=0x%08X mergedWord=0x%08X previousWord=0x%08X indirect=%d",
+                    offset, width, value, word, reg(base), indirect ? 1 : 0))
+            }
             put(base, word)
         case 0xF0:
             guard word & ~1 == 0 else { throw unsupported(base) }

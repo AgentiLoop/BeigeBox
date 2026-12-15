@@ -784,7 +784,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         if offset == 0x1740 { return 64 } // All accepted commands complete synchronously.
         if (0xF00..<0x1000).contains(offset) { return configWord(UInt32(offset - 0xF00)) }
         switch offset {
-        case 0x184: return 0 // No dirty pixel cache: accepted drawing writes VRAM synchronously.
+        case 0x184, 0x1748: return 0 // No dirty pixel cache: accepted drawing writes VRAM synchronously.
         case 0x260, 0x264, 0x268:
             return reg(offset) | (cursorLocked ? 0x8000_0000 : 0)
         case 0x26C, 0x270: return reg(offset)
@@ -925,7 +925,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
                 pm4Packet.removeAll(keepingCapacity: true); pm4Length = 0
             }
             put(base, word)
-        case 0x184:
+        case 0x184, 0x1748:
             // Flush requests complete immediately; do not drain an unfinished PM4 packet.
             // Other controls, including writes setting BUSY, are outside this subset.
             guard word & ~0xFF == 0 else { throw unsupported(base) }

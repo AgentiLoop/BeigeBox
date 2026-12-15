@@ -3,6 +3,7 @@ extension Machine {
     public func diagnostics() -> String {
         var lines: [String] = []
         if let card = radeon7000, card.survey {
+            lines.append("DIAG Radeon DDC: " + card.ddcReport)
             lines.append("DIAG Radeon survey:\n" + card.surveyReport)
         }
         let h = heathrow, m = h.mesh

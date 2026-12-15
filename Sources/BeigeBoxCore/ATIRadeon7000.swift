@@ -25,7 +25,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     public private(set) var registerBase: UInt32 = 0
     public private(set) var ioBase: UInt32 = 0
     public private(set) var command: UInt16 = 0
-    public private(set) var drawCount: UInt64 = 0
+    public internal(set) var drawCount: UInt64 = 0
     private var config = [UInt8](repeating: 0, count: 256)
     private var registers = [UInt32](repeating: 0, count: 0x4000)
     private var pll = [UInt32](repeating: 0, count: 64)
@@ -50,6 +50,9 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     /// CP micro-engine RAM (CP_ME_RAM_ADDR/DATAH/DATAL): stored only, never executed.
     private var microcode = [UInt32](repeating: 0, count: 512)
     var parser = CommandParser()
+    var host: HostBlit?
+    /// 2D rectangles drawn (fills, copies and host blits started).
+    public internal(set) var rectangles: UInt64 = 0
     /// The attached display, answering DDC on GPIO_VGA_DDC (the VGA connector). The DVI
     /// DDC and MONID pins have nothing attached: their lines float high.
     private var monitor = DDCMonitor(edid: ATIRage.displayEDID)
@@ -58,10 +61,19 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         set { monitor = DDCMonitor(edid: newValue) }
     }
     private var ddcLines = (clock: true, data: true)
+    /// Nothing attached: these only count the driver's probes (empty EEPROM never ACKs).
+    private var emptyPorts = [DDCMonitor(edid: []), DDCMonitor(edid: [])]
+    public var ddcReport: String {
+        String(format: "VGA starts %d acks %d bytes %d; DVI starts %d; MONID starts %d",
+               monitor.starts, monitor.acknowledged, monitor.bytesSent, emptyPorts[0].starts, emptyPorts[1].starts)
+    }
     /// Indirect buffers executed (CP_IB_BUFSZ writes).
     public internal(set) var indirectBuffers: UInt64 = 0
     /// Reads a big-endian word of guest physical memory, for CP and GART fetches.
     public var systemMemory: ((UInt32) throws -> UInt32)?
+    /// Called for every register write (offset, register-order value) when set; for
+    /// bring-up traces (BEIGEBOX_RADEON_TRACE).
+    public var writeTrace: ((Int, UInt32) -> Void)?
 
     public init() {
         vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: 16384)
@@ -81,7 +93,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         palette = [UInt8](repeating: 0, count: 768)
         paletteIndex = 0; paletteComponent = 0; drawCount = 0
         microcode = [UInt32](repeating: 0, count: 512)
-        parser = CommandParser(); indirectBuffers = 0
+        parser = CommandParser(); indirectBuffers = 0; host = nil; rectangles = 0
         monitor = DDCMonitor(edid: monitor.edid); ddcLines = (true, true)
         put(0xF8, UInt32(Self.vramSize))
     }
@@ -198,7 +210,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     func reg(_ offset: Int) -> UInt32 { registers[offset / 4] }
     func put(_ offset: Int, _ value: UInt32) { registers[offset / 4] = value }
 
-    private func unsupported(_ offset: Int, width: Int, value: UInt32, write: Bool) -> EmulationError {
+    func unsupported(_ offset: Int, width: Int, value: UInt32, write: Bool) -> EmulationError {
         .configuration(String(format: "Radeon 7000: unsupported register %@ offset=0x%04X width=%d value=0x%08X; outside the implemented stage-1 subset (scanout, palette, PLL, cursor).",
                               write ? "write" : "read", offset, width, value))
     }
@@ -238,11 +250,18 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     /// 0x1590, 0x16C0, 0x1700, 0x1704. Zero is the disabled/default state and is
     /// accepted; any other value configures engine behaviour that is not modelled and
     /// stops. Reads return the stored zero.
-    private static let zeroOnly: Set<Int> = [0x1590, 0x16C0, 0x1700, 0x1704, 0x19D8,
+    private static let zeroOnly: Set<Int> = [0x1700, 0x1704, 0x19D8,
                                              0x1C38, 0x1C3C, 0x1C48, 0x1C4C, 0x2084, 0x26F0]
 
     private func registerWord(_ offset: Int) throws -> UInt32 {
-        if Self.latched.contains(offset) || Self.zeroOnly.contains(offset) { return reg(offset) }
+        // DAC_CNTL: with DAC_CMP_EN (bit 3) set the primary DAC's load comparator reports
+        // in DAC_CMP_OUTPUT (bit 7); a monitor is attached to the VGA connector, so it
+        // reports a load. Tiger's RV100 NDRV powers the DAC down and leaves the CRTC
+        // disabled when it reads no load.
+        if offset == 0x58 { return reg(0x58) & ~0x80 | (reg(0x58) & 0x8 != 0 ? 0x80 : 0) }
+        if Self.latched.contains(offset) || Self.zeroOnly.contains(offset) || Self.engineRegisters.contains(offset) { return reg(offset) }
+        if let alias = engineAlias(offset) { return alias }
+        if (0x17C0...0x17E0).contains(offset) { return 0 }
         if (0xF00..<0x1000).contains(offset) { return configWord(UInt32(offset - 0xF00)) }
         switch offset {
         case 0x00: return reg(0)                                  // MM_INDEX
@@ -256,7 +275,9 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x714: return reg(0x714)                             // CP_RB_WPTR
         // GPIO_VGA_DDC / GPIO_DVI_DDC / GPIO_MONID (Linux radeon_reg.h): A_0/A_1 output
         // values (bits 0, 1), EN_0/EN_1 drive enables (16, 17), Y_0/Y_1 line levels (8, 9).
-        case 0x60: return reg(0x60) | (ddcLines.clock ? 0x100 : 0) | (ddcLines.data ? 0x200 : 0)
+        // Pin 0 is data and pin 1 clock (radeon_combios.c i2c masks).
+        // Clock is pin 1 and data pin 0, as Linux radeon_combios.c sets up DDC_VGA.
+        case 0x60: return reg(0x60) | (ddcLines.clock ? 0x200 : 0) | (ddcLines.data ? 0x100 : 0)
         case 0x64, 0x68:
             let low = { (n: Int) in self.reg(offset) >> (16 + n) & 1 != 0 && self.reg(offset) >> n & 1 == 0 }
             return reg(offset) | (low(0) ? 0 : 0x100) | (low(1) ? 0 : 0x200)
@@ -301,6 +322,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     }
 
     func writeRegister(_ offset: Int, width: Int, value: UInt32) throws {
+        if let writeTrace, !(0x60...0x6B).contains(offset) { writeTrace(offset, width == 4 ? value.byteSwapped : value) }
         let base = offset & ~3
         if base == 0x04 {
             let index = Int(reg(0) & 0x7FFF_FFFC)
@@ -364,10 +386,14 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             try runIndirectBuffer(base: reg(0x738), dwords: Int(word & 0x7F_FFFF))
         case 0x60, 0x64, 0x68:
             put(base, word & 0x0003_0003)
+            if base != 0x60 {
+                let w = reg(base), i = base == 0x64 ? 0 : 1
+                _ = emptyPorts[i].update(clockLow: w & 0x2_0000 != 0 && w & 2 == 0, dataLow: w & 0x1_0000 != 0 && w & 1 == 0)
+            }
             if base == 0x60 {
                 let w = reg(0x60)
-                ddcLines = monitor.update(clockLow: w & 0x1_0000 != 0 && w & 1 == 0,
-                                          dataLow: w & 0x2_0000 != 0 && w & 2 == 0)
+                ddcLines = monitor.update(clockLow: w & 0x2_0000 != 0 && w & 2 == 0,
+                                          dataLow: w & 0x1_0000 != 0 && w & 1 == 0)
             }
         case 0x7D4: put(base, word & 0xFF); put(0x7D8, word & 0xFF)
         case 0x7D8: put(base, word & 0xFF)
@@ -385,6 +411,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             guard word == 0 else { throw unsupported(offset, width: width, value: value, write: true) }
             put(base, 0)
         default:
+            if try engineWrite(base, word) { return }
             if survey && !Self.latched.contains(base) { note("W", base, word); put(base, word); return }
             guard Self.latched.contains(base) else { throw unsupported(offset, width: width, value: value, write: true) }
             put(base, word)

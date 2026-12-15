@@ -414,6 +414,13 @@ struct BeigeBoxCommand {
             card.survey = true
             print("Radeon 7000 SURVEY: unmodelled registers latched, CP work NOT executed")
         }
+        if let path = ProcessInfo.processInfo.environment["BEIGEBOX_RADEON_TRACE"], let card = machine.radeon7000,
+           let file = FileHandle(forWritingAtPath: path) ?? (FileManager.default.createFile(atPath: path, contents: nil) ? FileHandle(forWritingAtPath: path) : nil) {
+            let cpu = machine.cpu
+            card.writeTrace = { offset, value in
+                file.write(Data(String(format: "%llu %04X %08X pc %08X lr %08X\n", cpu.retired, offset, value, cpu.pc, cpu.lr).utf8))
+            }
+        }
         // BEIGEBOX_SENSE=<hex>: Apple monitor sense code of the attached display (see
         // ATIRage.monitorSense), which decides the resolutions the guest offers; e.g. 717.
         if let sense = UInt16(ProcessInfo.processInfo.environment["BEIGEBOX_SENSE"] ?? "", radix: 16) {

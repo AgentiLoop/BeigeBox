@@ -14,6 +14,8 @@ struct DDCMonitor {
     private var isAddress = true, readMode = false, pointerSet = false, masterAck = false
     private var shift: UInt8 = 0, bitCount = 0
     private var pointer = 0
+    /// Diagnostics: START conditions seen, addresses acknowledged, bytes sent.
+    private(set) var starts = 0, acknowledged = 0, bytesSent = 0
 
     init(edid: [UInt8]) { self.edid = edid }
 
@@ -21,7 +23,7 @@ struct DDCMonitor {
         let clock = !clockLow
         var data = !dataLow && !slaveLow
         if clock && lastClock && data != lastData {
-            if !data { phase = .receive; isAddress = true; bitCount = 0; slaveLow = false }   // START
+            if !data { phase = .receive; isAddress = true; bitCount = 0; slaveLow = false; starts += 1 }   // START
             else { phase = .idle; slaveLow = false }                                          // STOP
         } else if clock && !lastClock {
             if phase == .receive { shift = shift << 1 | (data ? 1 : 0); bitCount += 1 }
@@ -40,7 +42,8 @@ struct DDCMonitor {
         case .receive:
             guard bitCount == 8 else { return }
             if isAddress {
-                guard shift >> 1 == 0x50 else { phase = .idle; return }
+                guard shift >> 1 == 0x50, !edid.isEmpty else { phase = .idle; return }
+                acknowledged += 1
                 readMode = shift & 1 != 0
                 pointerSet = false
             } else if !pointerSet {
@@ -61,6 +64,7 @@ struct DDCMonitor {
 
     private mutating func startByte() {
         outByte = pointer < edid.count ? edid[pointer] : 0xFF
+        bytesSent += 1
         pointer = (pointer + 1) & 0xFF
         phase = .send; bitCount = 0
         driveBit()

@@ -133,11 +133,92 @@ final class Radeon7000Tests: XCTestCase {
         }
     }
 
+    func testPrimaryDACReportsAttachedMonitorLoad() throws {
+        let (machine, _) = try mapped()
+        try write(machine, 0x58, 0xFF00_410A)
+        XCTAssertEqual(try read(machine, 0x58) & 0x80, 0x80)
+        try write(machine, 0x58, 0xFF00_4102)
+        XCTAssertEqual(try read(machine, 0x58) & 0x80, 0)
+    }
+
     func testEngineSetupAcceptsOnlyZero() throws {
         let (machine, _) = try mapped()
         try write(machine, 0x1C3C, 0)
         XCTAssertEqual(try read(machine, 0x1C3C), 0)
         XCTAssertThrowsError(try write(machine, 0x1C3C, 1))
+    }
+}
+
+
+final class Radeon2DTests: XCTestCase {
+    private let registers: UInt32 = 0x9800_0000
+    private func card() throws -> (Machine, ATIRadeon7000) {
+        let machine = try Machine(rom: [UInt8](repeating: 0, count: MemoryBus.romSize), ramSize: 1 << 20)
+        try machine.attachRadeon7000()
+        for (o, v) in [(UInt32(0x10), UInt32(0x9000_0000)), (0x18, registers), (4, 2)] {
+            let a = UInt32(0x8000_0000) | UInt32(Machine.radeon7000Slot << 11) | o
+            try machine.bus.write(Grackle.base, value: a.byteSwapped)
+            try machine.bus.write(Grackle.base + 0x20_0000, value: v.byteSwapped)
+        }
+        let c = try XCTUnwrap(machine.radeon7000)
+        try w(machine, 0x16E8, 0x1FFF_1FFF)
+        try w(machine, 0x142C, 16 << 22 | 0)         // dst pitch 1024 bytes, offset 0
+        try w(machine, 0x1428, 16 << 22 | 0)
+        return (machine, c)
+    }
+    private func w(_ m: Machine, _ o: UInt32, _ v: UInt32) throws { try m.bus.write(registers + o, value: v.byteSwapped) }
+    private func px(_ c: ATIRadeon7000, _ x: Int, _ y: Int) -> UInt32 {
+        let a = y * 1024 + x * 4
+        return (0..<4).reduce(0) { $0 | UInt32(c.vram[a + $1]) << (8 * $1) }
+    }
+
+    func testSolidFillWithClipAndWriteMask() throws {
+        let (m, c) = try card()
+        try w(m, 0x146C, 0x52F0_36DB | 0x0000_0008 & ~0x4000_0000) // solid brush, PATCOPY, 32bpp, dst clip
+        try w(m, 0x147C, 0x00AB_CDEF)
+        try w(m, 0x16CC, 0x00FF_FFFF)
+        try w(m, 0x16EC, 0 << 16 | 2)                // clip x >= 2
+        try w(m, 0x16F0, 100 << 16 | 100)
+        try w(m, 0x1594, 0 << 16 | 0)
+        try w(m, 0x1598, 4 << 16 | 2)                // 4x2
+        XCTAssertEqual(px(c, 1, 0), 0)
+        XCTAssertEqual(px(c, 2, 0), 0x00AB_CDEF)
+        XCTAssertEqual(px(c, 3, 1), 0x00AB_CDEF)
+        XCTAssertEqual(px(c, 4, 1), 0)
+        XCTAssertEqual(c.rectangles, 1)
+    }
+
+    func testOverlappingScreenCopyActsAsIfSourceReadFirst() throws {
+        let (m, c) = try card()
+        for x in 0..<4 { for i in 0..<4 { c.vram[x * 4 + i] = UInt8(x + 1) } }
+        try w(m, 0x146C, 0x52CC_36F3)                // memory source, SRCCOPY, no clip
+        try w(m, 0x1590, 0 << 16 | 0)                // src x,y
+        try w(m, 0x1594, 1 << 16 | 0)                // dst x=1
+        try w(m, 0x1598, 3 << 16 | 1)
+        XCTAssertEqual((0..<4).map { px(c, $0, 0) & 0xFF }, [1, 1, 2, 3])
+    }
+
+    func testMonoHostDataExpansion() throws {
+        let (m, c) = try card()
+        // Host source (3), mono FG/BG (0), SRCCOPY, no brush, LSB-first bytes.
+        try w(m, 0x146C, 0x43CC_06F3 | 0x4000)
+        try w(m, 0x15D8, 0x1111_1111); try w(m, 0x15DC, 0x2222_2222)
+        try w(m, 0x1594, 0); try w(m, 0x1598, 3 << 16 | 1)
+        try w(m, 0x17E0, 0x0000_0005)                // bits 0 and 2 on
+        XCTAssertEqual((0..<3).map { px(c, $0, 0) }, [0x1111_1111, 0x2222_2222, 0x1111_1111])
+    }
+
+    func testTiledSurfaceStops() throws {
+        let (m, _) = try card()
+        try w(m, 0x142C, 0x4000_0000 | 16 << 22)
+        try w(m, 0x146C, 0x52F0_36D3)
+        XCTAssertThrowsError(try w(m, 0x1598, 1 << 16 | 1))
+    }
+
+    func testRop3Formula() {
+        XCTAssertEqual(ATIRadeon7000.rop3(0xCC, 0, 0x1234, 0xFFFF), 0x1234)
+        XCTAssertEqual(ATIRadeon7000.rop3(0x66, 0, 0x0F0F, 0x00FF), 0x0FF0)
+        XCTAssertEqual(ATIRadeon7000.rop3(0xF0, 0xABCD, 0, 0), 0xABCD)
     }
 }
 

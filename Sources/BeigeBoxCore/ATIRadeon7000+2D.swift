@@ -1,0 +1,220 @@
+import Foundation
+
+/// RV100 2D engine, synchronous: rectangles with ROP3, solid / 8x8 mono brushes,
+/// screen-to-screen copies and host-data blits (color and mono expansion), write mask
+/// and scissors. Register names and fields: Linux drivers/gpu/drm/radeon/radeon_reg.h
+/// (DP_GUI_MASTER_CNTL bits 0–31, pitch/offset words: pitch/64 in bits 29:22,
+/// offset/1024 in 21:0, macro/micro tiling in 31:30).
+/// Anything outside this subset stops with its register values.
+extension ATIRadeon7000 {
+    struct HostBlit {
+        var x = 0, y = 0, width = 0, height = 0
+        var column = 0, row = 0
+        var bits: [UInt32] = []      // mono: queued dwords for the current row
+    }
+
+    static let engineRegisters: Set<Int> = Set<Int>([
+        0x140C, 0x1410, 0x1414, 0x1418, 0x141C, 0x1420, 0x1428, 0x142C,
+        0x146C, 0x1474, 0x1478, 0x147C, 0x15C0, 0x15C4, 0x15CC, 0x15D0, 0x15D4, 0x15D8, 0x15DC,
+        0x16C0, 0x16C4, 0x16C8, 0x16CC, 0x16E0, 0x16E4, 0x16E8, 0x16EC, 0x16F0,
+        0x1C40, 0x1C48,
+    ]).union(Set(stride(from: 0x1480, through: 0x14FC, by: 4)))
+
+    /// Registers that alias packed coordinate pairs (read and write).
+    func engineAlias(_ offset: Int) -> UInt32? {
+        switch offset {
+        case 0x1434: return reg(0x1418) << 16 | reg(0x1414)      // SRC_Y_X
+        case 0x1438: return reg(0x1420) << 16 | reg(0x141C)      // DST_Y_X
+        case 0x1590: return reg(0x1414) << 16 | reg(0x1418)      // SRC_X_Y
+        case 0x1594: return reg(0x141C) << 16 | reg(0x1420)      // DST_X_Y
+        case 0x143C: return reg(0x1410) << 16 | reg(0x140C)      // DST_HEIGHT_WIDTH
+        case 0x1598: return reg(0x140C) << 16 | reg(0x1410)      // DST_WIDTH_HEIGHT
+        case 0x342C, 0x325C: return 0                            // DSTCACHE_CTLSTAT: never busy
+        default: return nil
+        }
+    }
+
+    /// Returns true when the write was an engine register.
+    func engineWrite(_ offset: Int, _ word: UInt32) throws -> Bool {
+        func split(_ hi: Int, _ lo: Int) { put(hi, word >> 16 & 0x3FFF); put(lo, word & 0x3FFF) }
+        switch offset {
+        case 0x1434: split(0x1418, 0x1414)
+        case 0x1438: split(0x1420, 0x141C)
+        case 0x1590: split(0x1414, 0x1418)
+        case 0x1594: split(0x141C, 0x1420)
+        case 0x143C: split(0x1410, 0x140C); try drawRectangle()
+        case 0x1598: split(0x140C, 0x1410); try drawRectangle()
+        case 0x342C, 0x325C:
+            // Flush/free requests: drawing writes VRAM synchronously, nothing is cached.
+            guard word & ~0xF == 0 else { throw unsupported(offset, width: 4, value: word.byteSwapped, write: true) }
+        case 0x17C0...0x17E0 where offset & 3 == 0:
+            try hostData(word)
+        default:
+            guard Self.engineRegisters.contains(offset) else { return false }
+            put(offset, word)
+        }
+        return true
+    }
+
+    private var master: UInt32 { reg(0x146C) }
+
+    private func bytesPerPixel(_ datatype: UInt32) throws -> Int {
+        switch datatype {
+        case 2, 7, 8, 9: return 1
+        case 3, 4, 15: return 2
+        case 6: return 4
+        default: throw engineFault("destination datatype \(datatype)")
+        }
+    }
+
+    /// (offset, pitch) from a pitch/offset word; tiled surfaces are not modelled.
+    private func surface(_ word: UInt32) throws -> (Int, Int) {
+        guard word >> 30 == 0 else { throw engineFault(String(format: "tiled surface 0x%08X", word)) }
+        return (Int(word & 0x3F_FFFF) << 10, Int(word >> 22 & 0xFF) * 64)
+    }
+
+    private func engineFault(_ what: String) -> EmulationError {
+        .configuration(String(format: "Radeon 7000 2D: unsupported %@ (GUI_MASTER_CNTL 0x%08X, DST %d,%d %dx%d)",
+                              what, master, reg(0x141C), reg(0x1420), reg(0x140C), reg(0x1410)))
+    }
+
+    private func readPixel(_ address: Int, _ bpp: Int) -> UInt32 {
+        guard address >= 0, address + bpp <= Self.vramSize else { return 0 }
+        var v: UInt32 = 0
+        for i in 0..<bpp { v |= UInt32(vram[address + i]) << (8 * i) }
+        return v
+    }
+
+    private func writePixel(_ address: Int, _ bpp: Int, _ value: UInt32) {
+        guard address >= 0, address + bpp <= Self.vramSize else { return }
+        for i in 0..<bpp { vram[address + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+
+    /// Bitwise ROP3: bit (P<<2 | S<<1 | D) of `rop` gives the result.
+    static func rop3(_ rop: UInt32, _ p: UInt32, _ s: UInt32, _ d: UInt32) -> UInt32 {
+        var r: UInt32 = 0
+        for i in 0..<8 where rop >> i & 1 != 0 {
+            r |= (i & 4 != 0 ? p : ~p) & (i & 2 != 0 ? s : ~s) & (i & 1 != 0 ? d : ~d)
+        }
+        return r
+    }
+
+    private struct Setup {
+        var dst = 0, pitch = 0, bpp = 0, rop: UInt32 = 0
+        var clip = (left: 0, top: 0, right: 0, bottom: 0)
+        var mask: UInt32 = 0xFFFF_FFFF
+        var needsS = false, needsP = false
+    }
+
+    private func setup() throws -> Setup {
+        let m = master
+        var s = Setup()
+        (s.dst, s.pitch) = try surface(m & 2 != 0 ? reg(0x142C) : reg(0x16E0))
+        s.bpp = try bytesPerPixel(m >> 8 & 0xF)
+        s.rop = m >> 16 & 0xFF
+        s.needsS = (s.rop >> 2 ^ s.rop) & 0x33 != 0
+        s.needsP = (s.rop >> 4 ^ s.rop) & 0x0F != 0
+        let def = reg(0x16E8)
+        s.clip = (0, 0, Int(def & 0x3FFF) + 1, Int(def >> 16 & 0x3FFF) + 1)
+        if m & 8 != 0 {
+            let tl = reg(0x16EC), br = reg(0x16F0)
+            s.clip = (max(s.clip.left, Int(tl & 0x3FFF)), max(s.clip.top, Int(tl >> 16 & 0x3FFF)),
+                      min(s.clip.right, Int(br & 0x3FFF)), min(s.clip.bottom, Int(br >> 16 & 0x3FFF)))
+        }
+        if m & 0x4000_0000 == 0 { s.mask = reg(0x16CC) }
+        if m & 0x1000_0000 == 0, reg(0x15C0) & 7 != 0 { throw engineFault("colour compare") }
+        if m & 0x0800_0000 != 0 { throw engineFault("3D function") }
+        return s
+    }
+
+    private func brush(_ s: Setup, x: Int, y: Int) throws -> UInt32 {
+        guard s.needsP else { return 0 }
+        switch master >> 4 & 0xF {
+        case 13: return reg(0x147C)                                 // solid
+        case 0:                                                     // 8x8 mono FG/BG
+            let row = reg(0x1480 + ((y & 7) >> 2) * 4) >> ((y & 3) * 8)
+            return row >> (x & 7) & 1 != 0 ? reg(0x147C) : reg(0x1478)
+        default: throw engineFault("brush type \(master >> 4 & 0xF)")
+        }
+    }
+
+    private func store(_ s: Setup, x: Int, y: Int, p: UInt32, src: UInt32) {
+        guard x >= s.clip.left, x < s.clip.right, y >= s.clip.top, y < s.clip.bottom else { return }
+        let address = s.dst + y * s.pitch + x * s.bpp
+        let d = readPixel(address, s.bpp)
+        let r = Self.rop3(s.rop, p, src, d)
+        writePixel(address, s.bpp, (r & s.mask) | (d & ~s.mask))
+    }
+
+    func drawRectangle() throws {
+        let m = master
+        if m >> 4 & 0xF == 1 { throw engineFault("8x8 mono brush with transparency") }
+        let s = try setup()
+        let x0 = Int(reg(0x141C)), y0 = Int(reg(0x1420)), w = Int(reg(0x140C)), h = Int(reg(0x1410))
+        drawCount &+= 1; rectangles &+= 1
+        if s.needsS && m >> 24 & 7 == 3 {
+            host = HostBlit(x: x0, y: y0, width: w, height: h)
+            if w == 0 || h == 0 { host = nil }
+            return
+        }
+        guard w > 0, h > 0 else { return }
+        if s.needsS {
+            guard m >> 24 & 7 == 2 else { throw engineFault("source \(m >> 24 & 7)") }
+            guard m >> 12 & 3 == 3 else { throw engineFault("mono memory source") }
+            let (src, pitch) = try surface(m & 1 != 0 ? reg(0x1428) : reg(0x16E0))
+            let sx = Int(reg(0x1414)), sy = Int(reg(0x1418))
+            // Read the whole source first, so overlapping copies in either direction
+            // give the result DP_CNTL's direction bits exist to guarantee.
+            var source = [UInt32](repeating: 0, count: w * h)
+            for row in 0..<h {
+                for col in 0..<w { source[row * w + col] = readPixel(src + (sy + row) * pitch + (sx + col) * s.bpp, s.bpp) }
+            }
+            for row in 0..<h {
+                for col in 0..<w {
+                    store(s, x: x0 + col, y: y0 + row, p: try brush(s, x: x0 + col, y: y0 + row), src: source[row * w + col])
+                }
+            }
+        } else {
+            for row in 0..<h {
+                for col in 0..<w {
+                    store(s, x: x0 + col, y: y0 + row, p: try brush(s, x: x0 + col, y: y0 + row), src: 0)
+                }
+            }
+        }
+    }
+
+    /// HOST_DATA0–7 and HOST_DATA_LAST (0x17C0–0x17E0): source pixels for the pending
+    /// host blit, rows padded to whole dwords.
+    func hostData(_ word: UInt32) throws {
+        guard var h = host else { throw engineFault(String(format: "host data 0x%08X with no host blit", word)) }
+        let s = try setup()
+        let mono = master >> 12 & 3 != 3
+        if mono {
+            let transparent = master >> 12 & 3 == 1
+            let lsbFirst = master & 0x4000 != 0
+            for bit in 0..<32 {
+                guard h.row < h.height else { break }
+                let byte = (word >> ((bit / 8) * 8)) & 0xFF
+                let on = lsbFirst ? byte >> (bit % 8) & 1 != 0 : byte >> (7 - bit % 8) & 1 != 0
+                if h.column < h.width, on || !transparent {
+                    store(s, x: h.x + h.column, y: h.y + h.row, p: try brush(s, x: h.x + h.column, y: h.y + h.row),
+                          src: on ? reg(0x15D8) : reg(0x15DC))
+                }
+                h.column += 1
+                if h.column >= (h.width + 31) / 32 * 32 { h.column = 0; h.row += 1 }
+            }
+        } else {
+            let perWord = 4 / s.bpp
+            for i in 0..<perWord {
+                guard h.row < h.height else { break }
+                let value = s.bpp == 4 ? word : word >> (i * s.bpp * 8) & (s.bpp == 2 ? 0xFFFF : 0xFF)
+                if h.column < h.width {
+                    store(s, x: h.x + h.column, y: h.y + h.row, p: try brush(s, x: h.x + h.column, y: h.y + h.row), src: value)
+                }
+                h.column += 1
+                if h.column >= (h.width + perWord - 1) / perWord * perWord { h.column = 0; h.row += 1 }
+            }
+        }
+        host = h.row >= h.height ? nil : h
+    }
+}

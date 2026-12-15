@@ -98,6 +98,39 @@ Logs: `/tmp/rage128-indirect-tests.log` and
 linked-library deployment-target warnings. The full suite was not rerun;
 earlier recorded failures remain unresolved. Tiger compatibility is unverified.
 
+### CRTC framebuffer-offset locking
+
+CRTC_OFFSET (0x0224) and CRTC_OFFSET_CNTL (0x0228) expose a shared
+modeled lock at bit 31 and read-only pending status at bit 30. Offset data
+is masked to 0x01FFFFF8. Locked offset writes update register readback while
+scanout retains its previously published address. Writing either register with
+the lock clear publishes the offset synchronously and clears pending status.
+A control-only lock does not itself mark an offset pending. Partial writes
+preserve untouched lanes; software cannot directly set or clear pending status.
+
+The active address is used for scanout bounds checks. Locking alone no longer
+suppresses display-state publication; nonzero lower OFFSET_CNTL controls still
+do. MMIO, its mirror and indirect I/O share the latch. GUI reset retains it;
+full device reset and firmware mode setup clear it. Offset programming does not
+write VRAM or increment drawCount.
+
+Reference check: the retrieved NetBSD xsrc copy of X.Org `r128_reg.h`, lines
+343–344 (one-based), confirms the two register addresses. It does not establish
+the lock/pending semantics. The ATI register guide was not verified for this
+increment. Shared bits, read-only pending behavior, masks, reset retention
+and immediate publication are therefore documented as unverified model policies,
+not hardware guarantees. There is no horizontal/vertical blank clock, timed
+page flip, or Tiger native-driver validation.
+
+Six `Rage128OffsetTests` passed on December 14, 2026 at 19:39:21. They cover
+both unlock aliases, read-only status, partial writes, mirrors, indirect I/O,
+active bounds, unsupported controls, rejected transactions, PCI decoding,
+reset and firmware setup, and VRAM/drawCount preservation. Graphics regression
+passed 174 tests, with 2 skipped and zero failures at 19:39:54. Logs:
+`/tmp/rage128-offset-tests.log` and `/tmp/rage128-offset-graphics.log`.
+The implementation build passed with linked-library deployment-target warnings.
+The full suite was not rerun; its earlier recorded failures remain unresolved.
+
 ### 2D rectangle engine
 
 Register-driven solid fills, 8x8 monochrome pattern fills and VRAM-to-VRAM
@@ -430,7 +463,7 @@ Nonzero 3D window offsets are rejected.
 Context aliases and hardware rounding/coverage remain unverified; linear depth
 is not a substitute for native-driver tiled depth.
 
-Offset locking and nonzero OFFSET_CNTL prevent display-state publication.
+Nonzero lower OFFSET_CNTL controls prevent display-state publication; offset locking alone does not.
 Register-aperture endian switching remains unsupported.
 Unsupported accesses must not become fake command completion merely to let a
 driver run.

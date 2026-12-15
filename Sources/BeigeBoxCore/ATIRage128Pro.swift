@@ -767,7 +767,16 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private func readRegister(_ offset: Int, width: Int, indirect: Bool = false) throws -> UInt32 {
         let base = offset & ~3
         if base == 4 {
-            guard !indirect, registers[0] & 0x8000_0000 == 0 else { throw unsupported(offset) }
+            guard !indirect else { throw unsupported(offset) }
+            if registers[0] & 0x8000_0000 != 0 {
+                let address = (registers[0] & 0x07FF_FFFC) + UInt32(offset & 3)
+                try validate(address, width: width, limit: UInt32(Self.vramSize), write: false)
+                var value: UInt32 = 0
+                for lane in 0..<width {
+                    value = value << 8 | UInt32(vram[try pixelAddress(address + UInt32(lane))])
+                }
+                return value
+            }
             return try readRegister(Int(registers[0] & 0x1FFC) + (offset & 3), width: width, indirect: true)
         }
         if base == 0xB4 {
@@ -817,7 +826,18 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         }
         if base == 0x1740 || base == 0x07B8 { throw unsupported(base) }
         if base == 4 {
-            guard !indirect, registers[0] & 0x8000_0000 == 0 else { throw unsupported(offset) }
+            guard !indirect else { throw unsupported(offset) }
+            if registers[0] & 0x8000_0000 != 0 {
+                let address = (registers[0] & 0x07FF_FFFC) + UInt32(offset & 3)
+                try validate(address, width: width, limit: UInt32(Self.vramSize), write: true)
+                // Linear aperture 0 interpretation; reject out-of-allocation addresses, never wrap.
+                let addresses = try (0..<width).map { try pixelAddress(address + UInt32($0)) }
+                for (lane, destination) in addresses.enumerated() {
+                    vram[destination] = UInt8(truncatingIfNeeded: value >> ((width - 1 - lane) * 8))
+                }
+                drawCount &+= 1
+                return
+            }
             try writeRegister(Int(registers[0] & 0x1FFC) + (offset & 3), width: width, value: value, indirect: true)
             return
         }

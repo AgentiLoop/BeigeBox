@@ -24,6 +24,22 @@ media transformations from the installer investigation.
    The user confirmed the first partition is accepted. Installation completion and
    hard-disk boot remain unverified.
 
+3. **panther-direct-boot.json** — Mac OS X 10.3 retail Disk 1 (`Apple Mac OS X 10.3.0 - Disk 1.iso`,
+   679,043,072 bytes) for the Beige G3, one stage, result 679,452,672 bytes
+   (`1b5afb38…e0f3`). Byte-checked hunks: partition map count 10 → 11 and a new entry 11
+   (`Tiger BootX`, Apple_Rhapsody_Loader, block 1,326,256, 800 blocks); the
+   `System/Library/Extensions` folder date set to `Extensions.mkext`'s minus one second, so
+   BootX loads the mkext (otherwise the kernel panics "Unable to find driver for this
+   platform: AAPL,Gossamer"); `Essentials.pkg` InstallationCheck → `exit 0` (machine
+   check); `Installation.framework` `checkDiskBootable:andCanBeBootable:` returns bootable.
+   The payload (`panther-direct-boot.payload.zlib`) is the same BootX 74.1 loader as the
+   Tiger preparation, appended after the original image. Disks 2 and 3 are used unpatched.
+   The manifest's `launch` options are what it boots with: `--direct-boot flat`,
+   `--boot-args '/boot-disk:9,\mach_kernel -v rd=disk1s0s9'` (`rd=` keeps the root on the CD
+   once the target disk has an HFS volume), 512 MB, 4.5×, JIT, direct graphics.
+   Verified: Python and Swift applicators rebuild the exact image; installer GUI reaches
+   Select Destination. Installation completion and hard-disk boot unverified.
+
 The manifests contain exact source/result sizes and SHA-256 hashes. They are not
 compatible with arbitrary Tiger discs, other OS releases, or an already patched image.
 
@@ -72,7 +88,11 @@ instruction bytes, and final output hash; existing destinations (including symli
 in-place changes are refused. Handled failures remove the incomplete output.
 
 After successful verification, choose Done, Show in Finder, or explicitly Insert CD/DVD.
-Nothing is attached automatically. Quit/termination during application can leave an
+Nothing is attached automatically. A manifest with `launch` options (Panther) offers
+**Use for Next Start** instead: it sets the image as the CD and applies those options
+(direct boot, boot arguments, memory, speed, JIT, graphics); click Start to boot it. Its
+first dialog also has **Use Patched Image…** to pick an image made earlier, which is
+accepted only if its size and SHA-256 match the manifest's result. Quit/termination during application can leave an
 incomplete output; do not use it. Restart with a new output filename.
 
 The packaged app includes its catalog in Contents/Resources/patches. Development builds

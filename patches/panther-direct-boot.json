@@ -1,0 +1,117 @@
+{
+  "id": "panther-direct-boot",
+  "title": "Panther 10.3 Disk 1 direct-boot installer",
+  "description": "Mac OS X 10.3 retail Disk 1 for the Beige G3: appends the Tiger BootX loader as an Apple_Rhapsody_Loader partition, makes BootX load Extensions.mkext, skips the Installer machine check and its 'cannot start up using this volume' check. Disks 2 and 3 are used unpatched.",
+  "source": {
+    "size": 679043072,
+    "sha256": "5383331ad0850f03859be5a79101d6ebc1e9fe4d7379328c46362d5620aa45cb"
+  },
+  "result": {
+    "size": 679452672,
+    "sha256": "1b5afb380cd0b0f73d2aa840065c7bd8955296ffa6fc94db578882b56dc8e0f3"
+  },
+  "copy_source_to_offset": 0,
+  "payload": "panther-direct-boot.payload.zlib",
+  "payload_sha256": "d4d1c133ef8dc866dcbcfc04c1e071282a66c767bb742488338dd51f2400c2ab",
+  "hunks": [
+    {
+      "offset": 516,
+      "before_hex": "0000000a",
+      "after_hex": "0000000b",
+      "note": "partition map entry 1: map count 10 -> 11"
+    },
+    {
+      "offset": 1028,
+      "before_hex": "0000000a",
+      "after_hex": "0000000b",
+      "note": "partition map entry 2: map count 10 -> 11"
+    },
+    {
+      "offset": 1540,
+      "before_hex": "0000000a",
+      "after_hex": "0000000b",
+      "note": "partition map entry 3: map count 10 -> 11"
+    },
+    {
+      "offset": 2052,
+      "before_hex": "0000000a",
+      "after_hex": "0000000b",
+      "note": "partition map entry 4: map count 10 -> 11"
+    },
+    {
+      "offset": 2564,
+      "before_hex": "0000000a",
+      "after_hex": "0000000b",
+      "note": "partition map entry 5: map count 10 -> 11"
+    },
+    {
+      "offset": 3076,
+      "before_hex": "0000000a",
+      "after_hex": "0000000b",
+      "note": "partition map entry 6: map count 10 -> 11"
+    },
+    {
+      "offset": 3588,
+      "before_hex": "0000000a",
+      "after_hex": "0000000b",
+      "note": "partition map entry 7: map count 10 -> 11"
+    },
+    {
+      "offset": 4100,
+      "before_hex": "0000000a",
+      "after_hex": "0000000b",
+      "note": "partition map entry 8: map count 10 -> 11"
+    },
+    {
+      "offset": 4612,
+      "before_hex": "0000000a",
+      "after_hex": "0000000b",
+      "note": "partition map entry 9: map count 10 -> 11"
+    },
+    {
+      "offset": 5124,
+      "before_hex": "0000000a",
+      "after_hex": "0000000b",
+      "note": "partition map entry 10: map count 10 -> 11"
+    },
+    {
+      "offset": 5632,
+      "before_hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "after_hex": "504d00000000000b00143cb000000320546967657220426f6f74580000000000000000000000000000000000000000004170706c655f52686170736f64795f4c6f61646572000000000000000000000000000000000003200000007f0000000000064000056000000000000005663fe00000000000000000706f776572706300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "note": "partition map entry 11: Tiger BootX Apple_Rhapsody_Loader at block 1326256, 800 blocks"
+    },
+    {
+      "offset": 10904762,
+      "before_hex": "bb9c87ad",
+      "after_hex": "bb9ca2a2",
+      "note": "System/Library/Extensions folder content date = Extensions.mkext date - 1 (BootX uses the mkext)"
+    },
+    {
+      "offset": 370511889,
+      "before_hex": "6d7920246e6565646564203d20313238202a2031303234202a20313032343b",
+      "after_hex": "6578697420303b202020202020202020202020202020202020202020202020",
+      "note": "Essentials.pkg InstallationCheck: skip machine rejection (exit 0)"
+    },
+    {
+      "offset": 630510236,
+      "before_hex": "7c0802a6bf01ffe0900100083c8c0ffe9421ff90",
+      "after_hex": "386000012f8600004d9e0020986600004e800020",
+      "note": "Installation.framework checkDiskBootable:andCanBeBootable: returns bootable"
+    },
+    {
+      "offset": 679043072,
+      "payload_offset": 0,
+      "length": 409600,
+      "note": "BootX 74.1 loader appended after the original image"
+    }
+  ],
+  "launch": {
+    "--direct-boot": "flat",
+    "--boot-args": "/boot-disk:9,\\mach_kernel -v rd=disk1s0s9",
+    "--ram-mib": "512",
+    "--cpu-speed": "4.5",
+    "--graphics": "direct",
+    "--jit": "on"
+  },
+  "status": "Installer GUI reaches Select Destination with a 6 GB disk; installation completion and hard-disk boot unverified."
+}

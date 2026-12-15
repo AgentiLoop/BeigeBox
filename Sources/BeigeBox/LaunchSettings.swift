@@ -72,6 +72,19 @@ struct LaunchSettings: Codable, Equatable {
         other = rest
     }
 
+    /// Options a media patch boots with (`MediaPatch.launch`), set for the next Start.
+    mutating func apply(launch options: [String: String]) {
+        for (key, value) in options {
+            switch key {
+            case "--ram-mib": ramMiB = Int(value) ?? ramMiB
+            case "--cpu-speed": cpuSpeed = value
+            case "--jit": jit = value == "on"
+            case "--graphics": graphics = value
+            default: other[key] = value
+            }
+        }
+    }
+
     /// The command line of a live run with these settings.
     var arguments: [String] {
         var args: [String] = []

@@ -5,12 +5,16 @@ import BeigeBoxCore
 final class MediaPatchesMenu: NSObject, NSMenuItemValidation {
     private var busy = false
     private let attach: (URL) -> Void
+    /// Sets the CD image and the patch's boot options (`MediaPatch.launch`) for the next Start.
+    private let useForStart: (URL, [String: String]) -> Void
     private let releaseInput: () -> Void
     private let catalog: URL
 
-    init(releaseInput: @escaping () -> Void, attach: @escaping (URL) -> Void) {
+    init(releaseInput: @escaping () -> Void, attach: @escaping (URL) -> Void,
+         useForStart: @escaping (URL, [String: String]) -> Void) {
         self.releaseInput = releaseInput
         self.attach = attach
+        self.useForStart = useForStart
         let bundled = Bundle.main.resourceURL?.appendingPathComponent("patches")
         if let bundled, FileManager.default.fileExists(atPath: bundled.path) {
             catalog = bundled
@@ -70,9 +74,13 @@ final class MediaPatchesMenu: NSObject, NSMenuItemValidation {
                 + (prerequisites.isEmpty ? "Source: original installation image.\n" : "Apply first: \(prerequisites.joined(separator: ", ")).\n")
                 + "Required source: \(patch.source.size) bytes\nSHA-256: \(patch.source.sha256)\n\n"
                 + "Saves a new image and verifies its SHA-256. Existing images are never overwritten. The running guest is not changed."
+                + (patch.launch.map { "\n\nBoots with: " + Self.describe($0) } ?? "")
             alert.addButton(withTitle: "Choose Source…")
             alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            if patch.launch != nil { alert.addButton(withTitle: "Use Patched Image…") }
+            let choice = alert.runModal()
+            if choice == .alertThirdButtonReturn { useExisting(patch); return }
+            guard choice == .alertFirstButtonReturn else { return }
             let sourcePanel = NSOpenPanel()
             sourcePanel.message = "Choose the source image for \(patch.title)"
             sourcePanel.canChooseDirectories = false
@@ -111,21 +119,51 @@ final class MediaPatchesMenu: NSObject, NSMenuItemValidation {
                 self.busy = false
                 switch result {
                 case .success:
-                    let complete = NSAlert()
-                    complete.messageText = "Patched Image Verified"
-                    complete.informativeText = "\(destination.path)\n\nSHA-256: \(patch.result.sha256)\n\nInsert it as the guest CD/DVD only when you are ready to change media."
-                    complete.addButton(withTitle: "Done")
-                    complete.addButton(withTitle: "Show in Finder")
-                    complete.addButton(withTitle: "Insert CD/DVD")
-                    switch complete.runModal() {
-                    case .alertSecondButtonReturn: NSWorkspace.shared.activateFileViewerSelecting([destination])
-                    case .alertThirdButtonReturn: self.attach(destination)
-                    default: break
-                    }
+                    self.offerUse(patch, destination, title: "Patched Image Verified")
                 case .failure(let error): self.showError(error)
                 }
             }
         } catch { showError(error) }
+    }
+
+    /// The patch's output made earlier: check its SHA-256, then offer it like a new one.
+    private func useExisting(_ patch: MediaPatch) {
+        let panel = NSOpenPanel()
+        panel.message = "Choose an image already made by \(patch.title)"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let image = panel.url else { return }
+        busy = true
+        Task {
+            let fingerprint = await Task.detached { try? MediaPatch.fingerprint(image) }.value
+            self.busy = false
+            guard fingerprint == patch.result else {
+                self.showError(MediaPatch.Failure.invalid("\(image.lastPathComponent) is not the output of this patch (size or SHA-256 differs)."))
+                return
+            }
+            self.offerUse(patch, image, title: "Patched Image Matches")
+        }
+    }
+
+    private func offerUse(_ patch: MediaPatch, _ image: URL, title: String) {
+        let complete = NSAlert()
+        complete.messageText = title
+        complete.informativeText = "\(image.path)\n\nSHA-256: \(patch.result.sha256)\n\n"
+            + (patch.launch.map { "Use for Next Start inserts it as the CD and sets: " + Self.describe($0) + ". Click Start to boot it." }
+               ?? "Insert it as the guest CD/DVD only when you are ready to change media.")
+        complete.addButton(withTitle: "Done")
+        complete.addButton(withTitle: "Show in Finder")
+        complete.addButton(withTitle: patch.launch == nil ? "Insert CD/DVD" : "Use for Next Start")
+        switch complete.runModal() {
+        case .alertSecondButtonReturn: NSWorkspace.shared.activateFileViewerSelecting([image])
+        case .alertThirdButtonReturn:
+            if let launch = patch.launch { useForStart(image, launch) } else { attach(image) }
+        default: break
+        }
+    }
+
+    private static func describe(_ options: [String: String]) -> String {
+        options.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")
     }
 
     private func showError(_ error: Error) {

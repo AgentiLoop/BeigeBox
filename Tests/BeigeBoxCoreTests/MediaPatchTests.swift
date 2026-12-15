@@ -117,6 +117,22 @@ final class MediaPatchTests: XCTestCase {
         }
     }
 
+    func testPantherCatalogEntry() throws {
+        let catalog = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("patches")
+        let patch = try MediaPatch.load(catalog.appendingPathComponent("panther-direct-boot.json"))
+        XCTAssertEqual(patch.launch?["--direct-boot"], "flat")
+        XCTAssertEqual(patch.launch?["--boot-args"], "/boot-disk:9,\\mach_kernel -v rd=disk1s0s9")
+        XCTAssertEqual(patch.result.size, 679_452_672)
+        guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_PANTHER_TEST_SOURCE"] else {
+            throw XCTSkip("Set BEIGEBOX_PANTHER_TEST_SOURCE to the original Panther Disk 1 for full reconstruction")
+        }
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".iso")
+        defer { try? FileManager.default.removeItem(at: output) }
+        try patch.apply(source: URL(fileURLWithPath: path), destination: output, catalog: catalog)
+        XCTAssertEqual(try MediaPatch.fingerprint(output), patch.result)
+    }
+
     func testLocalTigerCatalogReconstruction() throws {
         guard let path = ProcessInfo.processInfo.environment["BEIGEBOX_PATCH_TEST_SOURCE"] else {
             throw XCTSkip("Set BEIGEBOX_PATCH_TEST_SOURCE to the original Tiger DVD for full reconstruction")

@@ -22,6 +22,9 @@ public struct MediaPatch: Decodable, Sendable {
     public let status: String
     public let source: Fingerprint
     public let result: Fingerprint
+    /// Command-line options the patched image boots with (e.g. `--direct-boot`, `--boot-args`),
+    /// offered by the Media Patches menu for the next Start.
+    public let launch: [String: String]?
     let copy_source_to_offset: UInt64
     let payload: String?
     let payload_sha256: String?
@@ -81,6 +84,7 @@ public struct MediaPatch: Decodable, Sendable {
                   payload != ".", payload != ".." else { throw Failure.invalid("Invalid payload filename") }
             let compressed = try Data(contentsOf: catalog.appendingPathComponent(payload))
             let capacity = try hunks.reduce(0) { size, hunk in
+                if hunk.after_hex != nil && hunk.before_hex != nil { return size }
                 guard let start = hunk.payload_offset, let count = hunk.length,
                       start >= 0, count >= 0, start <= 64 * 1024 * 1024,
                       count <= 64 * 1024 * 1024 - start else {

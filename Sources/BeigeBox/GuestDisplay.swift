@@ -149,7 +149,14 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private var changingCD = false
     private lazy var mediaPatches = MediaPatchesMenu(
         releaseInput: { [weak self] in self?.view?.releaseInput() },
-        attach: { [weak self] url in self?.changeCD(image: url.path, physical: nil) })
+        attach: { [weak self] url in self?.changeCD(image: url.path, physical: nil) },
+        useForStart: { [weak self] url, launch in
+            self?.change {
+                $0.cdrom = url.path; $0.physicalCD = nil
+                for key in ["--boot-device", "--boot-file", "--boot-command"] { $0.other[key] = nil }
+                $0.apply(launch: launch)
+            }
+        })
     private var settings: LaunchSettings
     private var toolbarItems: [NSToolbarItem.Identifier: NSToolbarItem] = [:]
     private var statusLabel: NSTextField?

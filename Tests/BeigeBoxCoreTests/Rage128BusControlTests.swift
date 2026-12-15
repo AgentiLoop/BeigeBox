@@ -73,6 +73,38 @@ final class Rage128BusControlTests: XCTestCase {
         }
     }
 
+    func testRejectedWriteReportsBusAndMergedValues() throws {
+        let card = ATIRage128Pro()
+        try configure(card)
+        try set(card, 0x30, 0x40)
+        XCTAssertThrowsError(try set(card, 0x30, 0x40A3_B371)) { error in
+            let message = String(describing: error)
+            XCTAssertTrue(message.contains("offset=0x0030 width=4"), message)
+            XCTAssertTrue(message.contains("busValue=0x71B3A340 mergedWord=0x40A3B371"), message)
+            XCTAssertTrue(message.contains("previousWord=0x00000040 indirect=0"), message)
+        }
+        XCTAssertEqual(try get(card, 0x30), 0x40)
+    }
+
+    func testRejectedIndirectLaneReportsMergedStateWithoutDiscardingPIO() throws {
+        let card = ATIRage128Pro()
+        try configure(card)
+        try set(card, 0x30, 0x40)
+        try set(card, 0x704, 0x1000_0000)
+        try set(card, 0x1000, 0x147C / 4)
+        try set(card, 0, 0x30)
+        XCTAssertThrowsError(try card.memoryWrite(mmio + 5, width: 1, value: 1)) { error in
+            let message = String(describing: error)
+            XCTAssertTrue(message.contains("offset=0x0031 width=1"), message)
+            XCTAssertTrue(message.contains("busValue=0x00000001 mergedWord=0x00000140"), message)
+            XCTAssertTrue(message.contains("previousWord=0x00000040 indirect=1"), message)
+        }
+        XCTAssertEqual(try get(card, 0x30), 0x40)
+        XCTAssertEqual(try get(card, 0x7B8), 192 | 1 << 16)
+        try set(card, 0x1004, 0x1234_5678)
+        XCTAssertEqual(try get(card, 0x147C), 0x1234_5678)
+    }
+
     func testControlDoesNotEnableDMAOrDiscardPIO() throws {
         let card = ATIRage128Pro()
         try configure(card)

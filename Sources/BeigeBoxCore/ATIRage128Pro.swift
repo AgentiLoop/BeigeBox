@@ -950,11 +950,13 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             // ATI RRG-G04500-C, pp. 3-134–3-136: bit 3 enables the
             // pixel-cache fill/stall/flush fix. Drawing is synchronous here;
             // retain that control without inventing cache stalls or completion.
-            // Other debug controls, including undocumented bits, remain rejected.
-            guard word & ~0x8 == 0 else {
+            // Compatibility approximation: latch the observed Tiger bits 16, 19,
+            // 21 and 22. The manual names these RW fields but gives no semantics;
+            // their hardware effects are NOT implemented. Other bits still reject.
+            guard word & ~0x0069_0008 == 0 else {
                 throw EmulationError.configuration(String(format:
                     "Rage 128 Pro: unsupported HW_DEBUG write offset=0x%04X width=%d busValue=0x%08X mergedWord=0x%08X previousWord=0x%08X unsupportedBits=0x%08X indirect=%d",
-                    offset, width, value, word, reg(base), word & ~0x8, indirect ? 1 : 0))
+                    offset, width, value, word, reg(base), word & ~0x0069_0008, indirect ? 1 : 0))
             }
             put(base, word)
         case 0x130:

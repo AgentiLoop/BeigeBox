@@ -63,7 +63,33 @@ Clone `/tmp/tiger-inspect.img` (from tiger-origin-trace, patched), same recipe,
 - Zero Mach64 rectangles. The NDRV wrote only a few engine registers (0xA0, 0x1B4,
   0x1FC, 0x310, 0x338) before failing.
 
-So the panic is gone but the native NDRV does not yet open. Next: find which call
-returns the error before `Get interrupt function error` (driver-ist,
-GetInterruptFunctions, InstallInterruptFunctions, VSLNewInterruptService are the
-candidates named by the adjacent strings).
+So the panic is gone but the native NDRV does not yet open.
+
+## AAPL,slot-name — the NDRV opens and the Finder comes up accelerated
+
+The live NDRV (data section at 0x0922B004 in /tmp/tiger-ndrv2.ram) prints
+"Get interrupt function error" (`addi r3,r2,0x67a` at 0x09296D08) whenever the
+routine at 0x092A1CAC fails. That routine reads, in order, AAPL,address,
+AAPL,interrupts, AAPL,slot-name (0x2F-byte buffer), vendor-id and driver-ist, and
+returns the first RegistryPropertyGet error. The direct-boot display node had no
+AAPL,slot-name. A real Beige G3's firmware dump (macrumors.com thread 2303689,
+page 3) shows `/pci@80000000/ATY,mach64_3DUPro@12` with `AAPL,interrupts 16` and
+`AAPL,slot-name F1`, and a card at @E with `B1`.
+
+Commit f8dcc15 publishes F1 (B1 for the Rage 128 Pro at @E). Same patched clone,
+same recipe (/tmp/tiger-slot.log, /tmp/tiger-slot.ram, /tmp/tiger-slot.ati):
+
+- Kernel log: `ATY,mach64_3DUPro: vram [81800000:01000000]`; no NDRV error.
+- Screenshot /tmp/tiger-slot.png is 1152x870 (the NDRV's mode, not the firmware's
+  1024x768); OCR reads the Finder menu bar, sidebar (Network, Untitled 1/2,
+  Desktop, Documents, Pictures) and Send Registration. Commonest colours: white,
+  (239,239,239), (28,56,129).
+- 100 Mach64 engine rectangles, `not implemented:` empty; 35,349 engine register
+  writes, 33,919 of them CRTC_INT_CNTL (0x18) from the NDRV's interrupt path.
+- The Rage Pro accelerator PCI match was NOT disabled on this clone
+  (tiger-disable-ragepro.py not applied). Budget exhausted at 11,457,056,118
+  retired instructions, CPU idle.
+
+Not yet verified: input, colour correctness against known guest pixels, whether
+ATIRagePro's IOAccelerator/OpenGL path draws (all logged engine writes came from
+the NDRV's address range), and Quartz behaviour beyond the Finder.

@@ -330,6 +330,7 @@ public final class OpenFirmwareClient {
             properties[6]?["interrupts"] = cell(0x19)
             properties[6]?["AAPL,interrupts"] = cell(0x19)
             if !machine.video.edid.isEmpty { properties[6]?["EDID"] = machine.video.edid }
+            machine.radeon7000?.monitorEDID = machine.video.edid
         }
         if machine.displayCard == .rage128Pro {
             let path = "/pci/ATY,Rage128Ps@E"

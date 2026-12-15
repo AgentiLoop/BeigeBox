@@ -31,8 +31,37 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private var pll = [UInt32](repeating: 0, count: 64)
     private var palette = [UInt8](repeating: 0, count: 768)
     private var paletteIndex = 0, paletteComponent = 0
+    /// Bring-up survey (BEIGEBOX_RADEON_SURVEY=1): unmodelled registers are latched and
+    /// counted instead of stopping, and CP submissions are marked consumed without being
+    /// executed. NOT faithful emulation — a map of what the driver touches next.
+    public var survey = false
+    public private(set) var surveyLog: [String: (count: Int, first: UInt32, last: UInt32)] = [:]
+    func noteSurvey(_ kind: String, _ offset: Int, _ value: UInt32) { note(kind, offset, value) }
+    private func note(_ kind: String, _ offset: Int, _ value: UInt32) {
+        let key = String(format: "%@%04X", kind, offset)
+        if let e = surveyLog[key] { surveyLog[key] = (e.count + 1, e.first, value) }
+        else { surveyLog[key] = (1, value, value) }
+    }
+    public var surveyReport: String {
+        surveyLog.sorted { $0.key.dropFirst() == $1.key.dropFirst() ? $0.key < $1.key : $0.key.dropFirst() < $1.key.dropFirst() }
+            .map { String(format: "%@ x%d first 0x%08X last 0x%08X", $0.key, $0.value.count, $0.value.first, $0.value.last) }
+            .joined(separator: "\n")
+    }
     /// CP micro-engine RAM (CP_ME_RAM_ADDR/DATAH/DATAL): stored only, never executed.
     private var microcode = [UInt32](repeating: 0, count: 512)
+    var parser = CommandParser()
+    /// The attached display, answering DDC on GPIO_VGA_DDC (the VGA connector). The DVI
+    /// DDC and MONID pins have nothing attached: their lines float high.
+    private var monitor = DDCMonitor(edid: ATIRage.displayEDID)
+    public var monitorEDID: [UInt8] {
+        get { monitor.edid }
+        set { monitor = DDCMonitor(edid: newValue) }
+    }
+    private var ddcLines = (clock: true, data: true)
+    /// Indirect buffers executed (CP_IB_BUFSZ writes).
+    public internal(set) var indirectBuffers: UInt64 = 0
+    /// Reads a big-endian word of guest physical memory, for CP and GART fetches.
+    public var systemMemory: ((UInt32) throws -> UInt32)?
 
     public init() {
         vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: 16384)
@@ -52,6 +81,8 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         palette = [UInt8](repeating: 0, count: 768)
         paletteIndex = 0; paletteComponent = 0; drawCount = 0
         microcode = [UInt32](repeating: 0, count: 512)
+        parser = CommandParser(); indirectBuffers = 0
+        monitor = DDCMonitor(edid: monitor.edid); ddcLines = (true, true)
         put(0xF8, UInt32(Self.vramSize))
     }
 
@@ -164,8 +195,8 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
 
     // MARK: Registers (little-endian, as on the PCI bus)
 
-    private func reg(_ offset: Int) -> UInt32 { registers[offset / 4] }
-    private func put(_ offset: Int, _ value: UInt32) { registers[offset / 4] = value }
+    func reg(_ offset: Int) -> UInt32 { registers[offset / 4] }
+    func put(_ offset: Int, _ value: UInt32) { registers[offset / 4] = value }
 
     private func unsupported(_ offset: Int, width: Int, value: UInt32, write: Bool) -> EmulationError {
         .configuration(String(format: "Radeon 7000: unsupported register %@ offset=0x%04X width=%d value=0x%08X; outside the implemented stage-1 subset (scanout, palette, PLL, cursor).",
@@ -194,10 +225,11 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         0x704,  // CP_RB_CNTL
         0x70C,  // CP_RB_RPTR_ADDR
         0x710,  // CP_RB_RPTR
-        0x740,  // CP_CSQ_CNTL
         0x770,  // SCRATCH_UMSK
         0x774,  // SCRATCH_ADDR
         0x1720, // WAIT_UNTIL (no wait condition is ever pending: no engine work exists)
+        0x738,  // CP_IB_BASE
+        0x15E0, 0x15E4, 0x15E8, 0x15EC, 0x15F0, 0x15F4, // SCRATCH_REG0–5
     ]
 
     /// Engine set-up registers ATIRadeon::stop_promo4_engine and its successor clear
@@ -222,6 +254,17 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         // engine register is accepted yet, so nothing is ever queued or running.
         case 0xE40: return 0x40
         case 0x714: return reg(0x714)                             // CP_RB_WPTR
+        // GPIO_VGA_DDC / GPIO_DVI_DDC / GPIO_MONID (Linux radeon_reg.h): A_0/A_1 output
+        // values (bits 0, 1), EN_0/EN_1 drive enables (16, 17), Y_0/Y_1 line levels (8, 9).
+        case 0x60: return reg(0x60) | (ddcLines.clock ? 0x100 : 0) | (ddcLines.data ? 0x200 : 0)
+        case 0x64, 0x68:
+            let low = { (n: Int) in self.reg(offset) >> (16 + n) & 1 != 0 && self.reg(offset) >> n & 1 == 0 }
+            return reg(offset) | (low(0) ? 0 : 0x100) | (low(1) ? 0 : 0x200)
+        // CP_CSQ_CNTL: mode bits 31:28; CSQ_CNT_PRIMARY (7:0) = free PIO entries, all of
+        // them, since every packet executes on arrival.
+        case 0x740: return reg(0x740) & 0xF000_0000 | (primaryPIO ? Self.pioCapacity : 0)
+        case 0x73C: return reg(0x73C)                             // CP_IB_BUFSZ
+        case 0x7F8: return 0                                      // CP_CSQ_STAT: queue empty, pointers 0
         case 0x7D4, 0x7D8: return reg(offset)                     // CP_ME_RAM_ADDR / RADDR
         case 0x7DC: return microcode[Int(reg(0x7D8) & 0xFF) * 2]  // CP_ME_RAM_DATAH
         case 0x7E0:                                               // CP_ME_RAM_DATAL
@@ -232,7 +275,10 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x108: return Self.viewSize                          // CONFIG_APER_SIZE
         case 0x10C: return registerBase                           // CONFIG_REG_1_BASE
         case 0x110: return Self.registerApertureSize              // CONFIG_REG_APER_SIZE
-        default: throw unsupported(offset, width: 4, value: 0, write: false)
+        default:
+            guard survey else { throw unsupported(offset, width: 4, value: 0, write: false) }
+            note("R", offset, reg(offset))
+            return reg(offset)
         }
     }
 
@@ -254,7 +300,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         return busValue(try registerWord(base), offset: offset & 3, width: width)
     }
 
-    private func writeRegister(_ offset: Int, width: Int, value: UInt32) throws {
+    func writeRegister(_ offset: Int, width: Int, value: UInt32) throws {
         let base = offset & ~3
         if base == 0x04 {
             let index = Int(reg(0) & 0x7FFF_FFFC)
@@ -273,6 +319,13 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             drawCount &+= 1
             return
         }
+        if (0x1000..<0x1200).contains(base) { // CP_CSQ_APER_PRIMARY: PIO packet stream
+            guard width == 4, primaryPIO else {
+                throw cpFault(String(format: "PIO write 0x%08X at 0x%04X with CSQ mode %d", value, offset, reg(0x740) >> 28))
+            }
+            try pushCommand(value.byteSwapped)
+            return
+        }
         guard let previous = try? registerWord(base) else {
             throw unsupported(offset, width: width, value: value, write: true)
         }
@@ -288,12 +341,34 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             pll[index] = index == 3 ? word & ~0x8000 : word
         case 0xB0: paletteIndex = Int(word & 0xFF)     // PALETTE_W_INDEX (write index)
         case 0x714:
+            if survey && reg(0x740) >> 28 != 0 && word != reg(0x710) {
+                note("CP", 0x714, word); put(base, word); put(0x710, word); return
+            }
             guard reg(0x740) >> 28 == 0 || word == reg(0x710) else {
                 throw EmulationError.configuration(String(format:
                     "Radeon 7000: command processor submission (CP_RB_WPTR=0x%X, RPTR=0x%X, CSQ_CNTL=0x%08X, RB_BASE=0x%08X) — the CP is not implemented yet.",
                     word, reg(0x710), reg(0x740), reg(0x700)))
             }
             put(base, word)
+        case 0x740:
+            // Modes this model's queues can serve: disabled, or primary PIO with the
+            // indirect buffer disabled (1), bus-mastered (3) or PIO (7). Primary bus
+            // master (ring in memory) is not implemented.
+            guard word & 0x0FFF_FFFF == 0, [0, 1, 3, 7].contains(word >> 28) else {
+                throw unsupported(offset, width: width, value: value, write: true)
+            }
+            put(base, word)
+            parser = CommandParser()
+        case 0x73C:
+            put(base, word & 0x7F_FFFF)
+            try runIndirectBuffer(base: reg(0x738), dwords: Int(word & 0x7F_FFFF))
+        case 0x60, 0x64, 0x68:
+            put(base, word & 0x0003_0003)
+            if base == 0x60 {
+                let w = reg(0x60)
+                ddcLines = monitor.update(clockLow: w & 0x1_0000 != 0 && w & 1 == 0,
+                                          dataLow: w & 0x2_0000 != 0 && w & 2 == 0)
+            }
         case 0x7D4: put(base, word & 0xFF); put(0x7D8, word & 0xFF)
         case 0x7D8: put(base, word & 0xFF)
         case 0x7DC: microcode[Int(reg(0x7D4)) * 2] = word
@@ -306,11 +381,14 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             put(base, word)
         case 0xF8, 0x100, 0x104, 0x108, 0x10C, 0x110: break // read-only configuration
         case _ where Self.zeroOnly.contains(base):
+            if survey && word != 0 { note("W", base, word); put(base, word); return }
             guard word == 0 else { throw unsupported(offset, width: width, value: value, write: true) }
             put(base, 0)
         default:
+            if survey && !Self.latched.contains(base) { note("W", base, word); put(base, word); return }
             guard Self.latched.contains(base) else { throw unsupported(offset, width: width, value: value, write: true) }
             put(base, word)
+            if survey { note("L", base, word) }
             drawCount &+= 1
         }
     }

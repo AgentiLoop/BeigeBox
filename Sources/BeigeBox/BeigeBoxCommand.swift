@@ -410,6 +410,10 @@ struct BeigeBoxCommand {
         if let pll = UInt32(ProcessInfo.processInfo.environment["BEIGEBOX_PLL"] ?? "", radix: 16) {
             machine.cpu.pllConfiguration = pll & 0xF
         }
+        if ProcessInfo.processInfo.environment["BEIGEBOX_RADEON_SURVEY"] == "1", let card = machine.radeon7000 {
+            card.survey = true
+            print("Radeon 7000 SURVEY: unmodelled registers latched, CP work NOT executed")
+        }
         // BEIGEBOX_SENSE=<hex>: Apple monitor sense code of the attached display (see
         // ATIRage.monitorSense), which decides the resolutions the guest offers; e.g. 717.
         if let sense = UInt16(ProcessInfo.processInfo.environment["BEIGEBOX_SENSE"] ?? "", radix: 16) {

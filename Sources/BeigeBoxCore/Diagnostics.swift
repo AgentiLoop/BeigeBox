@@ -2,6 +2,9 @@
 extension Machine {
     public func diagnostics() -> String {
         var lines: [String] = []
+        if let card = radeon7000, card.survey {
+            lines.append("DIAG Radeon survey:\n" + card.surveyReport)
+        }
         let h = heathrow, m = h.mesh
         lines.append("DIAG CUDA: \(cuda.debugState) packets \(cuda.packetCount)")
         let phase = m.phase.map { "\($0)" } ?? "-"

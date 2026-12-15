@@ -1,0 +1,141 @@
+import Foundation
+
+/// RV100 command processor (CP), synchronous model.
+///
+/// What Tiger's ATIRadeon.kext does (10.4.11, kext text): start_promo4_engine (0x18938)
+/// writes CP_CSQ_CNTL (0x740) = mode << 28 with mode 1, 3, 5 or 7; submit_buffer
+/// (0x178C4) polls CP_CSQ_CNTL & 0xFF (CSQ_CNT_PRIMARY, free PIO entries; the kext
+/// stores register 0x740, mask 0xFF, shift 0 at ATIRadeon::start 0x15F30) for at least
+/// 6, then pushes six dwords through the PIO aperture 0x1000–0x1014:
+///   PACKET0(CP_IB_BASE, 2 regs) IB_BASE IB_BUFSZ, PACKET0(SCRATCH_REG0) stamp, PACKET2.
+/// Packet encoding follows Linux drivers/gpu/drm/radeon (r100.c, radeon_reg.h):
+/// type in bits 31:30, count (dwords − 1) in 29:16; type 0 register index (dwords) in
+/// 12:0 with ONE_REG_WR bit 15; type 3 opcode in 15:8.
+///
+/// Every packet executes the moment it is complete, so the queue is always empty: the
+/// free count read back is the full capacity, and the read pointers equal the writes.
+extension ATIRadeon7000 {
+    /// PIO FIFO capacity reported in CSQ_CNT_PRIMARY. Model value, not measured.
+    static let pioCapacity: UInt32 = 0xC0
+
+    struct CommandParser {
+        var header: UInt32 = 0
+        var remaining = 0          // dwords still expected for the current packet
+        var register = 0           // type 0: next register byte offset
+        var body: [UInt32] = []    // type 3 payload
+        var idle: Bool { remaining == 0 }
+    }
+
+    /// CSQ mode (CP_CSQ_CNTL bits 31:28): 1/3/7 = primary queue fed by PIO.
+    var primaryPIO: Bool { [1, 3, 7].contains(reg(0x740) >> 28) }
+
+    /// One dword arriving at the primary queue, in the card's (register) byte order.
+    func pushCommand(_ dword: UInt32) throws {
+        var p = parser
+        defer { parser = p }
+        if p.idle {
+            p.header = dword
+            switch dword >> 30 {
+            case 0:
+                p.remaining = Int(dword >> 16 & 0x3FFF) + 1
+                p.register = Int(dword & 0x1FFF) * 4
+            case 1:
+                p.remaining = 2
+            case 2:
+                return // PACKET2: filler
+            default:
+                p.remaining = Int(dword >> 16 & 0x3FFF) + 1
+                p.body.removeAll(keepingCapacity: true)
+            }
+            return
+        }
+        p.remaining -= 1
+        switch p.header >> 30 {
+        case 0:
+            let target = p.register
+            if p.header & 0x8000 == 0 { p.register += 4 }
+            parser = p
+            try writeRegister(target, width: 4, value: dword.byteSwapped)
+            p = parser
+        case 1:
+            // PACKET1: two registers, indices in bits 10:0 and 21:11.
+            let target = p.remaining == 1 ? Int(p.header & 0x7FF) * 4 : Int(p.header >> 11 & 0x7FF) * 4
+            parser = p
+            try writeRegister(target, width: 4, value: dword.byteSwapped)
+            p = parser
+        default:
+            p.body.append(dword)
+            if p.remaining == 0 {
+                let opcode = Int(p.header >> 8 & 0xFF), body = p.body
+                parser = p
+                try executePacket3(opcode, body)
+                p = parser
+            }
+        }
+    }
+
+    /// CP_IB_BUFSZ written: fetch and run the indirect buffer at CP_IB_BASE.
+    func runIndirectBuffer(base: UInt32, dwords: Int) throws {
+        guard dwords <= 0x10_0000 else { throw cpFault("IB size \(dwords) dwords") }
+        let saved = parser
+        parser = CommandParser()
+        defer { parser = saved }
+        for index in 0..<dwords {
+            try pushCommand(try fetchCommand(base &+ UInt32(index * 4)))
+        }
+        guard parser.idle else { throw cpFault("indirect buffer ends inside a packet (header 0x\(String(parser.header, radix: 16)))") }
+        indirectBuffers &+= 1
+    }
+
+    /// A command dword at a card address, swapped per CP_RB_CNTL BUF_SWAP (bits 17:16).
+    func fetchCommand(_ address: UInt32) throws -> UInt32 {
+        let raw = try cardRead32(address)   // bytes in memory order, first byte high
+        switch reg(0x704) >> 16 & 3 {
+        case 0: return raw.byteSwapped      // little-endian dwords
+        case 2: return raw                  // BUF_SWAP_32BIT: big-endian dwords
+        default: throw cpFault("CP_RB_CNTL BUF_SWAP 16-bit mode")
+        }
+    }
+
+    /// Memory-controller view: frame buffer (MC_FB_LOCATION, 64 KiB units, start in the
+    /// low half, top in the high half) or PCI GART (AIC_CNTL bit 0, AIC_LO/HI_ADDR, a
+    /// table at AIC_PT_BASE of little-endian 32-bit physical page addresses).
+    func cardRead32(_ address: UInt32) throws -> UInt32 {
+        let fb = reg(0x148), fbStart = (fb & 0xFFFF) << 16, fbTop = (fb >> 16) << 16 | 0xFFFF
+        if address >= fbStart && address <= fbTop {
+            let offset = Int(address - fbStart)
+            guard offset + 4 <= Self.vramSize else { throw cpFault(String(format: "VRAM read 0x%08X", address)) }
+            return (0..<4).reduce(0) { $0 << 8 | UInt32(vram[offset + $1]) }
+        }
+        return try systemRead32(try gartPhysical(address))
+    }
+
+    func gartPhysical(_ address: UInt32) throws -> UInt32 {
+        guard reg(0x1D0) & 1 != 0, address >= reg(0x1DC), address <= reg(0x1E0) else {
+            throw cpFault(String(format: "card address 0x%08X outside frame buffer and GART", address))
+        }
+        let entry = (address - reg(0x1DC)) >> 12
+        let page = try systemRead32(reg(0x1D8) &+ entry * 4).byteSwapped
+        return (page & ~0xFFF) | (address & 0xFFF)
+    }
+
+    func systemRead32(_ physical: UInt32) throws -> UInt32 {
+        guard let read = systemMemory else { throw cpFault("no system memory connection") }
+        return try read(physical)
+    }
+
+    func cpFault(_ what: String) -> EmulationError {
+        .configuration("Radeon 7000 CP: \(what)")
+    }
+
+    /// Type-3 packets. None is implemented in this stage; each stops by opcode (or is
+    /// counted in survey mode) so the next one needed is known exactly.
+    func executePacket3(_ opcode: Int, _ body: [UInt32]) throws {
+        if opcode == 0x10 { return } // NOP
+        guard survey else {
+            throw cpFault(String(format: "unsupported PACKET3 opcode 0x%02X with %d dwords (first 0x%08X)",
+                                 opcode, body.count, body.first ?? 0))
+        }
+        noteSurvey("P3_", opcode, UInt32(body.count))
+    }
+}

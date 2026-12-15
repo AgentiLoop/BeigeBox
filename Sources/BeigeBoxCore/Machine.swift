@@ -214,6 +214,13 @@ public final class Machine {
             throw EmulationError.configuration("A Radeon 7000 card is already attached")
         }
         let card = ATIRadeon7000()
+        card.systemMemory = { [unowned self] physical in
+            guard UInt64(physical) + 4 <= UInt64(self.bus.ramSize) else {
+                throw EmulationError.configuration(String(format: "Radeon 7000: bus-master read outside RAM at 0x%08X", physical))
+            }
+            let p = self.bus.ramPointer + Int(physical)
+            return UInt32(p[0]) << 24 | UInt32(p[1]) << 16 | UInt32(p[2]) << 8 | UInt32(p[3])
+        }
         try grackle.attachPCIConfiguration(device: Self.radeon7000Slot, configuration: card)
         pciMemory.attach(card)
         pciIO.attach(card)

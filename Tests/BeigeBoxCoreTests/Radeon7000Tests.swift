@@ -140,3 +140,44 @@ final class Radeon7000Tests: XCTestCase {
         XCTAssertThrowsError(try write(machine, 0x1C3C, 1))
     }
 }
+
+final class DDCMonitorTests: XCTestCase {
+    /// A bit-banging I²C master, as a driver's DDC code is.
+    private struct Master {
+        var monitor: DDCMonitor
+        var scl = true, sda = true
+        mutating func set(_ c: Bool, _ d: Bool) -> Bool { scl = c; sda = d; return monitor.update(clockLow: !c, dataLow: !d).data }
+        mutating func start() { _ = set(true, true); _ = set(true, false); _ = set(false, false) }
+        mutating func stop() { _ = set(false, false); _ = set(true, false); _ = set(true, true) }
+        mutating func write(_ byte: UInt8) -> Bool {
+            for i in (0..<8).reversed() { let b = byte >> i & 1 != 0; _ = set(false, b); _ = set(true, b); _ = set(false, b) }
+            _ = set(false, true); let ack = !set(true, true); _ = set(false, true)
+            return ack
+        }
+        mutating func read(ack: Bool) -> UInt8 {
+            var v: UInt8 = 0
+            for _ in 0..<8 { _ = set(false, true); v = v << 1 | (set(true, true) ? 1 : 0) }
+            _ = set(false, !ack); _ = set(true, !ack); _ = set(false, !ack)
+            return v
+        }
+    }
+
+    func testSequentialEDIDReadFromOffset() {
+        var m = Master(monitor: DDCMonitor(edid: Array(0..<128).map { UInt8($0 ^ 0x5A) }))
+        m.start()
+        XCTAssertTrue(m.write(0xA0))
+        XCTAssertTrue(m.write(0x10))
+        m.start()
+        XCTAssertTrue(m.write(0xA1))
+        let bytes = (0..<4).map { m.read(ack: $0 < 3) }
+        m.stop()
+        XCTAssertEqual(bytes, [0x10 ^ 0x5A, 0x11 ^ 0x5A, 0x12 ^ 0x5A, 0x13 ^ 0x5A])
+    }
+
+    func testOtherAddressIsNotAcknowledged() {
+        var m = Master(monitor: DDCMonitor(edid: [1, 2, 3]))
+        m.start()
+        XCTAssertFalse(m.write(0xA4))
+        m.stop()
+    }
+}

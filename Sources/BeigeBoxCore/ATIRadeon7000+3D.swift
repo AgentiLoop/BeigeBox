@@ -134,6 +134,7 @@ extension ATIRadeon7000 {
     struct Texture {
         var width = 1, height = 1, pitch = 0, format: UInt32 = 0, bytes = 4
         var base: UInt32 = 0, tiled = false, endian: UInt32 = 0
+        var formatEndian = 0
         var clampS: UInt32 = 0, clampT: UInt32 = 0, linear = false
         var nonParametric = false, perspective = false
         var border: UInt32 = 0
@@ -162,6 +163,7 @@ extension ATIRadeon7000 {
         t.base = offset & ~0x1F
         t.tiled = offset & 4 != 0
         t.endian = offset & 3
+        t.formatEndian = [0, 1, 3, 2][Int(fmt >> 26 & 3)]
         t.clampS = filter >> 23 & 7; t.clampT = filter >> 27 & 7
         t.linear = filter & 1 != 0 || filter >> 1 & 0xF == 1
         t.nonParametric = reg(0x1C50) >> (8 + unit) & 1 != 0
@@ -211,7 +213,12 @@ extension ATIRadeon7000 {
         var linear = ty * t.pitch + tx * t.bytes
         if t.tiled { linear = Self.macroTiled(linear & ~3, pitch: t.pitch) | linear & 3 }
         var raw: UInt32 = 0
-        for k in 0..<t.bytes { raw |= UInt32(try cardByte(t.base &+ UInt32(linear + k), cache: &cache)) << (8 * k) }
+        // TXFORMAT swaps byte lanes within memory dwords, including adjacent
+        // texels for 8/16-bit formats; TXOFFSET's swap is applied separately below.
+        for k in 0..<t.bytes {
+            let address = t.base &+ UInt32((linear + k) ^ t.formatEndian)
+            raw |= UInt32(try cardByte(address, cache: &cache)) << (8 * k)
+        }
         switch t.endian {               // TXO_ENDIAN: undo a byte (1), word (2) or half-dword (3) swap
         case 1: raw = t.bytes == 4 ? raw.byteSwapped : t.bytes == 2 ? UInt32(UInt16(truncatingIfNeeded: raw).byteSwapped) : raw
         case 2, 3: raw = t.bytes == 4 ? (raw << 16 | raw >> 16) : raw

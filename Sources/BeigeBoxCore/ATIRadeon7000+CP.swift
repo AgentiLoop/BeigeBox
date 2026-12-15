@@ -157,10 +157,17 @@ extension ATIRadeon7000 {
         .configuration("Radeon 7000 CP: \(what)")
     }
 
-    /// Type-3 packets. None is implemented in this stage; each stops by opcode (or is
-    /// counted in survey mode) so the next one needed is known exactly.
+    /// Capture bounded packet/state diagnostics before dispatch, including supported draws.
     func executePacket3(_ opcode: Int, _ body: [UInt32]) throws {
         if opcode == 0x10 { return } // NOP
+        if let packetLog, packetsLogged < 4096 {
+            packetsLogged += 1
+            packetLog(String(format: "P3 %02X n=%d", opcode, body.count) + " body " + body.map { String(format: "%08X", $0) }.joined(separator: " ")
+                + " | " + ([0x2080, 0x2084, 0x1C38, 0x1C3C, 0x1C20, 0x1C4C, 0x1C50, 0x1C40, 0x1C44, 0x1C48, 0x26C0, 0x1D98, 0x1D9C, 0x1DA0, 0x1DA4]
+                    + Array(stride(from: 0x1C54, through: 0x1C84, by: 4))
+                    + Array(stride(from: 0x1D04, through: 0x1D10, by: 4)))
+                    .map { String(format: "%04X=%08X", $0, reg($0)) }.joined(separator: " "))
+        }
         if opcode == 0x9A || opcode == 0x9B { try controlBlit(opcode, body); return }
         if opcode == 0x25 || opcode == 0x29 { try drawImmediate(body); return }
         guard survey else {
@@ -168,12 +175,6 @@ extension ATIRadeon7000 {
                                  opcode, body.count, body.first ?? 0))
         }
         noteSurvey("P3_", opcode, UInt32(body.count))
-        if let packetLog, packetsLogged < 64 {
-            packetsLogged += 1
-            packetLog(String(format: "P3 %02X n=%d", opcode, body.count) + " body " + body.map { String(format: "%08X", $0) }.joined(separator: " ")
-                + " | " + [0x2080, 0x2084, 0x1C38, 0x1C3C, 0x1C20, 0x1C4C, 0x1C50, 0x1C54, 0x1C58, 0x1C5C, 0x1C60, 0x1C64, 0x1D04, 0x1D08, 0x1C40, 0x1C48, 0x1D98, 0x1D9C, 0x1DA0, 0x1DA4]
-                    .map { String(format: "%04X=%08X", $0, reg($0)) }.joined(separator: " "))
-        }
     }
 
     /// CNTL_PAINT_MULTI (0x9A) and CNTL_BITBLT_MULTI (0x9B): GUI_MASTER_CNTL, then

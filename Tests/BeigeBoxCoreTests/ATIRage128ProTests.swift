@@ -223,7 +223,7 @@ final class ATIRage128ProTests: XCTestCase {
         try set(card, 0, 4)
         XCTAssertThrowsError(try get(card, 4))
         XCTAssertThrowsError(try set(card, 4, 0))
-        try set(card, 0, 0x8000_0000)
+        try set(card, 0, 0x8200_0000) // Beyond the allocated 32 MiB.
         XCTAssertThrowsError(try get(card, 4))
         XCTAssertThrowsError(try set(card, 4, .max))
         XCTAssertEqual(card.vram[0], 0)

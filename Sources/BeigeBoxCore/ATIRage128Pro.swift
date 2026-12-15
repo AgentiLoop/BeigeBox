@@ -813,6 +813,10 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             guard width == 4 else { throw unsupported(offset) }
             return 0 // GUI_DEBUG0: only the default controls are supported.
         }
+        if base == 0x1720 {
+            guard width == 4 else { throw unsupported(offset) }
+            return 0 // WAIT_UNTIL: no event triggers are enabled in this subset.
+        }
         if base == 4 {
             guard !indirect else { throw unsupported(offset) }
             if registers[0] & 0x8000_0000 != 0 {
@@ -926,6 +930,16 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             guard width == 4, value == 0, pm4Packet.isEmpty, reg(0xF0) & 1 == 0 else {
                 throw EmulationError.configuration(String(format:
                     "Rage 128 Pro: unsupported GUI_DEBUG0 write offset=0x%04X width=%d busValue=0x%08X decodedWord=0x%08X indirect=%d",
+                    offset, width, value, value.byteSwapped, indirect ? 1 : 0))
+            }
+            return
+        }
+        if base == 0x1720 {
+            // ATI RRG-G04500-C pp. 3-238–3-240: zero enables no wait triggers.
+            // Do not consume pending PIO data or fabricate raster/DMA events.
+            guard width == 4, value == 0, reg(0xF0) & 1 == 0 else {
+                throw EmulationError.configuration(String(format:
+                    "Rage 128 Pro: unsupported WAIT_UNTIL write offset=0x%04X width=%d busValue=0x%08X decodedWord=0x%08X indirect=%d",
                     offset, width, value, value.byteSwapped, indirect ? 1 : 0))
             }
             return

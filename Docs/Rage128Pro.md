@@ -166,6 +166,45 @@ The build passed with linked-library deployment-target warnings. The full suite
 was not rerun for this increment; the earlier failures recorded below remain
 unresolved. No guest/native-driver or hardware-oracle validation was performed.
 
+Non-GUI pixel-cache flush
+
+PC_NGUI_CTLSTAT (0x0184) accepts low-byte requests (mask 0xFF), including
+zero, and reads as zero immediately. Accepted drawing already writes VRAM
+synchronously, so there is no dirty cache to drain. Flushes do not modify
+pixels, display state, engine registers, drawCount, or incomplete PM4 packets.
+PM4 status continues to report a partial packet until its remaining words arrive.
+This register is not added to the accepted PM4 register-packet destinations.
+
+Byte, halfword and word accesses use the existing little-endian register lanes
+through MMIO, its mirror and MM_INDEX/MM_DATA (including indirect I/O).
+Nonzero bits outside 0xFF, including writes setting busy bit 31, are rejected
+without changing state. Immediate zero readback, acceptance of every low-byte
+combination and rejection of other bits are bounded model policies, not verified
+hardware reserved-bit or timing behavior. PCI decode gates still apply.
+
+Reference checked for this increment: X.Org's NetBSD xsrc `r128_reg.h`,
+PC_NGUI_CTLSTAT definitions, gives offset 0x0184, FLUSH_ALL 0x00FF and BUSY
+bit 31. The `netbsd-7` `r128_accel.c` function `R128EngineFlush` performs a
+masked flush request followed by busy polling. These support the register
+encoding and normal driver sequence, not Tiger compatibility.
+
+```text
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_reg.h
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xf86-video-r128/dist/src/r128_accel.c
+```
+
+Six `Rage128CacheTests` passed on December 14, 2026 at 19:08:46. They cover
+flush/poll, all low-byte requests, completed pixels and state, partial PM4
+preservation/completion, aliases, byte lanes, rejected controls, reset and decode.
+The graphics regression command in the verification section passed 153 tests,
+with 2 skipped and zero failures at 19:09:14. Logs:
+`/tmp/rage128-cache-tests.log` and `/tmp/rage128-cache-graphics.log`.
+Build passed with linked-library deployment-target warnings. The full suite
+was not rerun; earlier recorded failures remain unresolved. No hardware-oracle
+or Tiger native-driver validation was performed for this increment.
+
+### 
+
 ### PM4 and triangles
 
 PM4_BUFFER_CNTL accepts disabled mode or 192-word PIO mode (0x10000000).

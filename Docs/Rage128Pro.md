@@ -494,7 +494,28 @@ Fresh disposable boot passed 0x34, then stopped at unsupported 0x130
 instructions (line 1215), with zero unmapped accesses (line 1264).
 RAM: /tmp/tiger-bus-cntl1.ram. No screenshot was produced. Boot exited;
 responsive GUI, correct colors and guest acceleration remain unverified.
-Next capture the exact 0x130 access and establish its supported semantics.
+Cycle 9 captured a direct width-4 write at 0x130, bus value 0x54200000
+(/tmp/tiger-host-path-diag.log:1181). Commit 4359ce9 retains HOST_PATH_CNTL
+timing/arbitration fields (mask 0x737F, excluding arbitration encoding 3).
+This is configuration readback, not bus timing or cache implementation;
+the zero reset value remains model policy, not the documented hardware default.
+ATI RRG-G04500-C pp. 3-149–3-151 was actually opened and searched in cycle 9:
+the manuals.plus transcription identified above, lines 8424–8531, gives
+timing fields 1:0, 3:2, 6:4, 14:12 and arbitration values 0–2 at 9:8.
+Cache controls and test reset remain rejected. Earlier unmatched chat
+citation identifiers must not be reused as evidence.
+
+Commit d6ad83e adds four regression tests for the captured write, policy
+fields, access lanes/mirrors/indirect I/O, atomic rejection and reset/PIO
+isolation (Tests/BeigeBoxCoreTests/Rage128HostPathTests.swift:1–111).
+Release build passed; 208 focused tests passed:
+/tmp/tiger-host-path-build.log and /tmp/tiger-host-path-tests.log.
+Fresh disposable boot passed 0x130, then stopped at unsupported 0x128
+(/tmp/tiger-host-path.log:1181), PC 0x0929D08C after 4,898,562,177
+instructions (line 1215), zero unmapped accesses (line 1264).
+RAM: /tmp/tiger-host-path.ram. No screenshot was produced; boot exited.
+Responsive GUI, correct colors and guest acceleration remain unverified.
+Next capture the exact 0x128 access and verify its semantics.
 The guest instruction's physical mapping remains unresolved; candidate-page
 disassembly from cycle 5 must not be treated as a verified mapping.
 

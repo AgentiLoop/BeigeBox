@@ -21,6 +21,9 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     private var paletteRead = 0, paletteWrite = 0
     private var pm4Packet: [UInt32] = []
     private var pm4Length = 0
+    private var offsetLocked = false
+    private var offsetPending = false
+    private var activeOffset: UInt32 = 0
 
     public init() {
         vram = UnsafeMutableRawPointer.allocate(byteCount: Self.vramSize, alignment: 16384)
@@ -40,6 +43,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         pll = [UInt32](repeating: 0, count: 16)
         cursorLocked = false
         activeCursor = [UInt32](repeating: 0, count: 3)
+        offsetLocked = false; offsetPending = false; activeOffset = 0
         registers[0x50 / 4] = 0x0400_0000
         registers[0xF8 / 4] = UInt32(Self.vramSize)
         palette = [UInt8](repeating: 0, count: 768)
@@ -748,10 +752,13 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x260, 0x264, 0x268:
             return reg(offset) | (cursorLocked ? 0x8000_0000 : 0)
         case 0x26C, 0x270: return reg(offset)
+        case 0x224, 0x228:
+            return reg(offset) | (offsetLocked ? 0x8000_0000 : 0)
+                | (offsetPending ? 0x4000_0000 : 0)
         case 0x08, 0xF0: return reg(offset)
         case 0x0C: return pll[try pllIndex()]
         case 0x00, 0x10, 0x14, 0x18, 0x1C, 0x50, 0x54, 0x58, 0xE0, 0xF8,
-             0x200, 0x204, 0x208, 0x20C, 0x224, 0x228, 0x22C:
+             0x200, 0x204, 0x208, 0x20C, 0x22C:
             return registers[offset / 4]
         case 0xB0: return UInt32(paletteWrite) | UInt32(paletteRead) << 16
         case 0x100: return memoryBase
@@ -876,7 +883,15 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             guard word & ~0xF == 0, word & 3 != 3, word >> 2 & 3 != 3 else { throw unsupported(base) }
             registers[base / 4] = word
         case 0xF8: registers[base / 4] = word & 0x03E0_0000
-        case 0x224: registers[base / 4] = word & 0x81FF_FFF8
+        case 0x224, 0x228:
+            put(base, word & (base == 0x224 ? 0x01FF_FFF8 : 0x3FFF_FFFF))
+            offsetLocked = word & 0x8000_0000 != 0
+            if base == 0x224 { offsetPending = true }
+            if !offsetLocked {
+                // Synchronous model policy: no horizontal/vertical blank clock.
+                activeOffset = reg(0x224)
+                offsetPending = false
+            }
         case 0x22C: registers[base / 4] = word & 0x3FF
         default: registers[base / 4] = word
         }
@@ -898,6 +913,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         put(0x200, UInt32(width / 8 - 1) << 16)
         put(0x208, UInt32(height - 1) << 16)
         put(0x224, 0); put(0x228, 0); put(0x22C, UInt32(width / 8))
+        offsetLocked = false; offsetPending = false; activeOffset = 0
         // The second aperture accepts CPU big-endian pixel words.
         put(0xE0, (reg(0xE0) & 3) | (bytes == 4 ? 2 : bytes == 2 ? 1 : 0) << 2)
         for index in 0..<256 {
@@ -919,8 +935,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     public func displayState() -> DisplayState? {
         let control = registers[0x50 / 4]
         guard control & 0x0700_0000 == 0x0300_0000, control & 0x000E_0003 == 0,
-              registers[0x54 / 4] & 0x400 == 0, registers[0x228 / 4] == 0,
-              registers[0x224 / 4] & 0x8000_0000 == 0 else { return nil }
+              registers[0x54 / 4] & 0x400 == 0, registers[0x228 / 4] == 0 else { return nil }
         let depth = Int(control >> 8 & 7)
         guard (2...6).contains(depth) else { return nil }
         let bytes = [0, 0, 1, 2, 2, 3, 4][depth]
@@ -928,7 +943,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         state.width = (Int(registers[0x200 / 4] >> 16 & 0xFF) + 1) * 8
         state.height = Int(registers[0x208 / 4] >> 16 & 0x7FF) + 1
         state.depth = depth
-        state.start = Int(registers[0x224 / 4] & 0x01FF_FFF8)
+        state.start = Int(activeOffset)
         state.pitch = Int(registers[0x22C / 4] & 0x3FF) * 8 * bytes
         guard state.pitch >= state.width * bytes,
               state.start + (state.height - 1) * state.pitch + state.width * bytes <= Self.vramSize else { return nil }

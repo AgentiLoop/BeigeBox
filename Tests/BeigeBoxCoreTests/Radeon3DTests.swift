@@ -27,6 +27,46 @@ final class Radeon3DTests: XCTestCase {
         return (0..<4).map { c.vram[offset + $0] }
     }
 
+    func testTiledRenderTargetRelocationDoesNotChangePixelsOrTouchNeighbors() throws {
+        // Tiger captures use this base with both 1600- and 832-pixel row pitches.
+        // Neither base is an integral tile-row offset at those pitches.
+        for pitch in [6400, 3328] {
+            let c = card(endian: 0, tiled: true)
+            let base = 0x599000
+            c.put(0x1C40, UInt32(base))
+            c.put(0x1C48, UInt32(pitch / 4) | 1 << 16)
+            for i in (base - 32768)..<(base + 32768) { c.vram[i] = 0xED }
+            try quad(c, color: 0xFF12_3456)
+            var expected = [UInt8](repeating: 0xED, count: 65536)
+            for y in 0..<4 { for x in 0..<4 {
+                // First tile: 256-byte rows, independently of the allocation base.
+                let relative = y * 256 + x * 4
+                for (k, byte) in [UInt8(0x56), 0x34, 0x12, 0xFF].enumerated() {
+                    expected[32768 + relative + k] = byte
+                }
+            } }
+            let actual = (base - 32768..<base + 32768).map { c.vram[$0] }
+            XCTAssertEqual(actual == expected, true, "relocated render target, pitch \(pitch)")
+        }
+    }
+
+    func testTiled2DCopyUsesIndependentSurfaceOrigins() throws {
+        let c = card(endian: 0)
+        let source = 0x599000, destination = 0x799000, pitch = 3328
+        c.put(0x146C, 0x42CC_36F3)
+        c.put(0x16E8, 0x3FFF_3FFF)
+        c.put(0x1428, UInt32(source / 1024) | UInt32(pitch / 64) << 22 | 1 << 30)
+        c.put(0x142C, UInt32(destination / 1024) | UInt32(pitch / 64) << 22 | 1 << 30)
+        for y in 0..<4 { for x in 0..<4 {
+            for k in 0..<4 { c.vram[source + y * 256 + x * 4 + k] = UInt8(1 + y * 16 + x * 4 + k) }
+        } }
+        c.put(0x140C, 4); c.put(0x1410, 4)
+        try c.drawRectangle()
+        for y in 0..<4 { for x in 0..<4 { for k in 0..<4 {
+            XCTAssertEqual(c.vram[destination + y * 256 + x * 4 + k], UInt8(1 + y * 16 + x * 4 + k))
+        } } }
+    }
+
     func testColorBufferEndianControlsEveryByteLane() throws {
         let expected: [[UInt8]] = [[0x33, 0x22, 0x11, 0xFF], [0x22, 0x33, 0xFF, 0x11],
                                   [0xFF, 0x11, 0x22, 0x33], [0x11, 0xFF, 0x33, 0x22]]

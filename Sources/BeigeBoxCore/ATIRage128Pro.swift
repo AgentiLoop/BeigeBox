@@ -809,6 +809,10 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
 
     private func readRegister(_ offset: Int, width: Int, indirect: Bool = false) throws -> UInt32 {
         let base = offset & ~3
+        if base == 0x16A0 {
+            guard width == 4 else { throw unsupported(offset) }
+            return 0 // GUI_DEBUG0: only the default controls are supported.
+        }
         if base == 4 {
             guard !indirect else { throw unsupported(offset) }
             if registers[0] & 0x8000_0000 != 0 {
@@ -913,6 +917,17 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let shift = registers[0x58 / 4] & 0x100 == 0 ? 2 : 0
             for component in 0..<3 { palette[index + component] = UInt8(truncatingIfNeeded: (word >> ((2 - component) * 8)) << shift) }
             paletteWrite = (paletteWrite + 1) & 255
+            return
+        }
+        if base == 0x16A0 {
+            // GUI_DEBUG0, ATI RRG-G04500-C pp. 3-245–3-246: 32-bit RW,
+            // all controls default to zero. Only the default mode is supported;
+            // nonzero debug/workaround controls must not be silently ignored.
+            guard width == 4, value == 0, pm4Packet.isEmpty, reg(0xF0) & 1 == 0 else {
+                throw EmulationError.configuration(String(format:
+                    "Rage 128 Pro: unsupported GUI_DEBUG0 write offset=0x%04X width=%d busValue=0x%08X decodedWord=0x%08X indirect=%d",
+                    offset, width, value, value.byteSwapped, indirect ? 1 : 0))
+            }
             return
         }
         let word = merge(try registerWord(base), offset: offset & 3, width: width, value: value)

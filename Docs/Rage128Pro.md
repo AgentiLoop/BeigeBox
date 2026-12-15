@@ -343,6 +343,31 @@ Register packets validate destinations first but do not roll back earlier
 triggers if a later write fails. Packets are capped at 4096 words. Accepted
 commands finish synchronously; status tracks incomplete packets.
 
+Empty PM4 end-of-list requests
+
+PM4_BUFFER_DL_WPTR (0x0714) accepts word writes of zero or DL_DONE
+(bit 31) with a zero pointer. DL_DONE rejects while a PIO packet is incomplete;
+it never discards that packet or acknowledges unexecuted DMA. Readback retains
+the accepted word. Mirrors and indirect accesses share the register; full reset
+clears it, and held GUI reset rejects writes. Nonzero pointers, other bits and
+partial writes remain unsupported. These are bounded model policies, not a DMA
+implementation or hardware-verified flush/readback semantics.
+
+X.Org's r128_reg.h in NetBSD xsrc defines the address and DL_DONE at lines
+1005–1006 (one-based). It was retrieved for this increment; earlier chat citation
+markers without retrievable results were invalid. The header establishes the
+encodings, not the model's retention or rejection policies.
+
+On December 14, 2026, the release build and 18 flush/reset/cache tests passed.
+A separate Tiger clone without XPostFacto passed the previous 0x714 stop and
+stopped next at unsupported 0x710, PC 0x1FAE36D4. Logs:
+`/tmp/tiger-pm4-flush-build.log`, `/tmp/tiger-pm4-flush-tests.log`, and
+`/tmp/tiger-pm4-flush.log`; RAM: `/tmp/tiger-pm4-flush.ram`.
+No screenshot was produced. GUI, native-driver completion, colors and guest
+acceleration remain unverified.
+
+### 
+
 ### Single-texture subset
 
 - One linear, tightly packed, power-of-two image, up to 1024 by 1024 pixels.

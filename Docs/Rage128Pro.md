@@ -537,8 +537,29 @@ instructions (line 1215); zero unmapped accesses (line 1264).
 RAM: /tmp/tiger-hw-debug.ram. No screenshot was produced; boot exited.
 GUI, colors and guest acceleration remain unverified. This cycle improves
 diagnostics and bounded coverage but does not advance the boot boundary.
-Next investigate the four unknown HW_DEBUG controls using other primary
-driver sources or guest-driver analysis; the available manual is insufficient.
+Cycle 11 adds an explicitly approximate compatibility latch for observed
+HW_DEBUG bits 16, 19, 21 and 22, alongside bit 3 (mask 0x00690008).
+Commit 3f44627 changes readback only; the four bits' hardware effects remain
+unknown and unimplemented. This is not hardware-accurate debug emulation.
+Implementation: Sources/BeigeBoxCore/ATIRage128Pro.swift:949–961.
+Commit 7df79be updates rejection/retention tests and adds independent-bit
+and halfword-lane coverage. Release build passed; 213 focused tests passed
+(/tmp/tiger-debug-latch-build.log, /tmp/tiger-debug-latch-tests.log).
+
+Source checked during cycle 11: ATI RRG-G04500-C Rev 1.01 transcription
+at manuals.plus/m/3c905b1ae7b627e49575c36787fa1f9f035cf1fbf24730c62caf8a473ce4eb96.
+The returned web.open text at line 7658 marks HW_DEBUG RW; lines 7764–7796
+leave those four bits undescribed. This supports register accessibility,
+not the assumption that the bits have no effects. Earlier unmatched chat
+citations are not evidence; this check does not retroactively verify them.
+
+The disposable boot passed 0x128 and stopped at unsupported 0x16A0
+(/tmp/tiger-debug-latch.log:1181), PC 0x0929D08C after 4,921,867,928
+instructions (1215), zero unmapped accesses (1264).
+RAM: /tmp/tiger-debug-latch.ram. No screenshot was produced; boot exited.
+GUI, correct colors and guest acceleration remain unverified.
+Next inspect the exact 0x16A0 access and its register behavior. The opaque
+HW_DEBUG latch remains a hardware-fidelity limitation requiring research.
 The guest instruction's physical mapping remains unresolved; candidate-page
 disassembly from cycle 5 must not be treated as a verified mapping.
 

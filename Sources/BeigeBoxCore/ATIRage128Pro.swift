@@ -777,7 +777,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     }
 
     private func registerWord(_ offset: Int) throws -> UInt32 {
-        if Self.renderRegisters.contains(offset) || offset == 0x0704 { return reg(offset) }
+        if Self.renderRegisters.contains(offset) || offset == 0x0704 || offset == 0x0714 { return reg(offset) }
         if offset == 0x07B8 { return 192 | (pm4Packet.isEmpty ? 0 : 1 << 16) }
         if Self.engineRegisters.contains(offset) { return engineValue(offset) }
         if offset == 0x1740 { return 64 } // All accepted commands complete synchronously.
@@ -838,7 +838,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         // and FIFO submissions until software explicitly releases GUI reset.
         if reg(0xF0) & 1 != 0,
            Self.engineRegisters.contains(base) || Self.renderRegisters.contains(base)
-            || base == 0x1000 || base == 0x1004 || base == 0x0704 {
+            || base == 0x1000 || base == 0x1004 || base == 0x0704 || base == 0x0714 {
             throw unsupported(base)
         }
         if base == 0x0C {
@@ -853,6 +853,15 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         if base == 0x1000 || base == 0x1004 {
             guard width == 4 else { throw unsupported(offset) }
             try receivePM4(value.byteSwapped)
+            return
+        }
+        if base == 0x0714 {
+            // PM4_BUFFER_DL_WPTR: accept only an empty-list DL_DONE request.
+            // No DMA pointer advance or partial-packet completion is fabricated.
+            let word = value.byteSwapped
+            guard width == 4, word & 0x7FFF_FFFF == 0,
+                  word == 0 || pm4Packet.isEmpty else { throw unsupported(offset) }
+            put(base, word)
             return
         }
         if base == 0x0704 {

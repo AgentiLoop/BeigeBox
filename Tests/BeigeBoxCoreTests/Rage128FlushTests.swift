@@ -59,6 +59,76 @@ final class Rage128FlushTests: XCTestCase {
         try write(card, 0x714, 0x8000_0000)
         XCTAssertEqual(try read(card, 0x7B8), 192)
     }
+    func testGuestPointerResetSequence() throws {
+        let card = try card()
+        let draws = card.drawCount
+        try write(card, 0x714, 0x8000_0000)
+        try write(card, 0x714, read(card, 0x710))
+        try write(card, 0x704, read(card, 0x704) | 0x0800_0000)
+        XCTAssertEqual(try read(card, 0x704), 0x0800_0000)
+        for offset: UInt32 in [0x704, 0x710, 0x714, 0x700] {
+            try write(card, offset, 0)
+            XCTAssertEqual(try read(card, offset), 0)
+        }
+        try write(card, 0x714, 0x8000_0000)
+        XCTAssertEqual(try read(card, 0x7B8), 192)
+        XCTAssertEqual(card.drawCount, draws)
+    }
+
+    func testNoUpdatePreservesPartialPIOPacketAndDoesNotAdvanceReadPointer() throws {
+        let card = try card()
+        try write(card, 0x704, 0x1000_0000)
+        try write(card, 0x1000, 0x147C / 4)
+        try write(card, 0x704, 0x1800_0000)
+        XCTAssertEqual(try read(card, 0x704), 0x1800_0000)
+        XCTAssertNotEqual(try read(card, 0x7B8) & 0x10000, 0)
+        try write(card, 0x1004, 0x1234_5678)
+        XCTAssertEqual(try read(card, 0x147C), 0x1234_5678)
+        XCTAssertEqual(try read(card, 0x710), 0)
+        try write(card, 0x1000, 0x147C / 4)
+        try write(card, 0x704, 0x1000_0000)
+        XCTAssertNotEqual(try read(card, 0x7B8) & 0x10000, 0)
+        try write(card, 0x704, 0)
+        XCTAssertEqual(try read(card, 0x7B8), 192)
+        XCTAssertThrowsError(try write(card, 0x1004, 0))
+    }
+
+    func testResetPointersRejectDMAAndPartialWrites() throws {
+        let card = try card()
+        for offset: UInt32 in [0x700, 0x710] {
+            for value: UInt32 in [1, 0x0200_0000, .max] {
+                XCTAssertThrowsError(try write(card, offset, value))
+            }
+            for width in [1, 2] {
+                XCTAssertThrowsError(try card.memoryWrite(base + offset, width: width, value: 0))
+            }
+            XCTAssertEqual(try read(card, offset + 0x2000), 0)
+            try write(card, 0, offset)
+            XCTAssertEqual(try read(card, 4), 0)
+            try write(card, 4, 0)
+            try write(card, 0xF0, 1)
+            XCTAssertThrowsError(try write(card, offset, 0))
+            try write(card, 0xF0, 0)
+        }
+    }
+
+    func testUnsupportedModesDoNotDiscardPacket() throws {
+        let card = try card()
+        try write(card, 0x704, 0x1800_0000)
+        try write(card, 0x1000, 0x147C / 4)
+        for value: UInt32 in [1, 0x2000_0000, 0x2800_0000, .max] {
+            XCTAssertThrowsError(try write(card, 0x704, value))
+            XCTAssertEqual(try read(card, 0x704), 0x1800_0000)
+            XCTAssertNotEqual(try read(card, 0x7B8) & 0x10000, 0)
+        }
+        for width in [1, 2] {
+            XCTAssertThrowsError(try card.memoryWrite(base + 0x704, width: width, value: 0))
+        }
+        try write(card, 0x1004, 0x1234_5678)
+        XCTAssertEqual(try read(card, 0x147C), 0x1234_5678)
+    }
+
+
 
     func testResetAndDecodingGates() throws {
         let card = try card()

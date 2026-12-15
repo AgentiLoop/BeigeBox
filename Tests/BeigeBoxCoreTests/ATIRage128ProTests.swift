@@ -212,7 +212,7 @@ final class ATIRage128ProTests: XCTestCase {
         let card = try configured()
         XCTAssertEqual(try get(card, 0x1740), 64)
         XCTAssertThrowsError(try set(card, 0x1740, 1))
-        for offset: UInt32 in [0x1838, 0x0700, 0x34] {
+        for offset: UInt32 in [0x1838, 0x0708, 0x34] {
             XCTAssertThrowsError(try set(card, offset, 1))
             XCTAssertThrowsError(try get(card, offset))
         }

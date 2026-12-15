@@ -1149,6 +1149,20 @@ struct BeigeBoxCommand {
                   : "Instruction budget exhausted; this is not a successful OS boot.")
         } catch {
             print("STOP: \(error)")
+            let instruction = (try? cpu.fetchInstruction()).map(hex) ?? "unavailable"
+            print("Fault instruction: pc=\(hex(cpu.pc)) opcode=\(instruction)")
+            let code = (0..<16).map { offset in
+                cpu.peek(cpu.pc &+ UInt32(offset * 4), width: 4).map(hex) ?? "unmapped"
+            }
+            print("Fault code: " + code.joined(separator: " "))
+            var stack = cpu.gpr[1]
+            for _ in 0..<16 {
+                guard stack & 3 == 0, let next = cpu.peek(stack, width: 4),
+                      let link = cpu.peek(stack &+ 8, width: 4) else { break }
+                print("Fault stack: \(hex(stack)) lr=\(hex(link))")
+                guard next > stack, UInt64(next) - UInt64(stack) <= 0x100000 else { break }
+                stack = next
+            }
             dumpRing()
             print("Recent attempted instructions:")
             for k in 0..<32 {

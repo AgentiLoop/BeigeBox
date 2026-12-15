@@ -93,3 +93,17 @@ same recipe (/tmp/tiger-slot.log, /tmp/tiger-slot.ram, /tmp/tiger-slot.ati):
 Not yet verified: input, colour correctness against known guest pixels, whether
 ATIRagePro's IOAccelerator/OpenGL path draws (all logged engine writes came from
 the NDRV's address range), and Quartz behaviour beyond the Finder.
+
+## Display identity and Quartz Extreme (user report 2026-12-15)
+
+Live session: System Profiler no longer crashes; it lists ATY,mach64_3DUPro, slot F1,
+16 MB, device 0x4750, 1152x870 @ 75 Hz, 16-bit, Quartz Extreme Not Supported; the
+Displays pane was titled "Multiple Scan Display". Direct boot never runs the card's
+FCode, which is what publishes "EDID", so the NDRV used the 0x623 sense code.
+The next commit adds "EDID" to the direct-boot node: a headless boot of the same
+disk then starts at 1280x1024 and guest RAM contains "BeigeBox 21" (8 UTF-16
+copies, none before). The Displays pane title itself was not OCR-checked.
+
+Quartz Extreme "Not Supported" is expected for this card: Tiger's Quartz Extreme
+needs an AGP Radeon/GeForce-class GPU with OpenGL texture-rectangle support; a PCI
+Rage Pro does not qualify on real hardware either. It is not an emulator defect.

@@ -298,7 +298,7 @@ final class DirectBootTests: XCTestCase {
                         12: ["AAPL,address", "AAPL,interrupts", "device_type", "interrupts", "name", "reg"],
                         13: ["#address-cells", "#size-cells", "AAPL,address", "assigned-addresses", "compatible", "device_type", "name", "ranges", "reg"],
                         14: ["device_type", "name"], 15: ["device_type", "name"], 16: ["device_type", "name"],
-                        17: ["auto-boot?", "boot-device", "boot-file", "default-boot-device", "input-device",
+                        17: ["auto-boot?", "boot-args", "boot-device", "boot-file", "default-boot-device", "input-device",
                              "name", "nvramrc", "output-device", "use-nvramrc?"],
                         18: ["device_type", "name"], 19: ["cd", "disk", "name", "screen"],
                         20: ["device_type", "name", "reg"],

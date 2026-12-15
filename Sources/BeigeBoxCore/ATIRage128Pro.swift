@@ -37,7 +37,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         memoryBase = 0; registerBase = 0; ioBase = 0; command = 0x80
         config = [UInt8](repeating: 0, count: 256)
         registers = [UInt32](repeating: 0, count: 0x800)
-        pll = [UInt32](repeating: 0, count: 10)
+        pll = [UInt32](repeating: 0, count: 16)
         cursorLocked = false
         activeCursor = [UInt32](repeating: 0, count: 3)
         registers[0x50 / 4] = 0x0400_0000
@@ -706,13 +706,13 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         if !triangles.isEmpty { drawCount &+= 1 }
     }
 
-    private var pll = [UInt32](repeating: 0, count: 10)
+    private var pll = [UInt32](repeating: 0, count: 16)
 
     // Primary pixel-clock programming subset; encodings from X.Org r128_reg.h.
     // There is no oscillator, lock delay or raster clock in this register model.
     private func pllIndex() throws -> Int {
         let index = Int(reg(0x08) & 0x3F)
-        guard (2...9).contains(index) else { throw unsupported(0x0C) }
+        guard (2...9).contains(index) || index == 15 else { throw unsupported(0x0C) }
         return index
     }
 
@@ -726,6 +726,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 3: mask = 0x0000_83FF // Reference divider and atomic-update request.
         case 4...7: mask = 0x0007_07FF // Feedback and post divider.
         case 8: mask = 0x0000_0303 // VCLK source and ECP divider.
+        case 15: mask = 0x0003_0000 // MCLK FORCE_GCP and FORCE_PIPE3D_CP; no clock timing.
         default: mask = 0 // Only disabled HTOTAL adjustment is implemented.
         }
         guard word & ~mask == 0 else { throw unsupported(0x0C) }
@@ -747,7 +748,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x260, 0x264, 0x268:
             return reg(offset) | (cursorLocked ? 0x8000_0000 : 0)
         case 0x26C, 0x270: return reg(offset)
-        case 0x08: return reg(offset)
+        case 0x08, 0xF0: return reg(offset)
         case 0x0C: return pll[try pllIndex()]
         case 0x00, 0x10, 0x14, 0x18, 0x1C, 0x50, 0x54, 0x58, 0xE0, 0xF8,
              0x200, 0x204, 0x208, 0x20C, 0x224, 0x228, 0x22C:
@@ -782,6 +783,13 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
 
     private func writeRegister(_ offset: Int, width: Int, value: UInt32, indirect: Bool = false) throws {
         let base = offset & ~3
+        // Bounded reset policy: retain programmed state, but reject engine writes
+        // and FIFO submissions until software explicitly releases GUI reset.
+        if reg(0xF0) & 1 != 0,
+           Self.engineRegisters.contains(base) || Self.renderRegisters.contains(base)
+            || base == 0x1000 || base == 0x1004 || base == 0x0704 {
+            throw unsupported(base)
+        }
         if base == 0x0C {
             try writePLL(offset, width: width, value: value)
             return
@@ -824,6 +832,14 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         }
         let word = merge(try registerWord(base), offset: offset & 3, width: width, value: value)
         switch base {
+        case 0xF0:
+            guard word & ~1 == 0 else { throw unsupported(base) }
+            if word & 1 != 0 {
+                // Model policy: cancel pending work without erasing completed pixels
+                // or programmed engine, display and PM4 mode registers.
+                pm4Packet.removeAll(keepingCapacity: true); pm4Length = 0
+            }
+            put(base, word)
         case 0x184:
             // Flush requests complete immediately; do not drain an unfinished PM4 packet.
             // Other controls, including writes setting BUSY, are outside this subset.

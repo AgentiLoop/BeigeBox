@@ -1021,8 +1021,17 @@ struct BeigeBoxCommand {
             let body: (PowerPC750) -> Void = { cpu in
                 if watchHits < 256 && watchpoints.contains(cpu.pc) {
                     watchHits += 1
-                    print("WATCH[\(cpu.retired)] pc=\(hex(cpu.pc)) lr=\(hex(cpu.lr)) " +
-                          (3...10).map { "r\($0)=\(hex(cpu.gpr[$0]))" }.joined(separator: " "))
+                    print("WATCH[\(cpu.retired)] pc=\(hex(cpu.pc)) lr=\(hex(cpu.lr)) msr=\(hex(cpu.msr)) srr0=\(hex(cpu.srr0)) dar=\(hex(cpu.dar)) " +
+                          (0...10).map { "r\($0)=\(hex(cpu.gpr[$0]))" }.joined(separator: " "))
+                    var stack = cpu.gpr[1], frames: [String] = []
+                    for _ in 0..<16 {
+                        guard stack & 3 == 0, let next = cpu.peek(stack, width: 4),
+                              let link = cpu.peek(stack &+ 8, width: 4) else { break }
+                        frames.append("\(hex(stack)):\(hex(link))")
+                        guard next > stack, UInt64(next) - UInt64(stack) <= 0x100000 else { break }
+                        stack = next
+                    }
+                    print("WATCH stack " + frames.joined(separator: " "))
                     fflush(stdout)
                 }
                 if snapEvery > 0 && cpu.retired % snapEvery == 0 && cpu.retired > 0 {

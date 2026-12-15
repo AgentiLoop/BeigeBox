@@ -279,12 +279,12 @@ public final class OpenFirmwareClient {
                  "reg": cell(0x6_0000) + cell(0x2_0000)]
         ]
         if machine.displayCard == .rage128Pro {
-            let path = "/pci/pci1002,5046@E"
+            let path = "/pci/ATY,Rage128Ps@E"
             packagePaths.removeValue(forKey: "/ATY,mach64_3DUPro")
             packagePaths[path] = 6
             properties[19]?["screen"] = text(path)
-            properties[6]?["name"] = text("pci1002,5046")
-            properties[6]?["compatible"] = text("pci1002,5046")
+            properties[6]?["name"] = text("ATY,Rage128Ps")
+            properties[6]?["compatible"] = text("ATY,Rage128Ps") + text("pci1002,5046")
             properties[6]?["vendor-id"] = cell(0x1002)
             properties[6]?["device-id"] = cell(UInt32(ATIRage128Pro.deviceID))
             properties[6]?["class-code"] = cell(0x038000)

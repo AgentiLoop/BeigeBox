@@ -96,8 +96,8 @@ extension ATIRadeon7000 {
     }
 
     private func address(_ base: Int, _ pitch: Int, _ tiled: Bool, x: Int, y: Int, bpp: Int) -> Int {
-        let linear = base + y * pitch + x * bpp
-        return tiled ? Self.macroTiled(linear, pitch: pitch) : linear
+        let relative = y * pitch + x * bpp
+        return base + (tiled ? Self.macroTiled(relative, pitch: pitch) : relative)
     }
 
     private func engineFault(_ what: String) -> EmulationError {

@@ -791,7 +791,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x224, 0x228:
             return reg(offset) | (offsetLocked ? 0x8000_0000 : 0)
                 | (offsetPending ? 0x4000_0000 : 0)
-        case 0x08, 0xF0: return reg(offset)
+        case 0x08, 0x30, 0xF0: return reg(offset)
         case 0x0C: return pll[try pllIndex()]
         case 0x00, 0x10, 0x14, 0x18, 0x1C, 0x50, 0x54, 0x58, 0xE0, 0xF8,
              0x200, 0x204, 0x208, 0x20C, 0x22C:
@@ -917,6 +917,11 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         }
         let word = merge(try registerWord(base), offset: offset & 3, width: width, value: value)
         switch base {
+        case 0x30:
+            // Retain BUS_MASTER_DIS only. Neither value enables unimplemented DMA;
+            // nonzero display-list pointers and DMA modes remain rejected.
+            guard word & ~0x40 == 0 else { throw unsupported(base) }
+            put(base, word)
         case 0xF0:
             guard word & ~1 == 0 else { throw unsupported(base) }
             if word & 1 != 0 {

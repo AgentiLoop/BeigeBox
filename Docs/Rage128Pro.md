@@ -436,11 +436,26 @@ accesses were tolerated. Evidence: /tmp/tiger-bus-control.log:1181,1215,1264;
 RAM: /tmp/tiger-bus-control.ram. No screenshot was produced. GUI, colors
 and guest acceleration remain unverified.
 
-Next resolve the new stopped instruction and its bus-control value before
-expanding the supported mask. The register dump includes r3=0x40A3B371
-and r5=0x71B3A340 (log lines 1218–1219), but these alone do not prove the
-access width or value. Candidate physical-page disassembly did not resolve
-the stopped instruction; do not treat those candidates as a verified mapping.
+Cycle 6 adds rejection diagnostics without widening the accepted control mask
+(Sources/BeigeBoxCore/ATIRage128Pro.swift:923–928). Two regression tests
+check full-word and indirect byte-lane diagnostics and preserved state
+(Tests/BeigeBoxCoreTests/Rage128BusControlTests.swift:76–106).
+
+Release build passed; 196 DirectBootTests|Rage128 tests passed. A fresh
+disposable Tiger boot captured a direct four-byte write at offset 0x0030:
+busValue=0x40A3B371, mergedWord=0x71B3A340, previousWord=0x00000000,
+indirect=0. This is device-dispatch evidence, not an inferred register value.
+Evidence: /tmp/tiger-bus-access.log:1181. The boot stopped at PC 0x092ED08C
+after 5,079,162,006 retired instructions (line 1215), with zero survey
+unmapped accesses (line 1264). RAM: /tmp/tiger-bus-access.ram.
+Build/test logs: /tmp/tiger-bus-access-build.log and
+/tmp/tiger-bus-access-tests-fixed.log. No screenshot was produced;
+responsive GUI, colors and guest acceleration remain unverified.
+
+Next validate the fields of the decoded BUS_CNTL word 0x71B3A340 against
+primary register documentation before implementing additional controls.
+The guest instruction's physical mapping remains unresolved; candidate-page
+disassembly from cycle 5 must not be treated as a verified mapping.
 
 ### 
 

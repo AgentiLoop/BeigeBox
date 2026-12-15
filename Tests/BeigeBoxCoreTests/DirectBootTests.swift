@@ -291,6 +291,43 @@ final class DirectBootTests: XCTestCase {
         }
     }
 
+    func testPCIClassCodesReachClientBuffersInBothGraphicsModes() throws {
+        let (url, _) = try medium()
+        defer { try? FileManager.default.removeItem(at: url) }
+        for software in [false, true] {
+            let machine = try machine()
+            machine.softwareDrawing = software
+            let (client, _) = try OpenFirmwareClient.boot(machine: machine, image: url, mode: .flat)
+            for (offset, byte) in (Array("class-code".utf8) + [0]).enumerated() {
+                try machine.bus.write(0x4000 + UInt32(offset), width: 1, value: UInt32(byte))
+            }
+            var node = try service("child", [21], machine: machine, client: client)
+            var visited = Set<UInt32>()
+            while node != 0 {
+                XCTAssertTrue(visited.insert(node).inserted, "PCI sibling cycle")
+                guard visited.count <= 2 else { XCTFail("Unexpected PCI child"); break }
+                let expected: UInt32
+                switch node {
+                case 13: expected = (try machine.heathrow.read(offset: 8, width: 4)).byteSwapped >> 8
+                case 6: expected = (try machine.video.read(offset: 8, width: 4)).byteSwapped >> 8
+                default: XCTFail("Unexpected PCI node \(node)"); return
+                }
+                XCTAssertEqual(try service("getproplen", [node, 0x4000], machine: machine, client: client), 4)
+                try machine.bus.write(0x5000, value: 0xDEAD_BEEF)
+                try machine.bus.write(0x5004, value: 0xA5A5_A5A5)
+                XCTAssertEqual(try service("getprop", [node, 0x4000, 0x5000, 4],
+                                           machine: machine, client: client), 4)
+                XCTAssertEqual(try (0..<4).map { UInt8(try machine.bus.read(0x5000 + UInt32($0), width: 1)) },
+                               be32(expected))
+                XCTAssertEqual(try machine.bus.read(0x5004), 0xA5A5_A5A5)
+                // SPDisplaysReporter's faulting lhz must read a real non-display class for mac-io.
+                if node == 13 { XCTAssertEqual(try machine.bus.read(0x5000, width: 2), 0x00FF) }
+                node = try service("peer", [node], machine: machine, client: client)
+            }
+            XCTAssertEqual(visited, Set<UInt32>([6, 13]))
+        }
+    }
+
     func testFirmwareTrueColorFramebufferPitchAndByteOrder() throws {
         let (url, _) = try medium()
         defer { try? FileManager.default.removeItem(at: url) }

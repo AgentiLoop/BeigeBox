@@ -186,9 +186,16 @@ final class DirectBootTests: XCTestCase {
         XCTAssertNotEqual(card.command & 2, 0)
         let base = OpenFirmwareClient.rage128FramebufferBase
         XCTAssertEqual(try interpret("frame-buffer-adr", returns: 2, machine: machine, client: client), [0, base])
-        for path in ["screen", "/pci/pci1002,5046@E"] {
+        for path in ["screen", "/pci/ATY,Rage128Ps@E"] {
             let result = try interpret("\" \(path)\" open-dev ihandle>phandle", returns: 2, machine: machine, client: client)
             XCTAssertEqual(result, [0, 6])
+        }
+        for (name, value) in [("name", "ATY,Rage128Ps\0"),
+                              ("compatible", "ATY,Rage128Ps\0pci1002,5046\0")] {
+            let result = try interpret("\" \(name)\" 6 get-package-property", returns: 4, machine: machine, client: client)
+            XCTAssertEqual(Array(result.prefix(3)), [0, 0, UInt32(value.utf8.count)])
+            XCTAssertEqual(Array(machine.bus.ram[Int(result[3])..<(Int(result[3]) + Int(result[2]))]),
+                           Array(value.utf8))
         }
         XCTAssertEqual(try interpret("\" stdout\" 2 get-package-property drop decode-int nip nip ihandle>phandle",
                                      returns: 2, machine: machine, client: client), [0, 6])

@@ -62,16 +62,64 @@ host-GPU acceleration, complete OpenGL support, or Quartz Extreme.
 
 ### 2D rectangle engine
 
-Register-driven solid fills and VRAM-to-VRAM copies support indexed 8-bit,
-RGB555, RGB565, and 32-bit pixels, ternary raster operations, write masks,
-destination scissors, surface offsets/pitches, coordinate aliases, and
-directional overlapping copies. Source-dependent operations require a color
-VRAM source; brush-dependent operations require a solid brush. Width writes at
-DST_WIDTH, DST_HEIGHT_WIDTH, or DST_WIDTH_HEIGHT trigger drawing.
+Register-driven solid fills, 8x8 monochrome pattern fills and VRAM-to-VRAM
+copies support indexed 8-bit, RGB555, RGB565, and 32-bit pixels, ternary raster
+operations, write masks, destination scissors, surface offsets/pitches,
+coordinate aliases, and directional overlapping copies. Source-dependent
+operations require a color VRAM source. Brush-dependent operations accept a
+solid brush or the monochrome modes below. Width writes at DST_WIDTH,
+DST_HEIGHT_WIDTH, or DST_WIDTH_HEIGHT trigger drawing.
 
 Surface bounds are checked first. Unsupported brush/source modes, tiled
 surfaces and auxiliary clipping fail explicitly. Accepted operations finish
 synchronously; GUI_STAT reports 64 free FIFO slots.
+
+#### 8x8 monochrome brushes
+
+Brush types 0 and 1 select opaque foreground/background and transparent
+background respectively. BRUSH_DATA0/1 (0x1480/0x1484) hold eight pattern rows;
+the model maps each word's low-to-high bytes to four successive rows.
+DP_BRUSH_FRGD_CLR/BKGD_CLR (0x147C/0x1478) supply packed destination colors.
+Master-control bit 14 (DP_DATATYPE bit 30) selects LSB-first when set and
+MSB-first when clear within each row byte.
+
+BRUSH_Y_X (0x1474) accepts X phase in bits 2:0 and Y phase in bits 10:8.
+The model adds these phases to destination coordinates modulo eight, without
+restarting at clipping boundaries or when traversal direction changes.
+Other offset bits are retained on write but reject a draw using the pattern.
+Transparent zero bits preserve destination pixels even for pattern-independent
+ROPs. Nontransparent pixels use the existing source comparison, ternary ROP,
+and write-mask path. Opaque patterns are ignored when the ROP does not use them.
+All surface validation still happens before writes; these new registers share
+word-only writes, mirrors, indirect I/O, PM4 and reset with the rectangle engine.
+
+Reference cross-check: X.Org `r128_reg.h` defines brush selectors and byte
+order; `r128_accel.c` functions `R128SetupForMono8x8PatternFill` and
+`R128SubsequentMono8x8PatternFillRect` program the two words, colors and
+`(patterny << 8) | patternx`. XAA's `XAA.HOWTO` describes byte bit order and
+screen-relative offsets; `xaaFillRect.c` negates the requested origin modulo
+eight before passing it to the driver. Addition of the phase is inferred from
+that caller/driver pairing. These references do not establish hardware-exact
+reserved-bit behavior, all transparency/ROP combinations, timing or Tiger
+compatibility. Master-control brush-load side effects are not modeled.
+
+```text
+https://raw.githubusercontent.com/NetBSD/xsrc/trunk/external/mit/xf86-video-r128/dist/src/r128_reg.h
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xf86-video-r128/dist/src/r128_accel.c
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xorg-server/dist/hw/xfree86/xaa/XAA.HOWTO
+https://raw.githubusercontent.com/NetBSD/xsrc/netbsd-7/external/mit/xorg-server/dist/hw/xfree86/xaa/xaaFillRect.c
+```
+
+Six tests in `Tests/BeigeBoxCoreTests/Rage128BrushTests.swift` passed on
+December 14, 2026. They cover all supported depths, both byte bit orders, all
+64 phases, transparency, clipping, four directions, ROP/write masks, comparison,
+register routing, reset and atomic rejection/recovery. The older rejection
+test now uses unsupported color-brush type 10 instead of newly supported type 0.
+The graphics regression command in the verification section passed 147 tests,
+2 skipped, zero failures at 18:58:09. Logs: `/tmp/rage128-brush-tests.log` and
+`/tmp/rage128-brush-graphics-final.log`. Build passed with linked-library
+minimum-deployment warnings. The full suite was not rerun; its earlier failures
+remain unresolved. No hardware-oracle or Tiger native-driver test was performed.
 
 #### Source color comparison
 
@@ -254,7 +302,8 @@ PLLs remain unsupported.
 Drawing does not support mipmaps, multitexturing, border colors, paletted or
 compressed textures, stencil, fog, dithering, antialiasing, points/lines,
 indexed vertices, DMA/ring fetching, PM4 microcode, context save/restore,
-host-data blits, or patterned brushes. Nonzero 3D window offsets are rejected.
+host-data blits, color patterns, or monochrome brushes other than 8x8.
+Nonzero 3D window offsets are rejected.
 Context aliases and hardware rounding/coverage remain unverified; linear depth
 is not a substitute for native-driver tiled depth.
 

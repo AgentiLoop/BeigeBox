@@ -217,7 +217,7 @@ final class DirectBootTests: XCTestCase {
             XCTAssertEqual(result, [0, 6])
         }
         for (name, value) in [("name", "ATY,Rage128Ps\0"),
-                              ("compatible", "ATY,Rage128Ps\0pci1002,5046\0")] {
+                              ("compatible", "ATY,Rage128Ps\0pci1002,5046\0"), ("AAPL,slot-name", "B1\0")] {
             let result = try interpret("\" \(name)\" 6 get-package-property", returns: 4, machine: machine, client: client)
             XCTAssertEqual(Array(result.prefix(3)), [0, 0, UInt32(value.utf8.count)])
             XCTAssertEqual(Array(machine.bus.ram[Int(result[3])..<(Int(result[3]) + Int(result[2]))]),
@@ -363,7 +363,7 @@ final class DirectBootTests: XCTestCase {
                         2: ["bootargs", "bootpath", "machargs", "memory", "mmu", "name", "stdout"],
                         3: ["device_type", "name", "reg"],
                         4: ["model", "name"], 5: ["device_type", "name"],
-                        6: ["AAPL,address", "AAPL,interrupts", "address", "assigned-addresses", "class-code", "compatible",
+                        6: ["AAPL,address", "AAPL,interrupts", "AAPL,slot-name", "address", "assigned-addresses", "class-code", "compatible",
                             "depth", "device-id", "device_type", "height", "interrupts", "linebytes",
                             "name", "reg", "revision-id", "vendor-id", "width"],
                         7: ["AAPL,address", "device_type", "name"],

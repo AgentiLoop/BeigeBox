@@ -233,6 +233,11 @@ public final class OpenFirmwareClient {
                  "assigned-addresses": cell(0x8200_9010) + cell(0) + cell(Self.displayBase) + cell(0) + cell(0x100_0000)
                     + cell(0x8200_9018) + cell(0) + cell(Self.displayRegisterBase) + cell(0) + cell(0x1000),
                  "interrupts": cell(UInt32(Machine.videoInterrupt)), "AAPL,interrupts": cell(UInt32(Machine.videoInterrupt)),
+                 // A real Beige G3's firmware gives the onboard Rage Pro (@12) slot name F1
+                 // and a card at @E B1 (macrumors.com thread 2303689, page 3, .properties
+                 // dump). Tiger's ATI NDRV reads it at open and reports "Get interrupt
+                 // function error" / "Not usable" when it is missing.
+                 "AAPL,slot-name": text("F1"),
                  "AAPL,address": cell(Self.displayFramebufferBase), "address": cell(Self.displayFramebufferBase),
                  "width": cell(UInt32(Self.displayWidth)), "height": cell(UInt32(Self.displayHeight)),
                  "depth": cell(UInt32(Self.displayDepth)),
@@ -303,6 +308,7 @@ public final class OpenFirmwareClient {
                 + cell(0) + cell(ATIRage128Pro.registerApertureSize)
             properties[6]?["address"] = cell(Self.rage128FramebufferBase)
             properties[6]?["AAPL,address"] = cell(Self.rage128FramebufferBase)
+            properties[6]?["AAPL,slot-name"] = text("B1")
             properties[6]?.removeValue(forKey: "interrupts")
             properties[6]?.removeValue(forKey: "AAPL,interrupts")
         }

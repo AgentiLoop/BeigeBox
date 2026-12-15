@@ -791,7 +791,7 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x224, 0x228:
             return reg(offset) | (offsetLocked ? 0x8000_0000 : 0)
                 | (offsetPending ? 0x4000_0000 : 0)
-        case 0x08, 0x30, 0x34, 0xF0: return reg(offset)
+        case 0x08, 0x30, 0x34, 0xF0, 0x130: return reg(offset)
         case 0x0C: return pll[try pllIndex()]
         case 0x00, 0x10, 0x14, 0x18, 0x1C, 0x50, 0x54, 0x58, 0xE0, 0xF8,
              0x200, 0x204, 0x208, 0x20C, 0x22C:
@@ -944,6 +944,17 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
                 // Model policy: cancel pending work without erasing completed pixels
                 // or programmed engine, display and PM4 mode registers.
                 pm4Packet.removeAll(keepingCapacity: true); pm4Length = 0
+            }
+            put(base, word)
+        case 0x130:
+            // ATI RRG-G04500-C, pp. 3-149–3-151: merged-register timing
+            // and arbitration policy. Synchronous accesses have no contention;
+            // retain configuration without simulating clocks or draining PIO.
+            // Cache controls, test reset and reserved encodings remain unsupported.
+            guard word & ~0x737F == 0, word & 0x300 != 0x300 else {
+                throw EmulationError.configuration(String(format:
+                    "Rage 128 Pro: unsupported HOST_PATH_CNTL write offset=0x%04X width=%d busValue=0x%08X mergedWord=0x%08X previousWord=0x%08X indirect=%d",
+                    offset, width, value, word, reg(base), indirect ? 1 : 0))
             }
             put(base, word)
         case 0x184, 0x1748:

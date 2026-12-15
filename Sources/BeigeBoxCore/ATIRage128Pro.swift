@@ -918,9 +918,11 @@ public final class ATIRage128Pro: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         let word = merge(try registerWord(base), offset: offset & 3, width: width, value: value)
         switch base {
         case 0x30:
-            // Retain BUS_MASTER_DIS only. Neither value enables unimplemented DMA;
-            // nonzero display-list pointers and DMA modes remain rejected.
-            guard word & ~0x40 == 0 else {
+            // ATI RAGE 128 PRO register manual, section 3.18 (3-106–3-108).
+            // Retain transaction policy (bits 0, 6, 8–11, 13–21, 23–31).
+            // Bus timing is not simulated; DMA submissions remain unsupported.
+            // Reject reset/flush, queue controls, ROM controls and suspend.
+            guard word & ~0xFFBF_EF41 == 0 else {
                 throw EmulationError.configuration(String(format:
                     "Rage 128 Pro: unsupported BUS_CNTL write offset=0x%04X width=%d busValue=0x%08X mergedWord=0x%08X previousWord=0x%08X indirect=%d",
                     offset, width, value, word, reg(base), indirect ? 1 : 0))

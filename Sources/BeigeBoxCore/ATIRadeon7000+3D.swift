@@ -402,8 +402,9 @@ extension ATIRadeon7000 {
     }
 
     private func writePixel(_ t: Target, _ x: Int, _ y: Int, _ src: SIMD4<Float>, blend: Bool, blendCntl: UInt32, mask: UInt32) throws {
-        var linear = t.base + y * t.pitch + x * t.bytes
-        if t.tiled { linear = Self.macroTiled(linear & ~3, pitch: t.pitch) | linear & 3 }
+        var relative = y * t.pitch + x * t.bytes
+        if t.tiled { relative = Self.macroTiled(relative & ~3, pitch: t.pitch) | relative & 3 }
+        let linear = t.base + relative
         guard linear >= 0, linear + t.bytes <= Self.vramSize else { return }
         var old: UInt32 = 0
         for k in 0..<t.bytes { old |= UInt32(vram[(linear + k) ^ t.endian]) << (8 * k) }

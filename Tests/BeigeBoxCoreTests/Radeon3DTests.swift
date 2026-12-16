@@ -665,6 +665,39 @@ final class Radeon3DTests: XCTestCase {
         }
     }
 
+    func test32BitTextureFetchAtFinalVRAMWordMatchesByteReference() throws {
+        let c = card(endian: 0)
+        let base = ATIRadeon7000.vramSize - 32
+        c.put(0x1C38, 1 << 4 | 1 << 12); c.put(0x1C50, 1 << 8)
+        c.put(0x1D04, 7); c.put(0x1D08, 0)
+        c.put(0x1C60, 10 << 10); c.put(0x1C64, 5 << 8)
+        let data = (0..<32).map { UInt8($0 * 7 + 3) }
+        for i in data.indices { c.vram[base + i] = data[i] }
+        for format: UInt32 in [6, 7] { for formatEndian in 0..<4 {
+            for offsetEndian in 0..<4 { for linear in [false, true] {
+                c.put(0x1C58, 0xC0 | format | UInt32(formatEndian) << 26)
+                c.put(0x1C5C, UInt32(base) | UInt32(offsetEndian))
+                c.put(0x1C54, linear ? 1 : 0)
+                for tx in [0, 7] {
+                    var body: [UInt32] = [0x88, 4 << 16 | 0x35]
+                    for (x, y) in [(Float(0), Float(0)), (4, 0), (4, 4), (0, 4)] {
+                        body += [x.bitPattern, y.bitPattern, 0xFFFF_FFFF,
+                                 (Float(tx) + 0.5).bitPattern, Float(0.5).bitPattern]
+                    }
+                    try c.drawImmediate(body)
+                    let lanes = [0, 1, 3, 2]
+                    let offsetLane = offsetEndian == 1 ? 3 : offsetEndian >= 2 ? 2 : 0
+                    let bytes = (0..<4).map { data[tx * 4 + ($0 ^ lanes[formatEndian] ^ offsetLane)] }
+                    let expected = format == 6 ? bytes : [bytes[1], bytes[2], bytes[3], bytes[0]]
+                    for y in 0..<4 { for x in 0..<4 {
+                        XCTAssertEqual(pixelBytes(c, x: x, y: y), expected,
+                                       "format=\(format) endian=\(formatEndian),\(offsetEndian) linear=\(linear) tx=\(tx)")
+                    } }
+                }
+            } }
+        } }
+    }
+
     func testTextureFetchCrossesFramebufferAndVRAMEnds() throws {
         for beyondVRAM in [false, true] {
             let c = card(endian: 0)

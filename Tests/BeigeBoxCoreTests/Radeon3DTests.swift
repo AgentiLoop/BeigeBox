@@ -552,6 +552,40 @@ final class Radeon3DTests: XCTestCase {
         }
     }
 
+    func test32BitRenderTargetStoresAtVRAMEndPreserveNeighbors() throws {
+        let end = ATIRadeon7000.vramSize
+        let initial = (0..<32).map { UInt8($0 * 7 + 3) }
+        for endian: UInt32 in 0...3 {
+            let c = card(endian: endian)
+            let lane = [0, 1, 3, 2][Int(endian)]
+            for base in [end - 16, end - 15] {
+                c.put(0x1C40, UInt32(base))
+                for mask: UInt32 in [.max, 0x5AC3_96E1, 0] {
+                    for blend in [false, true] {
+                        for i in initial.indices { c.vram[end - 32 + i] = initial[i] }
+                        c.put(0x1C3C, 6 << 10 | 2 | (blend ? 1 : 0))
+                        c.put(0x1D84, mask)
+                        c.put(0x1C20, 0x2120_0000) // ZERO source + ONE destination.
+                        try quad(c, color: 0xB76D_39E1)
+                        var expected = initial
+                        for x in 0..<4 {
+                            let address = base + x * 4
+                            guard address + 4 <= end else { continue }
+                            for k in 0..<4 {
+                                let at = ((address + k) ^ lane) - (end - 32)
+                                let bits = UInt8(truncatingIfNeeded: mask >> (8 * k))
+                                let value = UInt8(truncatingIfNeeded: UInt32(0xB76D_39E1) >> (8 * k))
+                                if !blend { expected[at] = value & bits | initial[at] & ~bits }
+                            }
+                        }
+                        XCTAssertEqual((0..<32).map { c.vram[end - 32 + $0] }, expected,
+                                       "base=\(base) endian=\(endian) mask=\(mask) blend=\(blend)")
+                    }
+                }
+            }
+        }
+    }
+
     func testVRAMTextureMatchesAGPForEverySupportedFormatAndByteOrder() throws {
         let local = card(endian: 0), remote = card(endian: 0)
         let data = (0..<2048).map { UInt8(truncatingIfNeeded: $0 * 37 + ($0 >> 3)) }

@@ -480,6 +480,36 @@ final class Radeon2DTests: XCTestCase {
         }
     }
 
+    func testDisjointLinearCopiesMatchSnapshotReference() throws {
+        let (m, c) = try card()
+        let initial = (0..<8192).map { UInt8(truncatingIfNeeded: $0 * 29 + ($0 >> 4)) }
+        for (datatype, bpp) in [(2, 1), (4, 2), (6, 4)] {
+            for (srcPitch, dstPitch) in [(0, 0), (7, 11), (67, 79)] {
+                for reverse in [false, true] {
+                    for gap in [0, 1, 257] {
+                        let low = 1025
+                        let lowPitch = reverse ? dstPitch : srcPitch
+                        let high = low + 3 * lowPitch + 9 * bpp + gap
+                        let src = reverse ? high : low, dst = reverse ? low : high
+                        for i in initial.indices { c.vram[i] = initial[i] }
+                        var expected = initial
+                        for row in 0..<4 { for col in 0..<9 { for k in 0..<bpp {
+                            expected[dst + row * dstPitch + col * bpp + k] = initial[src + row * srcPitch + col * bpp + k]
+                        } } }
+                        try w(m, 0x146C, 0x52CC_30F3 | UInt32(datatype) << 8)
+                        try w(m, 0x15D4, 0)
+                        try w(m, 0x15AC, UInt32(src)); try w(m, 0x15B0, UInt32(srcPitch))
+                        try w(m, 0x1404, UInt32(dst)); try w(m, 0x1408, UInt32(dstPitch))
+                        try w(m, 0x1590, 0); try w(m, 0x1594, 0)
+                        try w(m, 0x1598, 9 << 16 | 4)
+                        XCTAssertEqual((0..<initial.count).map { c.vram[$0] }, expected,
+                                       "bpp=\(bpp) pitches=\(srcPitch),\(dstPitch) reverse=\(reverse) gap=\(gap)")
+                    }
+                }
+            }
+        }
+    }
+
     func testEveryRopTruthTable() {
         let p: UInt32 = 0xF0F0_F0F0, s: UInt32 = 0xCCCC_CCCC, d: UInt32 = 0xAAAA_AAAA
         for rop in UInt32(0)...255 {

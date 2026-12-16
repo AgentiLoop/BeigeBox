@@ -332,6 +332,109 @@ final class Radeon2DTests: XCTestCase {
             }
         }
     }
+    func testRegisterDrawCaptureBeforeAfterAndOneShot() throws {
+        let (m, c) = try card()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let request = directory.appendingPathComponent("draw").path
+        try Data().write(to: URL(fileURLWithPath: request))
+        try c.writeCommandRegister(0x146C, 0x52F0_36D3, request: request)
+        try c.executePacket3(0x10, [], request: request)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: request))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request + ".json"))
+        try w(m, 0x147C, 0xFF12_3456)
+        try c.writeCommandRegister(0x1598, 1 << 16 | 1, request: request)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request))
+        let before = try Data(contentsOf: URL(fileURLWithPath: request + ".vram"))
+        let after = try Data(contentsOf: URL(fileURLWithPath: request + ".after.vram"))
+        XCTAssertEqual(before.count, ATIRadeon7000.vramSize)
+        XCTAssertEqual(after.count, before.count)
+        XCTAssertEqual(Array(before.prefix(4)), [0, 0, 0, 0])
+        XCTAssertEqual(Array(after.prefix(4)), [0x56, 0x34, 0x12, 0xFF])
+        XCTAssertEqual(after, Data(bytes: c.vram, count: ATIRadeon7000.vramSize))
+        func state(_ suffix: String) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf:
+                URL(fileURLWithPath: request + suffix + ".json"))) as? [String: Any])
+        }
+        let pre = try state(""), post = try state(".after")
+        XCTAssertEqual(pre["kind"] as? String, "register")
+        XCTAssertEqual(pre["offset"] as? Int, 0x1598)
+        XCTAssertEqual(pre["value"] as? UInt32, 1 << 16 | 1)
+        XCTAssertEqual(pre["rectangles"] as? Int, 0)
+        XCTAssertEqual(post["rectangles"] as? Int, 1)
+        XCTAssertEqual((pre["registers"] as? [UInt32])?[0x147C / 4], 0xFF12_3456)
+        try w(m, 0x147C, 0xFFAB_CDEF)
+        try c.writeCommandRegister(0x1598, 1 << 16 | 1, request: request)
+        XCTAssertEqual(px(c, 0, 0), 0xFFAB_CDEF)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: request + ".after.vram")), after)
+    }
+
+    func testPacketDrawCaptureAndFailureState() throws {
+        let (_, c) = try card()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let request = directory.appendingPathComponent("draw").path
+        let body: [UInt32] = [0x52F0_36D2, 16 << 22, 0xFF93_9393, 0, 1 << 16 | 1]
+        try Data().write(to: URL(fileURLWithPath: request))
+        try c.executePacket3(0x9A, body, request: request)
+        let pre = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf:
+            URL(fileURLWithPath: request + ".json"))) as? [String: Any])
+        XCTAssertEqual(pre["kind"] as? String, "packet3")
+        XCTAssertEqual(pre["opcode"] as? Int, 0x9A)
+        XCTAssertEqual(pre["body"] as? [UInt32], body)
+        let after = try Data(contentsOf: URL(fileURLWithPath: request + ".after.vram"))
+        XCTAssertEqual(Array(after.prefix(4)), [0x93, 0x93, 0x93, 0xFF])
+        XCTAssertEqual(after, Data(bytes: c.vram, count: ATIRadeon7000.vramSize))
+        try Data().write(to: URL(fileURLWithPath: request))
+        XCTAssertThrowsError(try c.executePacket3(0x9A, [], request: request)) { error in
+            XCTAssertTrue(String(describing: error).contains("too short"))
+        }
+        let failed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf:
+            URL(fileURLWithPath: request + ".after.json"))) as? [String: Any])
+        XCTAssertTrue((failed["error"] as? String)?.contains("too short") == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: request + ".vram")), after)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: request + ".after.vram")), after)
+    }
+
+    func testCommandRegisterPacketsKeepDrawSemantics() throws {
+        let (m, c) = try card()
+        try w(m, 0x146C, 0x52F0_36D3)
+        try w(m, 0x147C, 0xFF12_3456)
+        try c.pushCommand(0x1598 / 4) // PACKET0: draw trigger
+        try c.pushCommand(1 << 16 | 1)
+        XCTAssertEqual(px(c, 0, 0), 0xFF12_3456)
+        XCTAssertTrue(c.parser.idle)
+        // PACKET1: destination position followed by draw trigger.
+        try c.pushCommand(0x4000_0000 | (0x1598 / 4) << 11 | (0x1594 / 4))
+        try c.pushCommand(1 << 16)
+        try c.pushCommand(1 << 16 | 1)
+        XCTAssertEqual(px(c, 1, 0), 0xFF12_3456)
+        XCTAssertEqual(c.rectangles, 2)
+        XCTAssertTrue(c.parser.idle)
+    }
+
+    func testHostDataCaptureRecordsPixelWrite() throws {
+        let (m, c) = try card()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let request = directory.appendingPathComponent("draw").path
+        try w(m, 0x146C, 0x43CC_06F3 | 0x4000)
+        try w(m, 0x15D8, 0x1111_1111); try w(m, 0x15DC, 0x2222_2222)
+        try w(m, 0x1598, 3 << 16 | 1)
+        try Data().write(to: URL(fileURLWithPath: request))
+        try c.writeCommandRegister(0x17E0, 5, request: request)
+        let before = try Data(contentsOf: URL(fileURLWithPath: request + ".vram"))
+        let after = try Data(contentsOf: URL(fileURLWithPath: request + ".after.vram"))
+        XCTAssertEqual(Array(before.prefix(12)), [UInt8](repeating: 0, count: 12))
+        XCTAssertEqual(Array(after.prefix(12)), [0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22, 0x11, 0x11, 0x11, 0x11])
+        XCTAssertEqual(after, Data(bytes: c.vram, count: ATIRadeon7000.vramSize))
+    }
+
+
 
     func testEveryRopTruthTable() {
         let p: UInt32 = 0xF0F0_F0F0, s: UInt32 = 0xCCCC_CCCC, d: UInt32 = 0xAAAA_AAAA

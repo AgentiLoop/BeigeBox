@@ -375,14 +375,17 @@ extension ATIRadeon7000 {
         guard minX <= maxX, minY <= maxY else { return }
         let sign: Float = area > 0 ? 1 : -1
         // Edge function and top-left tie-break for edge p->q (opposite vertex r).
-        func edge(_ p: Vertex, _ q: Vertex, _ x: Float, _ y: Float) -> Float {
-            ((q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x)) * sign
+        func edge(_ p: Vertex, _ delta: SIMD2<Float>, _ x: Float, _ y: Float) -> Float {
+            (delta.x * (y - p.y) - delta.y * (x - p.x)) * sign
         }
         func owns(_ p: Vertex, _ q: Vertex) -> Bool {
             let dy = (q.y - p.y) * sign, dx = (q.x - p.x) * sign
             return dy < 0 || (dy == 0 && dx > 0)
         }
         let ownA = owns(b, c), ownB = owns(c, a), ownC = owns(a, b)
+        let deltaA = SIMD2(c.x - b.x, c.y - b.y)
+        let deltaB = SIMD2(a.x - c.x, a.y - c.y)
+        let deltaC = SIMD2(b.x - a.x, b.y - a.y)
         var cache: [UInt32: Int] = [:]
         let blend = reg(0x1C3C) & 1 != 0, blendCntl = reg(0x1C20)
         let mask: UInt32 = reg(0x1C3C) & 2 != 0 ? reg(0x1D84) : 0xFFFF_FFFF
@@ -397,7 +400,7 @@ extension ATIRadeon7000 {
             let py = Float(y) + center
             for x in minX...maxX {
                 let px = Float(x) + center
-                let w0 = edge(b, c, px, py), w1 = edge(c, a, px, py), w2 = edge(a, b, px, py)
+                let w0 = edge(b, deltaA, px, py), w1 = edge(c, deltaB, px, py), w2 = edge(a, deltaC, px, py)
                 guard w0 > 0 || (w0 == 0 && ownA), w1 > 0 || (w1 == 0 && ownB), w2 > 0 || (w2 == 0 && ownC) else { continue }
                 let l0 = w0 * inverse, l1 = w1 * inverse, l2 = 1 - l0 - l1
                 let diffuse = a.color * l0 + b.color * l1 + c.color * l2

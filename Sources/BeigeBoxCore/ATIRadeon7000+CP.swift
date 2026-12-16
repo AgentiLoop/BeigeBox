@@ -79,7 +79,12 @@ extension ATIRadeon7000 {
         guard dwords <= 0x10_0000 else { throw cpFault("IB size \(dwords) dwords") }
         let saved = parser
         parser = CommandParser()
-        defer { parser = saved }
+        metalBatchDepth += 1
+        defer {
+            parser = saved
+            metalBatchDepth -= 1
+            if metalBatchDepth == 0 { flushMetal3D() }
+        }
         for index in 0..<dwords {
             try pushCommand(try fetchCommand(base &+ UInt32(index * 4)))
         }
@@ -216,6 +221,9 @@ extension ATIRadeon7000 {
     func writeCommandRegister(_ offset: Int, _ word: UInt32, request: String? = captureRequest) throws {
         // Rectangle launch aliases and host-data words can change VRAM without PACKET3.
         let draws = offset == 0x143C || offset == 0x1598 || (0x17C0...0x17E0).contains(offset)
+        // 3D state latches (SE_/PP_/RB3D_/RE_ setup) leave queued GPU triangles queued;
+        // any other register may launch 2D work, a fence or a nested buffer.
+        if request != nil || !((0x1C00..<0x1E00).contains(offset) || offset == 0x26C0) { flushMetal3D() }
         try captureDraw(request: draws ? request : nil,
                         command: ["kind": "register", "offset": offset, "value": word]) {
             try writeRegister(offset, width: 4, value: word.byteSwapped)
@@ -225,6 +233,7 @@ extension ATIRadeon7000 {
     /// Capture bounded packet/state diagnostics before dispatch, including supported draws.
     func executePacket3(_ opcode: Int, _ body: [UInt32], request: String? = captureRequest) throws {
         if opcode == 0x10 { return } // NOP
+        if request != nil || !(opcode == 0x25 || opcode == 0x29) { flushMetal3D() }
         if let packetLog, packetsLogged < 4096 {
             packetsLogged += 1
             packetLog(String(format: "P3 %02X n=%d", opcode, body.count) + " body " + body.map { String(format: "%08X", $0) }.joined(separator: " ")

@@ -87,6 +87,12 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     /// Bilinear textured, blended triangles break even near a 96-pixel triangle (CPU 235 µs,
     /// GPU 253 µs); at 512 pixels the GPU is 10x faster (6.6 ms vs 0.67 ms).
     var metal3DMinimumTexturedPixels = 12288
+    /// Indirect buffers being run; while positive, GPU triangles accumulate in one
+    /// Metal command buffer that is flushed before anything else can touch VRAM.
+    var metalBatchDepth = 0
+    /// Waits for queued GPU triangles. Every CPU-side VRAM access inside command
+    /// processing calls this first; outside it nothing is ever left queued.
+    func flushMetal3D() { metal3D?.flush() }
     /// Triangles rasterized by the host GPU.
     public var gpuTriangleCount: Int { metal3D?.triangles ?? 0 }
     /// Enable host-GPU rasterization of supported 3D triangles.

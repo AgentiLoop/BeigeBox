@@ -288,23 +288,39 @@ final class MetalRadeon3D {
         self.pipeline = pipeline
     }
 
+    private var pending: (command: MTLCommandBuffer, encoder: MTLComputeCommandEncoder)?
+    /// Command buffers committed (one per flush that had work).
+    private(set) var submissions = 0
+    var hasPendingWork: Bool { pending != nil }
+    /// Encodes one triangle. Dispatches in one serial compute encoder run in order, so a
+    /// later triangle sees earlier pixels; VRAM is only valid for the CPU after `flush()`.
     func draw(_ edges: Edges, _ setup: Setup, _ texturing: Texturing = Texturing()) {
-        guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
-            preconditionFailure("Metal command allocation failed")
+        if pending == nil {
+            guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
+                preconditionFailure("Metal command allocation failed")
+            }
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(memory, offset: 0, index: 0)
+            pending = (command, encoder)
         }
+        let encoder = pending!.encoder
         var e = edges, s = setup, t = texturing
-        encoder.setComputePipelineState(pipeline)
-        encoder.setBuffer(memory, offset: 0, index: 0)
         encoder.setBytes(&e, length: MemoryLayout<Edges>.stride, index: 1)
         encoder.setBytes(&s, length: MemoryLayout<Setup>.stride, index: 2)
         encoder.setBytes(&t, length: MemoryLayout<Texturing>.stride, index: 3)
         encoder.dispatchThreads(MTLSize(width: Int(setup.width), height: Int(setup.height), depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: pipeline.threadExecutionWidth, height: 4, depth: 1))
+        triangles += 1
+        if texturing.enabled != 0 { texturedTriangles += 1 }
+    }
+    /// Runs every encoded triangle and waits, handing VRAM back to the emulation thread.
+    func flush() {
+        guard let (command, encoder) = pending else { return }
+        pending = nil
         encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()
         precondition(command.status == .completed, "Metal triangle failed: \(String(describing: command.error))")
-        triangles += 1
-        if texturing.enabled != 0 { texturedTriangles += 1 }
+        submissions += 1
     }
 }

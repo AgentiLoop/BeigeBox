@@ -31,6 +31,7 @@ extension ATIRadeon7000 {
 
     /// PACKET3 0x25 / 0x29: vertex format, VF_CNTL, vertex dwords.
     func drawImmediate(_ body: [UInt32]) throws {
+        defer { if metalBatchDepth == 0 { flushMetal3D() } }
         guard body.count >= 2 else { throw fault3D("short immediate packet") }
         let format = body[0], vf = body[1]
         guard vf >> 4 & 3 == 3 else { throw fault3D(String(format: "VF_CNTL walk mode 0x%08X", vf)) }
@@ -430,6 +431,7 @@ extension ATIRadeon7000 {
             drawCount &+= 1
             return
         }
+        flushMetal3D()   // the CPU raster reads and writes VRAM
         var texels = [SIMD4<Float>](repeating: SIMD4(0, 0, 0, 1), count: 3)
         for y in minY...maxY {
             let py = Float(y) + center

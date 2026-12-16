@@ -269,6 +269,50 @@ final class Radeon2DTests: XCTestCase {
         }
     }
 
+    func testSystemMemoryBlitSourceReadsEachContainedPixelOnce() throws {
+        func memory(_ address: UInt32) -> UInt32 { address &* 0x9E37_79B9 ^ 0x5A5A_0F0F }
+        for (datatype, bpp) in [(UInt32(4), 2), (6, 4)] {
+            for endian: UInt32 in 0...3 {
+                for source: UInt32 in [0x2000_0FE0, 0x2000_0FE1, 0x2000_0FE2, 0x2000_0FE3] {
+                    let c = ATIRadeon7000(agp: true)
+                    var reads = 0
+                    c.put(0x148, 0x01FF_0000)
+                    c.put(0x14C, 0x2FFF_2000)
+                    c.agpTranslate = { $0 &+ 0x10_0000 }
+                    c.systemMemory = { reads += 1; return memory($0) }
+                    c.put(0x16E8, 0x1FFF_1FFF)
+                    c.put(0x16CC, 0xFFFF_FFFF)
+                    c.put(0x142C, 4 << 22)
+                    c.put(0x1428, 4 << 22)
+                    c.put(0x15AC, source)
+                    c.put(0x15B0, 64)
+                    c.put(0x146C, 0x52CC_30F3 | datatype << 8)
+                    c.put(0x15D4, endian)
+                    for x in 0..<256 { c.vram[x] = 0xA5; c.vram[256 + x] = 0xA5; c.vram[512 + x] = 0xA5 }
+                    try c.writeCommandRegister(0x1590, 1 << 16 | 2, request: nil)
+                    try c.writeCommandRegister(0x1594, 2 << 16 | 1, request: nil)
+                    try c.writeCommandRegister(0x1598, 3 << 16 | 2, request: nil)
+                    let lane = [0, 1, 3, 2][Int(endian)]
+                    var expectedReads = 0
+                    var expected = [UInt8](repeating: 0xA5, count: 768)
+                    for row in 0..<2 { for col in 0..<3 {
+                        let a = source &+ UInt32((2 + row) * 64 + (1 + col) * bpp)
+                        expectedReads += Int(a & 3) + bpp <= 4 ? 1 : bpp
+                        for k in 0..<bpp {
+                            let address = (a &+ UInt32(k)) ^ UInt32(lane)
+                            let physical = (address & ~0xFFF) - 0x2000_0000 + 0x10_0000
+                            let word = memory(physical | address & 0xFFC)
+                            expected[(1 + row) * 256 + (2 + col) * bpp + k] = UInt8(word >> ((3 - (address & 3)) * 8) & 255)
+                        }
+                    } }
+                    let label = "bpp=\(bpp) endian=\(endian) source=\(String(source, radix: 16))"
+                    XCTAssertEqual((0..<768).map { c.vram[$0] }, expected, label)
+                    XCTAssertEqual(reads, expectedReads, label)
+                }
+            }
+        }
+    }
+
     func testMonoHostDataExpansion() throws {
         let (m, c) = try card()
         // Host source (3), mono FG/BG (0), SRCCOPY, no brush, LSB-first bytes.

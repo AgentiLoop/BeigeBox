@@ -286,6 +286,57 @@ final class Radeon3DTests: XCTestCase {
         }
     }
 
+    func testThirdTextureUnitComposites2DUploadsWithIndependentCoordinates() throws {
+        for tiled in [false, true] {
+            for enabled: UInt32 in [4, 7] {
+                let c = card(endian: 0)
+                c.put(0x16E8, 0x3FFF_3FFF)
+                c.put(0x146C, 0x42CC_36F3)
+                c.put(0x15D4, 2)
+                for unit in 0..<3 {
+                    let base = (unit + 1) * 0x10000
+                    c.put(0x1428, 0x100 | 4 << 22)
+                    c.put(0x142C, UInt32(base / 1024) | 4 << 22 | (tiled ? 1 << 30 : 0))
+                    for y in 0..<4 { for x in 0..<4 {
+                        let bgra: [UInt8] = unit == 0 ? [128, 255, 255, 255]
+                            : unit == 1 ? [255, 128, 255, 255]
+                            : [UInt8(32 + x * 16), UInt8(64 + y * 16), 96, UInt8(128 + x * 16)]
+                        for k in 0..<4 { c.vram[0x40000 + y * 256 + x * 4 + (k ^ 3)] = bgra[k] }
+                    } }
+                    c.put(0x140C, 4); c.put(0x1410, 4)
+                    try c.drawRectangle()
+                    c.put(0x1C58 + unit * 0x18, 0x8000_00C6)
+                    c.put(0x1C5C + unit * 0x18, UInt32(base) | (tiled ? 4 : 0))
+                    c.put(0x1D04 + unit * 8, 3 << 16 | 3)
+                    c.put(0x1D08 + unit * 8, 224)
+                    let first = unit == 0 || enabled == 4
+                    c.put(0x1C60 + unit * 0x18, first ? UInt32(10 + unit * 2) << 10 | 1 << 23
+                          : 2 | UInt32(10 + unit * 2) << 5 | 1 << 23)
+                    c.put(0x1C64 + unit * 0x18, first ? UInt32(5 + unit) << 8 | 1 << 23
+                          : 1 | UInt32(5 + unit) << 4 | 1 << 23)
+                }
+                c.put(0x1C38, enabled << 4 | enabled << 12)
+                c.put(0x1C50, 7 << 8)
+                var body: [UInt32] = [0x8000_0D88, 4 << 16 | 0x35]
+                for (x, y) in [(Float(0), Float(0)), (4, 0), (4, 4), (0, 4)] {
+                    body += [x.bitPattern, y.bitPattern, Float(0).bitPattern, 0xFFFF_FFFF,
+                             x.bitPattern, y.bitPattern, x.bitPattern, y.bitPattern,
+                             (2 * y).bitPattern, (2 * x).bitPattern, Float(2).bitPattern]
+                }
+                try c.drawImmediate(body)
+                for y in 0..<4 { for x in 0..<4 {
+                    let scale: Float = enabled == 7 ? 128.0 / 255 : 1
+                    let expected: [UInt8] = [UInt8((Float(32 + y * 16) * scale).rounded()),
+                                            UInt8((Float(64 + x * 16) * scale).rounded()), 96, UInt8(128 + y * 16)]
+                    XCTAssertEqual(pixelBytes(c, x: x, y: y), expected,
+                                   "units \(enabled), tiled \(tiled), pixel \(x),\(y)")
+                } }
+                XCTAssertEqual(pixelBytes(c, x: 4, y: 0), [0, 0, 0, 0])
+                XCTAssertEqual(pixelBytes(c, x: 0, y: 4), [0, 0, 0, 0])
+            }
+        }
+    }
+
     func testAGPTextureEndianAcrossNoncontiguousPagesAndTexelSizes() throws {
         for (format, bytes) in [(UInt32(0), 1), (1, 2), (6, 4)] {
             for endian in 0..<4 {

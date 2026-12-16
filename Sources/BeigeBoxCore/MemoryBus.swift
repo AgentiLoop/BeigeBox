@@ -83,7 +83,7 @@ public final class MemoryBus {
             invalidateReservation(address, count: count)
             let firstPage = Int(address) >> 12
             let lastPage = (Int(address) + count - 1) >> 12
-            for page in firstPage...lastPage { writtenPages |= 1 << UInt64(page & 63) }
+            for page in firstPage...lastPage { writtenPages |= 1 << UInt64(page & 63); pageVersions[page] &+= 1 }
             return
         }
         for (k, byte) in bytes.enumerated() { try? write(address &+ UInt32(k), width: 1, value: UInt32(byte)) }
@@ -141,12 +141,27 @@ public final class MemoryBus {
         self.ramSize = ramSize
         ramPointer = .allocate(capacity: ramSize)
         ramPointer.initialize(repeating: 0, count: ramSize)
+        pageVersions = .allocate(capacity: (ramSize >> 12) + 1)
+        pageVersions.initialize(repeating: 0, count: (ramSize >> 12) + 1)
         self.rom = rom
         romPointer = .allocate(capacity: rom.count)
         romPointer.initialize(from: rom, count: rom.count)
     }
 
-    deinit { ramPointer.deallocate(); romPointer.deallocate() }
+    deinit { ramPointer.deallocate(); romPointer.deallocate(); pageVersions.deallocate() }
+    /// One counter per 4 KiB page of RAM, moved by every write into that page, however it
+    /// is made (processor stores, DMA, firmware and patches). A compiled block whose page
+    /// counter has not moved since its words were last compared need not compare them again.
+    /// Code that writes RAM through `ramPointer` must call `touched` for what it wrote.
+    public let pageVersions: UnsafeMutablePointer<UInt32>
+    /// `count` bytes of RAM from `address` were written outside `write`/`writeDMA`.
+    public func touched(_ address: Int, _ count: Int) {
+        guard count > 0, address < ramSize else { return }
+        let last = (min(ramSize, address + count) - 1) >> 12
+        for page in max(0, address) >> 12...last { pageVersions[page] &+= 1 }
+    }
+    /// Anything in RAM may have been written outside `write`/`writeDMA`.
+    public func touchedAll() { touched(0, ramSize) }
 
     @inline(__always) static func load(_ p: UnsafeMutablePointer<UInt8>, _ width: Int) -> UInt32 {
         switch width {
@@ -263,6 +278,8 @@ public final class MemoryBus {
     public func write(_ address: UInt32, width: Int = 4, value: UInt32) throws {
         if Int(address) + width <= ramSize && (width == 4 || width == 2 || width == 1) {
             Self.store(ramPointer + Int(address), width, value)
+            pageVersions[Int(address) >> 12] &+= 1
+            pageVersions[(Int(address) + width - 1) >> 12] &+= 1
             invalidateReservation(address, count: width)
             writeGeneration &+= 1
             writtenPages |= 1 << UInt64((address >> 12) & 63)

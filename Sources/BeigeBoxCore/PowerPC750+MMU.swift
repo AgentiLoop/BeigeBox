@@ -42,6 +42,7 @@ extension PowerPC750 {
            UInt64(physical) + UInt64(SoftwareDrawingPatch.length) <= UInt64(bus.ramSize) {
             let patched = SoftwareDrawingPatch.patch(ram: bus.ramPointer + Int(physical), size: SoftwareDrawingPatch.length)
             softwareDrawingPatches += patched
+            if patched > 0 { bus.touched(Int(physical), SoftwareDrawingPatch.length) }
             if patched > 0 { return try bus.read(physical, width: width) }
         }
         return value

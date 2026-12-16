@@ -834,6 +834,39 @@ final class JITDifferentialTests: XCTestCase {
         }
     }
 
+    /// Compiled blocks skip comparing their words while their page's write counter holds
+    /// still; DMA, direct firmware writes (with `touched`) and plain stores all move it, so
+    /// rewritten code is always the code that runs.
+    func testPageWriteCountersCatchEveryKindOfRewrite() throws {
+        let original = d(14, 5, 5, 1), length = 12
+        let code = [UInt32](repeating: original, count: length) + [0]
+        let interpreted = try machine(code, seed: 7, translated: false, compiled: false)
+        let compiled = try machine(code, seed: 7, translated: false, compiled: true)
+        guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+        func run() throws {
+            for machine in [interpreted, compiled] { machine.cpu.pc = Self.programAt; try machine.run(length) }
+            XCTAssertEqual(differences(interpreted, compiled), [])
+        }
+        try run(); try run()
+        XCTAssertFalse(compiled.cpu.jitCompileReport.hasPrefix("unwritten-page runs 0,"), compiled.cpu.jitCompileReport)
+        let rewrites: [(Machine, Int, UInt32) throws -> Void] = [
+            { m, i, w in m.bus.writeDMA(Self.programAt + UInt32(i * 4), bytes: ArraySlice((0..<4).map { UInt8(truncatingIfNeeded: w >> (24 - 8 * $0)) })) },
+            { m, i, w in
+                let p = m.bus.ramPointer + Int(Self.programAt) + i * 4
+                for k in 0..<4 { p[k] = UInt8(truncatingIfNeeded: w >> (24 - 8 * k)) }
+                m.bus.touched(Int(Self.programAt) + i * 4, 4) },
+            { m, i, w in try m.bus.write(Self.programAt + UInt32(i * 4), value: w) },
+        ]
+        for (kind, rewrite) in rewrites.enumerated() {
+            for index in [1, length / 2, length - 1] {
+                let replacement = d(14, 5, 5, 3 + kind)
+                for machine in [interpreted, compiled] { try rewrite(machine, index, replacement) }
+                try run()
+                for machine in [interpreted, compiled] { try rewrite(machine, index, original) }
+                try run()
+            }
+        }
+    }
     func testShortBlocksRevalidateAtPageEndsAndAfterLengthChanges() throws {
         for translated in [false, true] {
             let interpreted = try machine([0], seed: 42, translated: translated, compiled: false)

@@ -158,6 +158,9 @@ extension PowerPC750 {
     public func enableJIT() -> Bool {
         if jit != nil { return true }
         guard let engine = JITEngine() else { return false }
+        engine.ramBase = UInt(bitPattern: bus.ramPointer)
+        engine.ramSize = UInt(bus.ramSize)
+        engine.pageVersions = bus.pageVersions
         let helpers = UnsafeMutableRawPointer(state + JITEngine.helperSlot)
         helpers.storeBytes(of: unsafeBitCast(jitLoadEntry, to: UInt.self), toByteOffset: 0, as: UInt.self)
         helpers.storeBytes(of: unsafeBitCast(jitStoreEntry, to: UInt.self), toByteOffset: 8, as: UInt.self)
@@ -174,7 +177,7 @@ extension PowerPC750 {
     /// JIT compile reasons (diagnostic text), empty when the JIT is off.
     public var jitCompileReport: String {
         guard let j = jit else { return "" }
-        return "empty \(j.missEmpty), collision \(j.missCollision), first word changed \(j.missChanged), rewritten \(j.missRewritten), counted \(j.countedCompiles), resets \(j.resets)"
+        return "unwritten-page runs \(j.unwrittenRuns), empty \(j.missEmpty), collision \(j.missCollision), first word changed \(j.missChanged), rewritten \(j.missRewritten), counted \(j.countedCompiles), resets \(j.resets)"
     }
     public var jitCounts: (compiled: Int, runs: UInt64, instructions: UInt64) {
         jit.map { ($0.compiled, $0.runs, $0.instructions) } ?? (0, 0, 0)
@@ -270,6 +273,8 @@ final class JITEngine {
     private struct Slot {
         var key: UInt = 0, code: UInt = 0, counted: UInt = 0
         var pc: UInt32 = 0, first: UInt32 = 0
+        /// RAM blocks: their page's write counter when their words last matched memory.
+        var version: UInt32 = 0
         var count: UInt8 = 0
     }
     private let table: UnsafeMutablePointer<Slot>
@@ -277,6 +282,11 @@ final class JITEngine {
     private let capacity = 256 << 20   // reserved; pages are only touched as code is installed
     private var used = 0
     private(set) var compiled = 0, resets = 0
+    /// Guest RAM as the bus holds it and its per-page write counters (MemoryBus.pageVersions).
+    var ramBase: UInt = 0, ramSize: UInt = 0
+    var pageVersions: UnsafeMutablePointer<UInt32>?
+    /// Block runs that skipped comparing their words because their page was not written.
+    private(set) var unwrittenRuns: UInt64 = 0
     private(set) var runs: UInt64 = 0, instructions: UInt64 = 0
     /// Why blocks were compiled (diagnostic): empty slot, another block in the slot, first
     /// word changed, later words changed, and slice-limited (counted) variants.
@@ -322,8 +332,13 @@ final class JITEngine {
         let hash = (key >> 2) &* 0x9E37_79B9_7F4A_7C15 ^ UInt(pc >> 12) &* 0xC2B2_AE3D_27D4_EB4F
         // Two-way sets: the most recently used block of a set sits in its first slot.
         let found = table + (Int(hash >> (64 - Self.slotBits)) & ~1)
-        let first = Self.word(host, 0)
-        if found.pointee.key != key || found.pointee.pc != pc || found.pointee.first != first {
+        // A RAM block whose page was not written since its words last matched is unchanged:
+        // neither its first word nor the rest need reading again.
+        let ramOffset = key &- ramBase
+        let page = ramOffset < ramSize ? pageVersions.map { $0 + Int(ramOffset >> 12) } : nil
+        let fresh = page != nil && found.pointee.key == key && found.pointee.pc == pc && found.pointee.version == page!.pointee
+        let first = fresh ? found.pointee.first : Self.word(host, 0)
+        if !fresh && (found.pointee.key != key || found.pointee.pc != pc || found.pointee.first != first) {
             let other = found + 1
             if other.pointee.key == key && other.pointee.pc == pc && other.pointee.first == first {
                 swap(&found.pointee, &other.pointee)
@@ -340,7 +355,8 @@ final class JITEngine {
         guard let stored = UnsafeRawPointer(bitPattern: found.pointee.code - UInt(count * 4)) else { return 0 }
         // The first word was checked above; one-word blocks need no second comparison.
         let unchanged: Bool
-        if count == 1 { unchanged = true }
+        if let page, page.pointee == found.pointee.version { unchanged = true; unwrittenRuns &+= 1 }
+        else if count == 1 { unchanged = true }
         else if count == 2 {
             unchanged = stored.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
                 == UnsafeRawPointer(host).loadUnaligned(fromByteOffset: 4, as: UInt32.self)
@@ -365,6 +381,7 @@ final class JITEngine {
             found.pointee.key = 0
             return 0 // rewritten: compile again next time
         }
+        if let page { found.pointee.version = page.pointee }
         var entry = found.pointee.code
         if count > limit {
             // The slice ends inside the block: the version that stops after `limit`.
@@ -406,8 +423,11 @@ final class JITEngine {
         let most = min(Self.maxBlock, (0x1000 - Int(pc & 0xFFF)) / 4)
         let block = assemble(host: host, pc: pc, most: most, counting: false)
         let code = block.words.isEmpty ? 0 : install(block.code, words: block.words)
+        // The words were just read, so the page counter as it stands vouches for them.
+        let ramOffset = UInt(bitPattern: host) &- ramBase
+        let version = ramOffset < ramSize ? pageVersions?[Int(ramOffset >> 12)] ?? 0 : 0
         slot.pointee = Slot(key: UInt(bitPattern: host), code: code, counted: 0, pc: pc, first: Self.word(host, 0),
-                            count: UInt8(block.words.count))
+                            version: version, count: UInt8(block.words.count))
         if code != 0 { compiled += 1 }
     }
 

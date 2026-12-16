@@ -52,6 +52,7 @@ final class FirmwarePageTable {
         let cpu = machine.cpu
         if !installed {
             memset(machine.bus.ramPointer + Int(base), 0, Int(size))
+            machine.bus.touched(Int(base), Int(size))
             for page in stride(from: UInt32(0), to: UInt32(machine.bus.ramSize), by: 4096) {
                 try writePage(page, physical: page, mode: 2)
             }

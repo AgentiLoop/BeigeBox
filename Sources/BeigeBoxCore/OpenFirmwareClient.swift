@@ -539,6 +539,7 @@ public final class OpenFirmwareClient {
             for (offset, byte) in bytes.enumerated() {
                 self.machine.bus.ramPointer[Int(address) + offset] = byte
             }
+            self.machine.bus.touched(Int(address), bytes.count)
             return address
         }
         // IEEE 1275-1994 7.4.3: stdout is a firmware variable holding the console's
@@ -681,6 +682,7 @@ public final class OpenFirmwareClient {
         cpu.gpr[5] = handler
         cpu.gpr[6] = arguments.isEmpty ? 0 : client.argumentsAddress
         cpu.gpr[7] = UInt32(arguments.utf8.count)
+        machine.bus.touchedAll()   // the loader, its segments and arguments were copied in directly
         return (client, Loaded(partition: partition, mode: mode, entry: entry, bytes: code.count, segments: segments))
     }
 

@@ -81,6 +81,8 @@ public final class Machine {
         video.clock = { [unowned self] in self.cpu.elapsedCycles }
         video.instructionsPerFrame = UInt64(cuda.instructionsPerSecond / 60)
         video.memorySizeRead = { [unowned self] in
+            let before = videoMemoryPatches.count + videoBandwidthPatches.count + displayModePatches.count
+            defer { if videoMemoryPatches.count + videoBandwidthPatches.count + displayModePatches.count != before { bus.touchedAll() } }
             videoMemoryPatches += VideoMemoryPatch.patch(ram: bus.ramPointer, size: bus.ramSize,
                                                          videoMemory: ATIRage.vramSize, code: ATIRage.memorySizeCode)
             videoBandwidthPatches += VideoMemoryPatch.patchBandwidth(ram: bus.ramPointer, size: bus.ramSize,
@@ -241,6 +243,7 @@ public final class Machine {
             }
             let p = self.bus.ramPointer + Int(physical)
             p[0] = UInt8(value >> 24); p[1] = UInt8(value >> 16 & 0xFF); p[2] = UInt8(value >> 8 & 0xFF); p[3] = UInt8(value & 0xFF)
+            self.bus.touched(Int(physical), 4)
         }
         if agp {
             let bridge = UniNorthAGP(memoryWindow: 0xB000_0000)

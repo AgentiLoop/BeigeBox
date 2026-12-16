@@ -192,6 +192,7 @@ extension ATIRadeon7000 {
     }
 
     func drawRectangle() throws {
+        defer { if metalBatchDepth == 0 { flushMetal3D() } }
         let m = master
         if m >> 4 & 0xF == 1 { throw engineFault("8x8 mono brush with transparency") }
         let s = try setup()
@@ -203,6 +204,13 @@ extension ATIRadeon7000 {
             return
         }
         guard w > 0, h > 0 else { return }
+        if let gpu = metal3D, let rect = metalRectangle(s, x0: x0, y0: y0, w: w, h: h),
+           gpu.hasPendingWork || Int(rect.cols) * Int(rect.rows)
+               >= (s.needsS || s.needsD ? metal2DMinimumPixels : metal2DMinimumFillPixels) {
+            gpu.rectangle(rect)
+            return
+        }
+        flushMetal3D()   // the CPU paths below read and write VRAM
         if !s.needsS && !s.needsD && (!s.needsP || m >> 4 & 0xF == 13) {
             let left = max(x0, s.clip.left), right = min(x0 + w, s.clip.right)
             let top = max(y0, s.clip.top), bottom = min(y0 + h, s.clip.bottom)
@@ -335,6 +343,44 @@ extension ATIRadeon7000 {
         }
     }
 
+    /// GPU form of a VRAM-to-VRAM copy or brush/fill rectangle, or nil when the CPU must
+    /// draw it: system-memory or host sources, unsupported brushes/sources (the CPU path
+    /// reports them), an empty clip, or destination pixels that alias (pitch narrower
+    /// than the clipped row), which only an ordered CPU loop reproduces.
+    private func metalRectangle(_ s: Setup, x0: Int, y0: Int, w: Int, h: Int) -> MetalRadeon3D.Rect2D? {
+        let m = master
+        var r = MetalRadeon3D.Rect2D()
+        if s.needsP {
+            r.brushType = m >> 4 & 0xF
+            guard r.brushType == 13 || r.brushType == 0 else { return nil }
+            r.fg = reg(0x147C); r.bg = reg(0x1478); r.pat0 = reg(0x1480); r.pat1 = reg(0x1484)
+        }
+        if s.needsS {
+            guard m >> 24 & 7 == 2, m >> 12 & 3 == 3,
+                  let (src, pitch, tiled) = try? selectedSurface(0x1428, enabled: m & 1 != 0),
+                  src < Self.vramSize, !tiled || pitch > 0 else { return nil }
+            r.src = Int64(src); r.srcPitch = Int32(pitch); r.srcTiled = tiled ? 1 : 0
+            r.srcEndian = Int32([0, 1, 3, 2][Int(reg(0x15D4) & 3)])
+            r.sx = Int32(reg(0x1414)); r.sy = Int32(reg(0x1418))
+        }
+        let left = max(x0, s.clip.left), right = min(x0 + w, s.clip.right)
+        let top = max(y0, s.clip.top), bottom = min(y0 + h, s.clip.bottom)
+        guard left < right, top < bottom else { return nil }
+        let cols = right - left, rows = bottom - top
+        if s.tiled && s.pitch % 256 == 0 {
+            guard s.pitch > 0, right * s.bpp <= s.pitch else { return nil }
+        } else {
+            guard rows == 1 || s.pitch >= cols * s.bpp else { return nil }
+        }
+        guard !s.needsS || cols * rows <= MetalRadeon3D.scratchPixels, s.dst <= Int(Int32.max) * 64 else { return nil }
+        r.dst = Int64(s.dst); r.pitch = Int32(s.pitch); r.bpp = Int32(s.bpp); r.tiled = s.tiled ? 1 : 0
+        r.vramSize = Int64(Self.vramSize)
+        r.x0 = Int32(x0); r.y0 = Int32(y0)
+        r.col0 = Int32(left - x0); r.row0 = Int32(top - y0); r.cols = Int32(cols); r.rows = Int32(rows)
+        r.rop = s.rop; r.mask = s.mask
+        r.needsS = s.needsS ? 1 : 0; r.needsP = s.needsP ? 1 : 0; r.needsD = s.needsD ? 1 : 0
+        return r
+    }
     /// HOST_DATA0–7 and HOST_DATA_LAST (0x17C0–0x17E0): source pixels for the pending
     /// host blit, rows padded to whole dwords.
     func hostData(_ word: UInt32) throws {

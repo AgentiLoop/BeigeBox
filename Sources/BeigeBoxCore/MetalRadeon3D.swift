@@ -54,6 +54,23 @@ final class MetalRadeon3D {
     private let pipeline: MTLComputePipelineState
     private(set) var triangles = 0
     private(set) var texturedTriangles = 0
+    private let sourcePipeline: MTLComputePipelineState
+    private let rectanglePipeline: MTLComputePipelineState
+    /// Source snapshot for 2D copies (one UInt32 per pixel), so overlapping copies read
+    /// every source pixel before any destination pixel is written, as the CPU path does.
+    private let scratch: MTLBuffer
+    static let scratchPixels = 4 << 20
+    /// 2D engine rectangles run on the GPU.
+    private(set) var rectangles = 0
+    /// 2D rectangle in pixels; `col0`/`row0` offset the clipped range from DST_X/Y.
+    struct Rect2D {
+        var dst: Int64 = 0, src: Int64 = 0, vramSize: Int64 = 0
+        var pitch: Int32 = 0, srcPitch: Int32 = 0, bpp: Int32 = 4, tiled: Int32 = 0, srcTiled: Int32 = 0, srcEndian: Int32 = 0
+        var x0: Int32 = 0, y0: Int32 = 0, sx: Int32 = 0, sy: Int32 = 0
+        var col0: Int32 = 0, row0: Int32 = 0, cols: Int32 = 0, rows: Int32 = 0
+        var rop: UInt32 = 0, mask: UInt32 = 0, needsS: UInt32 = 0, needsP: UInt32 = 0, needsD: UInt32 = 0
+        var brushType: UInt32 = 0, fg: UInt32 = 0, bg: UInt32 = 0, pat0: UInt32 = 0, pat1: UInt32 = 0
+    }
 
     static let source = """
     #include <metal_stdlib>
@@ -272,6 +289,53 @@ final class MetalRadeon3D {
         value = (value & u.mask) | (old & ~u.mask);
         for (int k = 0; k < 4; ++k) v[(linear + k) ^ u.endian] = uchar(value >> (8 * k));
     }
+    struct Rect2D {
+        long dst, src, vramSize;
+        int pitch, srcPitch, bpp, tiled, srcTiled, srcEndian;
+        int x0, y0, sx, sy, col0, row0, cols, rows;
+        uint rop, mask, needsS, needsP, needsD, brushType, fg, bg, pat0, pat1;
+    };
+    static long surfaceAddress(long base, long pitch, int tiled, long x, long y, long bpp) {
+        long relative = y * pitch + x * bpp;
+        return base + (tiled != 0 ? macroTiled(relative, pitch) : relative);
+    }
+    kernel void radeon2DSource(device const uchar *v [[buffer(0)]], constant Rect2D &r [[buffer(1)]],
+                               device uint *scratch [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+        if (int(g.x) >= r.cols || int(g.y) >= r.rows) return;
+        long a = surfaceAddress(r.src, r.srcPitch, r.srcTiled, long(r.sx) + r.col0 + g.x, long(r.sy) + r.row0 + g.y, r.bpp);
+        uint value = 0;
+        for (int k = 0; k < r.bpp; ++k) {
+            long lane = (a + k) ^ long(r.srcEndian);
+            if (lane >= 0 && lane < r.vramSize) value |= uint(v[lane]) << (8 * k);
+        }
+        scratch[g.y * uint(r.cols) + g.x] = value;
+    }
+    static uint rop3(uint rop, uint p, uint s, uint d) {
+        uint result = 0;
+        for (int i = 0; i < 8; ++i)
+            if ((rop >> i & 1) != 0) result |= ((i & 4) != 0 ? p : ~p) & ((i & 2) != 0 ? s : ~s) & ((i & 1) != 0 ? d : ~d);
+        return result;
+    }
+    kernel void radeon2DRectangle(device uchar *v [[buffer(0)]], constant Rect2D &r [[buffer(1)]],
+                                  device const uint *scratch [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+        if (int(g.x) >= r.cols || int(g.y) >= r.rows) return;
+        long x = long(r.x0) + r.col0 + g.x, y = long(r.y0) + r.row0 + g.y;
+        long a = surfaceAddress(r.dst, r.pitch, r.tiled, x, y, r.bpp);
+        if (a < 0 || a + r.bpp > r.vramSize) return;
+        uint d = 0;
+        if (r.needsD != 0) for (int k = 0; k < r.bpp; ++k) d |= uint(v[a + k]) << (8 * k);
+        uint p = 0;
+        if (r.needsP != 0) {
+            if (r.brushType == 13) p = r.fg;
+            else {
+                uint row = (((y & 7) >> 2) == 0 ? r.pat0 : r.pat1) >> ((y & 3) * 8);
+                p = ((row >> (x & 7)) & 1) != 0 ? r.fg : r.bg;
+            }
+        }
+        uint s = r.needsS != 0 ? scratch[g.y * uint(r.cols) + g.x] : 0;
+        uint value = (rop3(r.rop, p, s, d) & r.mask) | (d & ~r.mask);
+        for (int k = 0; k < r.bpp; ++k) v[a + k] = uchar(value >> (8 * k));
+    }
     """
 
     init?(pointer: UnsafeMutablePointer<UInt8>, size: Int) {
@@ -282,7 +346,15 @@ final class MetalRadeon3D {
               let memory = device.makeBuffer(bytesNoCopy: pointer, length: size, options: .storageModeShared, deallocator: nil),
               let library = try? device.makeLibrary(source: Self.source, options: options),
               let function = library.makeFunction(name: "radeonTriangle"),
-              let pipeline = try? device.makeComputePipelineState(function: function) else { return nil }
+              let pipeline = try? device.makeComputePipelineState(function: function),
+              let sourceFunction = library.makeFunction(name: "radeon2DSource"),
+              let sourcePipeline = try? device.makeComputePipelineState(function: sourceFunction),
+              let rectangleFunction = library.makeFunction(name: "radeon2DRectangle"),
+              let rectanglePipeline = try? device.makeComputePipelineState(function: rectangleFunction),
+              let scratch = device.makeBuffer(length: Self.scratchPixels * 4, options: .storageModePrivate) else { return nil }
+        self.sourcePipeline = sourcePipeline
+        self.rectanglePipeline = rectanglePipeline
+        self.scratch = scratch
         self.memory = memory
         self.queue = queue
         self.pipeline = pipeline
@@ -294,16 +366,33 @@ final class MetalRadeon3D {
     var hasPendingWork: Bool { pending != nil }
     /// Encodes one triangle. Dispatches in one serial compute encoder run in order, so a
     /// later triangle sees earlier pixels; VRAM is only valid for the CPU after `flush()`.
-    func draw(_ edges: Edges, _ setup: Setup, _ texturing: Texturing = Texturing()) {
-        if pending == nil {
-            guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
-                preconditionFailure("Metal command allocation failed")
-            }
-            encoder.setComputePipelineState(pipeline)
-            encoder.setBuffer(memory, offset: 0, index: 0)
-            pending = (command, encoder)
+    private func encoder() -> MTLComputeCommandEncoder {
+        if let pending { return pending.encoder }
+        guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
+            preconditionFailure("Metal command allocation failed")
         }
-        let encoder = pending!.encoder
+        encoder.setBuffer(memory, offset: 0, index: 0)
+        pending = (command, encoder)
+        return encoder
+    }
+    /// Encodes one 2D engine rectangle (already clipped, destination pixels distinct).
+    func rectangle(_ rect: Rect2D) {
+        let encoder = encoder()
+        var r = rect
+        let grid = MTLSize(width: Int(rect.cols), height: Int(rect.rows), depth: 1)
+        encoder.setBytes(&r, length: MemoryLayout<Rect2D>.stride, index: 1)
+        encoder.setBuffer(scratch, offset: 0, index: 2)
+        if rect.needsS != 0 {
+            encoder.setComputePipelineState(sourcePipeline)
+            encoder.dispatchThreads(grid, threadsPerThreadgroup: MTLSize(width: sourcePipeline.threadExecutionWidth, height: 4, depth: 1))
+        }
+        encoder.setComputePipelineState(rectanglePipeline)
+        encoder.dispatchThreads(grid, threadsPerThreadgroup: MTLSize(width: rectanglePipeline.threadExecutionWidth, height: 4, depth: 1))
+        rectangles += 1
+    }
+    func draw(_ edges: Edges, _ setup: Setup, _ texturing: Texturing = Texturing()) {
+        let encoder = encoder()
+        encoder.setComputePipelineState(pipeline)
         var e = edges, s = setup, t = texturing
         encoder.setBytes(&e, length: MemoryLayout<Edges>.stride, index: 1)
         encoder.setBytes(&s, length: MemoryLayout<Setup>.stride, index: 2)

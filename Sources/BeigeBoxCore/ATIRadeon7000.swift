@@ -87,6 +87,14 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     /// Bilinear textured, blended triangles break even near a 96-pixel triangle (CPU 235 µs,
     /// GPU 253 µs); at 512 pixels the GPU is 10x faster (6.6 ms vs 0.67 ms).
     var metal3DMinimumTexturedPixels = 12288
+    /// Standalone 2D rectangles (nothing queued) go to the GPU from this many pixels: a
+    /// 256x256 32-bit copy costs the CPU 289 µs and the GPU 314 µs, 512x512 1155 vs 638 µs.
+    /// Inside a batch with queued GPU work every eligible rectangle is queued, which saves
+    /// a ~200 µs flush.
+    var metal2DMinimumPixels = 98304
+    /// Plain fills (no source or destination reads) never win standalone (512x512: CPU
+    /// 329 µs, GPU 416 µs), so they only join an existing batch.
+    var metal2DMinimumFillPixels = Int.max
     /// Indirect buffers being run; while positive, GPU triangles accumulate in one
     /// Metal command buffer that is flushed before anything else can touch VRAM.
     var metalBatchDepth = 0

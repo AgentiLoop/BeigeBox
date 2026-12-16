@@ -218,12 +218,18 @@ extension ATIRadeon7000 {
         if let operationError { throw operationError }
     }
 
+    /// Coordinate/surface aliases, rectangle launches and destination-cache requests.
+    static let queuedEngineWrites: Set<Int> = [0x1434, 0x1438, 0x1590, 0x1594, 0x143C, 0x1598,
+                                               0x1404, 0x1408, 0x15AC, 0x15B0, 0x342C, 0x325C]
     func writeCommandRegister(_ offset: Int, _ word: UInt32, request: String? = captureRequest) throws {
         // Rectangle launch aliases and host-data words can change VRAM without PACKET3.
         let draws = offset == 0x143C || offset == 0x1598 || (0x17C0...0x17E0).contains(offset)
         // 3D state latches (SE_/PP_/RB3D_/RE_ setup) leave queued GPU triangles queued;
         // any other register may launch 2D work, a fence or a nested buffer.
-        if request != nil || !((0x1C00..<0x1E00).contains(offset) || offset == 0x26C0) { flushMetal3D() }
+        // 2D engine latches and launches are ordered too: drawRectangle queues GPU
+        // rectangles or flushes before its CPU paths. Host data writes VRAM on the CPU.
+        if request != nil || !((0x1C00..<0x1E00).contains(offset) || offset == 0x26C0
+            || Self.engineRegisters.contains(offset) || Self.queuedEngineWrites.contains(offset)) { flushMetal3D() }
         try captureDraw(request: draws ? request : nil,
                         command: ["kind": "register", "offset": offset, "value": word]) {
             try writeRegister(offset, width: 4, value: word.byteSwapped)
@@ -233,7 +239,7 @@ extension ATIRadeon7000 {
     /// Capture bounded packet/state diagnostics before dispatch, including supported draws.
     func executePacket3(_ opcode: Int, _ body: [UInt32], request: String? = captureRequest) throws {
         if opcode == 0x10 { return } // NOP
-        if request != nil || !(opcode == 0x25 || opcode == 0x29) { flushMetal3D() }
+        if request != nil || ![0x25, 0x29, 0x9A, 0x9B].contains(opcode) { flushMetal3D() }
         if let packetLog, packetsLogged < 4096 {
             packetsLogged += 1
             packetLog(String(format: "P3 %02X n=%d", opcode, body.count) + " body " + body.map { String(format: "%08X", $0) }.joined(separator: " ")

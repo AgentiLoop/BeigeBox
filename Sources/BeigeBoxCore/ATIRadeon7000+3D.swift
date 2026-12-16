@@ -237,8 +237,8 @@ extension ATIRadeon7000 {
         case 7: color = SIMD4(f(raw >> 24 & 255, 8), f(raw >> 16 & 255, 8), f(raw >> 8 & 255, 8), f(raw & 255, 8))
         default: color = unpackARGB(raw)
         }
-        // RGB/L textures share storage formats with RGBA/I; unused alpha is opaque.
-        if !t.alphaInMap { color.w = 1 }
+        // R100 I8 retains intensity alpha even without ALPHA_IN_MAP (Mesa radeon_texstate.c).
+        if !t.alphaInMap && t.format != 0 { color.w = 1 }
         return color
     }
 

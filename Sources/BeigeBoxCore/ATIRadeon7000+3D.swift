@@ -216,9 +216,20 @@ extension ATIRadeon7000 {
         var raw: UInt32 = 0
         // TXFORMAT swaps byte lanes within memory dwords, including adjacent
         // texels for 8/16-bit formats; TXOFFSET's swap is applied separately below.
-        for k in 0..<t.bytes {
-            let address = t.base &+ UInt32((linear + k) ^ t.formatEndian)
-            raw |= UInt32(try cardByte(address, cache: &cache)) << (8 * k)
+        let fb = reg(0x148), fbStart = (fb & 0xFFFF) << 16, fbTop = (fb >> 16) << 16 | 0xFFFF
+        let wordAddress = t.base &+ UInt32(linear & ~3)
+        // Aligned 1/2/4-byte texels and lane swaps stay inside this dword.
+        if wordAddress >= fbStart, wordAddress <= fbTop - 3,
+           Int(wordAddress - fbStart) <= Self.vramSize - 4 {
+            let offset = Int(wordAddress - fbStart)
+            for k in 0..<t.bytes {
+                raw |= UInt32(vram[offset + (((linear + k) & 3) ^ t.formatEndian)]) << (8 * k)
+            }
+        } else {
+            for k in 0..<t.bytes {
+                let address = t.base &+ UInt32((linear + k) ^ t.formatEndian)
+                raw |= UInt32(try cardByte(address, cache: &cache)) << (8 * k)
+            }
         }
         switch t.endian {               // TXO_ENDIAN: undo a byte (1), word (2) or half-dword (3) swap
         case 1: raw = t.bytes == 4 ? raw.byteSwapped : t.bytes == 2 ? UInt32(UInt16(truncatingIfNeeded: raw).byteSwapped) : raw

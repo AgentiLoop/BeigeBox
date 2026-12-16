@@ -274,9 +274,8 @@ extension ATIRadeon7000 {
 
     // MARK: Combiner
 
-    private func combine(stage: Int, current: SIMD4<Float>, diffuse: SIMD4<Float>, textures: [SIMD4<Float>]) throws -> SIMD4<Float> {
-        let cb = reg(0x1C60 + stage * 0x18), ab = reg(0x1C64 + stage * 0x18)
-        let factor = unpackARGB(reg(0x1C68 + stage * 0x18))
+    private func combine(stage: (UInt32, UInt32, SIMD4<Float>), current: SIMD4<Float>, diffuse: SIMD4<Float>, textures: [SIMD4<Float>]) throws -> SIMD4<Float> {
+        let (cb, ab, factor) = stage
         func colorArg(_ sel: UInt32) throws -> SIMD3<Float> {
             switch sel {
             case 0: return .zero
@@ -379,7 +378,9 @@ extension ATIRadeon7000 {
         let mask: UInt32 = reg(0x1C3C) & 2 != 0 ? reg(0x1D84) : 0xFFFF_FFFF
         let alphaTest = pp & 0x80_0000 != 0, misc = reg(0x1C14)
         let ref = Float(misc & 255) / 255
-        let stages = (0..<3).filter { pp >> (12 + $0) & 1 != 0 }
+        let stages = (0..<3).filter { pp >> (12 + $0) & 1 != 0 }.map { stage in
+            (reg(0x1C60 + stage * 0x18), reg(0x1C64 + stage * 0x18), unpackARGB(reg(0x1C68 + stage * 0x18)))
+        }
         let inverse = 1 / (area * sign)
         var texels = [SIMD4<Float>](repeating: SIMD4(0, 0, 0, 1), count: 3)
         for y in minY...maxY {

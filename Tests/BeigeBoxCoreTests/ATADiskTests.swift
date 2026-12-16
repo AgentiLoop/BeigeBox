@@ -34,6 +34,51 @@ final class ATADiskTests: XCTestCase {
         XCTAssertEqual(try BlockImage(url: url, readOnly: true).read(0, 2), [0x45, 0x52])
     }
 
+    /// SSD mode: IDENTIFY reports a non-rotating disk with multiword DMA 0-2, and READ/WRITE
+    /// DMA move their bytes through the DBDMA side (dmaInput/dmaOutput) with one interrupt.
+    func testSolidStateDMAReadAndWrite() throws {
+        let c = try channel()
+        var interrupts = 0
+        c.onInterrupt = { if $0 { interrupts += 1 } }
+        c.write(register: 7, width: 1, value: 0xEC)
+        var words = (0..<256).map { _ in c.readDataWord() }
+        XCTAssertEqual(words[217], 1)
+        XCTAssertEqual(words[63] & 7, 7)
+        XCTAssertEqual(words[53] & 2, 2)
+        c.write(register: 1, width: 1, value: 0x03)
+        start(c, 0xEF, lba: 0, sectors: 0x22) // SET FEATURES: multiword DMA mode 2
+        c.tick(c.completionDelay + 1)
+        c.write(register: 7, width: 1, value: 0xEC)
+        words = (0..<256).map { _ in c.readDataWord() }
+        XCTAssertEqual(words[63], 0x0407)
+
+        XCTAssertFalse(c.dmaOutputReady)
+        XCTAssertNil(c.dmaInput(512))
+        interrupts = 0
+        start(c, 0xCA, lba: 3, sectors: 2)
+        XCTAssertTrue(c.dmaOutputReady)
+        c.dmaOutput([UInt8](repeating: 0xA5, count: 600))
+        XCTAssertEqual(interrupts, 0)
+        c.dmaOutput([UInt8](repeating: 0x5A, count: 424))
+        XCTAssertFalse(c.dmaOutputReady)
+        XCTAssertEqual(interrupts, 1)
+        XCTAssertEqual(c.read(register: 7, width: 1), 0x50)
+
+        interrupts = 0
+        start(c, 0xC8, lba: 3, sectors: 2)
+        let first = try XCTUnwrap(c.dmaInput(1000)), rest = try XCTUnwrap(c.dmaInput(4096))
+        XCTAssertEqual(first + rest, [UInt8](repeating: 0xA5, count: 600) + [UInt8](repeating: 0x5A, count: 424))
+        XCTAssertNil(c.dmaInput(512))
+        XCTAssertEqual(interrupts, 1)
+        XCTAssertEqual(c.read(register: 7, width: 1), 0x50)
+
+        // HDD mode keeps the PIO-only disk: READ DMA is answered as PIO, no DMA modes.
+        c.devices[0]?.solidState = false
+        c.write(register: 7, width: 1, value: 0xEC)
+        words = (0..<256).map { _ in c.readDataWord() }
+        XCTAssertEqual([words[63], words[217]], [0, 0])
+    }
+
     func testIdentifyReportsImageCapacity() throws {
         let c = try channel()
         c.write(register: 7, width: 1, value: 0xEC)

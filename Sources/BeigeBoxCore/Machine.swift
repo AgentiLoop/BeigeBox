@@ -119,6 +119,14 @@ public final class Machine {
             channel.completionDelay = max(2048, cuda.instructionsPerSecond / 20_000) // 50 µs minimum, retaining the request-start safety window
             channel.reset()
         }
+        // ATA DMA (SSD mode): channel 0 uses DBDMA 11 (+0x8B00), channel 1 DBDMA 12
+        // (+0x8C00), with interrupt sources 11 and 12, as the ata-3/ata-4 nodes publish.
+        for (k, channel) in heathrow.ide.enumerated() {
+            let dma = heathrow.dbdma[11 + k]
+            dma.input = { [unowned channel] n in channel.dmaInput(n) }
+            dma.output = { [unowned channel] bytes, _ in channel.dmaOutput(bytes) }
+            dma.outputReady = { [unowned channel] in channel.dmaOutputReady }
+        }
         // Describe RAM as up to three SDRAM DIMMs (SPD at I²C 0xA0, 0xA2, 0xA4).
         var remaining = ramSize >> 20
         for slot in 0..<3 where remaining >= 16 {

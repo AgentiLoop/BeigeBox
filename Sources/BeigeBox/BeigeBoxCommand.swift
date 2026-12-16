@@ -46,7 +46,7 @@ struct BeigeBoxCommand {
     }
 
     /// Every option that takes a value (`--survey` and `--display` take none).
-    nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--video-card", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--verbose-boot", "--nvram", "--usb-storage"]
+    nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--disk-mode", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--video-card", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--verbose-boot", "--nvram", "--usb-storage"]
 
     static func run() throws {
         if CommandLine.arguments.count == 1, Bundle.main.bundleURL.pathExtension == "app" {
@@ -69,6 +69,9 @@ struct BeigeBoxCommand {
               --list-optical list inserted data CD/DVD media (standalone; no ROM needed)
               --disk PATH  hard-disk image on IDE channel 0 master (writable)
               --disk-unit 0|1  IDE disk unit: 0 master (default), 1 slave; requires --disk
+              --disk-mode ssd|hdd  default: ssd. ssd reports a solid-state (non-rotating) disk
+                           with multiword DMA, so the guest moves data by DBDMA instead of
+                           PIO; hdd is the PIO-only disk
               --usb-storage PATH|/dev/diskN  a disk image, or a USB stick of this Mac (see
                            --list-usb), as a USB mass-storage device, read/write, on an OHCI
                            USB card in PCI slot device 13; ADB keyboard/mouse unchanged. A stick
@@ -316,8 +319,11 @@ struct BeigeBoxCommand {
                 try BlockImage.createBlank(url: image, mebibytes: size)
                 print("Created blank \(size) MiB disk image \(image.path)")
             }
+            let mode = options["--disk-mode"] ?? "ssd"
+            guard mode == "ssd" || mode == "hdd" else { throw EmulationError.configuration("--disk-mode must be ssd or hdd") }
             try machine.attach(.disk, image: image, channel: 0, unit: diskUnit)
-            print("IDE0 \(diskUnit == 0 ? "master" : "slave"): disk \(disk)")
+            machine.heathrow.ide[0].devices[diskUnit]?.solidState = mode == "ssd"
+            print("IDE0 \(diskUnit == 0 ? "master" : "slave"): disk \(disk) (\(mode == "ssd" ? "SSD, DMA" : "HDD, PIO"))")
         } else if options["--new-disk-mib"] != nil {
             throw EmulationError.configuration("--new-disk-mib requires --disk PATH")
         }

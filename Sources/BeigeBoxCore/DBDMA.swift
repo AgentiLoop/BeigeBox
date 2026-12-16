@@ -59,6 +59,9 @@ public final class DBDMAChannel {
     /// Device side: called for OUTPUT commands with the bytes read from memory.
     /// The flag marks OUTPUT_LAST, which ends a frame for devices that have frames.
     public var output: (([UInt8], Bool) -> Void)?
+    /// Device side: false while the device cannot take OUTPUT data yet (the channel waits).
+    /// An ATA drive's DBDMA program is started before the WRITE DMA command is issued.
+    public var outputReady: (() -> Bool)?
     /// Device side: supplies bytes for INPUT commands (nil = device not ready, wait).
     public var input: ((Int) -> [UInt8]?)?
     /// Device status pins sampled after an INPUT transfer (e.g. Ethernet S6 end-of-frame).
@@ -122,6 +125,7 @@ public final class DBDMAChannel {
             switch command {
             case 0, 1: // OUTPUT_MORE / OUTPUT_LAST
                 guard key == 0 else { status |= 0x0800; status &= ~0x0400; return }
+                if let outputReady, !outputReady() { return }
                 let bytes = bus.readDMA(address, count: count)
                 output?(bytes, command == 1)
             case 2, 3: // INPUT_MORE / INPUT_LAST

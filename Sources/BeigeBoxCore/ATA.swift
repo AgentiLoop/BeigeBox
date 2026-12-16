@@ -97,6 +97,12 @@ public final class ATADevice {
     var senseKey: UInt8 = 0, asc: UInt8 = 0
     var mediaChanged = true
     var multipleCount = 16
+    /// SSD mode (disks only): IDENTIFY reports a non-rotating medium (word 217) and
+    /// multiword DMA modes 0-2 (word 63), so the guest moves whole transfers through the
+    /// channel's DBDMA engine instead of 16-bit PIO register loads. Off: the PIO-only disk.
+    public var solidState = true
+    /// The multiword DMA mode the host selected with SET FEATURES 03h, if any.
+    var dmaMode: Int? = nil
 
     public init(kind: Kind, image: BlockImage) {
         self.kind = kind
@@ -189,6 +195,13 @@ public final class ATADevice {
             words[59] = 0x0100 | UInt16(multipleCount)
             words[60] = UInt16(lba & 0xFFFF); words[61] = UInt16(lba >> 16)
             words[64] = 0x0003; words[80] = 0x0010; words[82] = 0x4000; words[83] = 0x4000; words[84] = 0x4000
+            if solidState {
+                string("BeigeBox SSD", 27, 20)
+                words[53] = 0x0003 // words 64-70 valid
+                words[63] = 0x0007 | (dmaMode.map { UInt16(0x0100) << UInt16($0) } ?? 0) // MW DMA 0-2
+                words[65] = 120; words[66] = 120; words[67] = 120; words[68] = 120 // ns cycle times
+                words[217] = 0x0001 // nominal media rotation rate: non-rotating (solid state)
+            }
         }
         return words.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] }
     }
@@ -283,7 +296,46 @@ public final class ATAChannel {
         deviceHead = 0xA0
         setSignature(devices[0])
         buffer = []; bufferIndex = 0; pendingRead = nil; pendingWrite = nil; packetPhase = false
-        completing = nil
+        completing = nil; dmaTransfer = nil
+    }
+
+    // MARK: DMA (SSD mode)
+
+    /// The READ/WRITE DMA command the channel's DBDMA engine has still to move: the unit,
+    /// the next byte's offset in the image, the bytes left and the direction.
+    private var dmaTransfer: (unit: Int, offset: UInt64, remaining: Int, write: Bool)? = nil
+
+    /// DBDMA INPUT: the next `count` bytes of a READ DMA, or nil (the channel waits) while
+    /// none is in progress.
+    public func dmaInput(_ count: Int) -> [UInt8]? {
+        guard let t = dmaTransfer, !t.write, let image = devices[t.unit]?.image else { return nil }
+        let n = min(count, t.remaining)
+        var bytes: [UInt8] = []
+        image.read(t.offset, n, into: &bytes)
+        advanceDMA(n)
+        return bytes
+    }
+
+    /// Whether a WRITE DMA is waiting for data; DBDMA OUTPUT waits until one is.
+    public var dmaOutputReady: Bool { dmaTransfer?.write == true }
+
+    /// DBDMA OUTPUT: bytes of a WRITE DMA, committed to the image as they arrive.
+    public func dmaOutput(_ bytes: [UInt8]) {
+        guard let t = dmaTransfer, t.write, let image = devices[t.unit]?.image else { return }
+        let n = min(bytes.count, t.remaining)
+        image.write(t.offset, n == bytes.count ? bytes : Array(bytes.prefix(n)))
+        advanceDMA(n)
+    }
+
+    private func advanceDMA(_ n: Int) {
+        guard var t = dmaTransfer else { return }
+        t.offset += UInt64(n); t.remaining -= n
+        guard t.remaining == 0 else { dmaTransfer = t; return }
+        dmaTransfer = nil
+        setLBA(t.offset / 512 - 1)
+        count = 0
+        status[t.unit] = 0x50
+        raise()
     }
 
     /// Hardware reset line: besides `reset()`, clears the remaining task-file state, the
@@ -293,7 +345,7 @@ public final class ATAChannel {
         atapiRemaining = []; atapiChunk = 0
         readMultiple = 1; writeMultiple = 1; writtenInBlock = 0
         if interruptPending { interruptPending = false; onInterrupt?(false) }
-        for d in devices { d?.senseKey = 0; d?.asc = 0; d?.mediaChanged = true; d?.multipleCount = 16; d?.translation = nil }
+        for d in devices { d?.senseKey = 0; d?.asc = 0; d?.mediaChanged = true; d?.multipleCount = 16; d?.translation = nil; d?.dmaMode = nil }
         reset()
     }
 
@@ -387,7 +439,7 @@ public final class ATAChannel {
         commandCounts[op, default: 0] += 1
         commandTotal &+= 1
         completing = nil
-        pendingRead = nil; pendingWrite = nil; packetPhase = false
+        pendingRead = nil; pendingWrite = nil; packetPhase = false; dmaTransfer = nil
         error = 0
         if d.kind == .cdrom && ![0xA0, 0xA1, 0x08, 0x90, 0xEF, 0xE5, 0x00].contains(op) {
             if op == 0xEC { setSignature(d); fail(0x04); return } // ATAPI aborts IDENTIFY DEVICE
@@ -395,6 +447,13 @@ public final class ATAChannel {
         }
         switch op {
         case 0xEC, 0xA1: provide(d.identify())
+        case 0xC8, 0xC9, 0xCA, 0xCB where d.solidState:
+            // READ/WRITE DMA: the data moves through this channel's DBDMA engine
+            // (dmaInput/dmaOutput); the drive interrupts once, when the last byte has moved.
+            let sectors = count == 0 ? 256 : Int(count), start = lba
+            guard start + UInt64(sectors) <= d.sectorCount else { fail(0x10); return }
+            dmaTransfer = (selected, start * 512, sectors * 512, op >= 0xCA)
+            status[selected] = 0x58
         case 0x20, 0x21, 0xC4, 0xC8:
             let sectors = count == 0 ? 256 : Int(count)
             buffer.removeAll(keepingCapacity: true); bufferIndex = 0
@@ -411,6 +470,9 @@ public final class ATAChannel {
             // INITIALIZE DEVICE PARAMETERS: sectors to a track in the count register, the
             // last head's number in the head field. CHS addresses are read by it from now on.
             if count > 0 { d.translation = (Int(deviceHead & 0x0F) + 1, Int(count)) }
+            status[selected] = 0x50; raise()
+        case 0xEF where features == 0x03 && count & 0xF8 == 0x20 && count & 7 <= 2 && d.solidState:
+            d.dmaMode = Int(count & 7) // SET FEATURES: select multiword DMA mode
             status[selected] = 0x50; raise()
         case 0x40, 0x41, 0x10, 0x70, 0xE0, 0xE1, 0xE2, 0xE3, 0xE6, 0xE7, 0xEA, 0xEF, 0x00:
             status[selected] = 0x50; raise()

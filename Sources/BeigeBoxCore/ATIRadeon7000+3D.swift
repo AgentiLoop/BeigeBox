@@ -180,6 +180,11 @@ extension ATIRadeon7000 {
             let o = Int(address - fbStart)
             return o < Self.vramSize ? vram[o] : 0
         }
+        let word = try systemWord(address, cache: &cache)
+        return UInt8(truncatingIfNeeded: word >> ((3 - Int(address & 3)) * 8))
+    }
+
+    private func systemWord(_ address: UInt32, cache: inout [UInt32: Int]) throws -> UInt32 {
         let page = address & ~0xFFF
         let physical: Int
         if let p = cache[page] { physical = p } else {
@@ -193,8 +198,7 @@ extension ATIRadeon7000 {
             physical = Int(base & ~0xFFF); cache[page] = physical
         }
         guard let read = systemMemory else { throw cpFault("no system memory connection") }
-        let word = try read(UInt32(physical) | (address & 0xFFC))
-        return UInt8(truncatingIfNeeded: word >> ((3 - Int(address & 3)) * 8))
+        return try read(UInt32(physical) | (address & 0xFFC))
     }
 
     private func wrap(_ c: Int, _ size: Int, _ mode: UInt32) -> Int? {
@@ -224,6 +228,12 @@ extension ATIRadeon7000 {
             let offset = Int(wordAddress - fbStart)
             for k in 0..<t.bytes {
                 raw |= UInt32(vram[offset + (((linear + k) & 3) ^ t.formatEndian)]) << (8 * k)
+            }
+        } else if wordAddress < fbStart || wordAddress > fbTop {
+            let word = try systemWord(wordAddress, cache: &cache)
+            for k in 0..<t.bytes {
+                let lane = ((linear + k) & 3) ^ t.formatEndian
+                raw |= (word >> ((3 - lane) * 8) & 255) << (8 * k)
             }
         } else {
             for k in 0..<t.bytes {

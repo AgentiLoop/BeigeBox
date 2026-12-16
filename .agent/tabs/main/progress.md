@@ -1,3 +1,40 @@
+# Cycle 29 — first 3D throughput measurement
+
+- Commit 8158c0e: Radeon3DTests.testReportsPixelPipelineThroughput prints host ns/pixel for 64×64 quads ×200 (no timing assertion). Measured (release, this Mac): flat ≈9.8–10.8, blend ≈11.7–12.4, textured (NPOT ARGB8888 nearest, 1 stage) ≈26–30, textured+blend ≈31–37 ns/pixel. Run-to-run noise is ±~2 ns.
+- Experiments reverted (no gain beyond noise): fixed-struct texels instead of [SIMD4] array (29.3), @inline(__always) on texel/sample/combine (26.4/30.1/27.1). Texturing costs ~2–3× flat; next candidates: per-pixel Texture struct copies in `for unit in units`, combiner closures/throws, Float divisions in texel unpack.
+- `sample` profiling failed (process ended / env var not forwarded through swift test). Build passed (/tmp/radeon-throughput-cycle29-build.log); Radeon|UniNorthAGP|MetalScanout 86 tests, 3 skipped, 0 failures (/tmp/radeon-throughput-cycle29-tests.log). No guest boot. Parity unconfigured.
+
+# Cycle 28 — word loads for VRAM blit sources
+
+- Commits: 7c55542 (Radeon2DTests.testVRAMSourceStraddlingEndMatchesByteReferenceInEveryLaneOrder: S xor D from a VRAM source running past VRAM end, 8/16/32bpp, all four 0x15D4 lane orders, slack 1…2·bpp, 64-byte destination reference), c26b98b (ATIRadeon7000+2D.swift VRAM-source snapshot: unswapped in-bounds pixels use readPixel; swapped pixels inside one in-bounds dword extract lanes from one load; others keep the per-byte path with out-of-range bytes as 0).
+- Baseline: test passed before the change (semantic coverage, /tmp/radeon-vramsrc-cycle28-baseline.log). After: release build passed (/tmp/radeon-vramsrc-cycle28-build.log); Radeon|UniNorthAGP|MetalScanout 85 tests, 3 skipped, 0 failures (/tmp/radeon-vramsrc-cycle28-tests.log).
+- No wall-clock, artifact or guest-visual claim; no guest boot. Parity unconfigured. Unrelated changes preserved.
+
+# Cycle 27 — word-wide 2D pixel loads/stores
+
+- Commits: f43d693 (Radeon2DTests.testDestinationReadingRopsMatchByteReferenceAtVRAMEnd: S xor D ROP, 8/16/32bpp, destination ending exactly at / one byte before VRAM end, with and without write mask, full 1 KB byte reference incl. neighbours), 2642b15 (ATIRadeon7000+2D.swift readPixel/writePixel use one unaligned little-endian UInt16/UInt32 load/store instead of byte loops; bounds guard unchanged).
+- Baseline: new test passed before the change (semantic coverage, /tmp/radeon-2dpixel-cycle27-baseline.log). After: release build passed (/tmp/radeon-2dpixel-cycle27-build.log); Radeon|UniNorthAGP|MetalScanout 84 tests, 3 skipped, 0 failures (/tmp/radeon-2dpixel-cycle27-tests.log).
+- No wall-clock, artifact or guest-visual claim; no guest boot. Parity unconfigured. Unrelated changes preserved.
+
+# Cycle 26 — single-word system blit reads for 16bpp and swapped lanes
+
+- Commits: b5a5547 (Radeon2DTests.testSystemMemoryBlitSourceReadsEachContainedPixelOnce: 16/32bpp, all four 0x15D4 lane orders, source offsets 0–3 within a dword at a page crossing, full 768-byte destination reference incl. untouched neighbours, exact read count), ec2802f (ATIRadeon7000+2D.swift: any system-memory source pixel whose bytes fit in one dword is extracted from one systemWord; straddling pixels keep the per-byte path).
+- Red baseline: bytes matched, read counts too high, e.g. 12 vs 6 (/tmp/radeon-sysblit16-cycle26-baseline.log). After: release build passed (/tmp/radeon-sysblit16-cycle26-build.log); Radeon|UniNorthAGP|MetalScanout 83 tests, 3 skipped, 0 failures (/tmp/radeon-sysblit16-cycle26-tests.log).
+- No wall-clock, artifact or guest-visual claim; no guest boot. Parity unconfigured. Unrelated changes preserved.
+
+# Cycle 25 — packed system-memory 2D blit sources
+
+- Commits: 5d89c56 (Radeon2DTests.testSystemMemoryBlitSourceMatchesByteReference: AGP-aperture source crossing a page, aligned/unaligned bases, all four 0x15D4 endian modes, byte reference, read count), 93ae51f (ATIRadeon7000+2D.swift system-memory blit source reads aligned, unswapped 32-bit pixels as one systemWord, byte-swapped; systemWord in +3D.swift made internal).
+- Red baseline: byte reference passed but read count was 24 vs expected 6 (/tmp/radeon-sysblit-cycle25-baseline.log). After: release build passed (/tmp/radeon-sysblit-cycle25-build.log); Radeon|UniNorthAGP|MetalScanout 82 tests, 3 skipped, 0 failures (/tmp/radeon-sysblit-cycle25-tests.log).
+- Memory reads per such pixel drop 4→1 (test evidence). No wall-clock speedup, artifact fix or guest-visual claim; no guest boot. Parity unconfigured; nothing mirrored. Unrelated changes preserved.
+
+# Cycle 24 — packed blend destination reads
+
+- Commits: e998c82 (blended destination-read regression at VRAM boundary), 32ce7f2 (aligned unswapped 32-bit destination reads as one word; no-op blend coverage). Release build passed (/tmp/radeon-destread-cycle24-build.log); Radeon|UniNorthAGP|MetalScanout ran 81 tests, 3 skipped, 0 failures (/tmp/radeon-destread-cycle24-tests.log).
+- Baseline: the new test passed before the implementation (26 Radeon3DTests, 0 failures, /tmp/radeon-destread-cycle24-baseline-final-tests.log), so it is semantic coverage, not a red-test proof.
+- writePixel reads four destination bytes as one little-endian word when the target is 32-bit, unswapped and aligned; every other case keeps the byte-wise path. No speedup, artifact fix or guest-visual claim; no guest boot this cycle.
+- Next: further per-pixel work reduction with byte-reference tests; no benchmark or guest visual verification yet. No parity destination supplied or identified; assumed unconfigured. Unrelated changes preserved. Research sub-agent unavailable; no new research this cycle.
+
 # System Profiler cycle 2 — PCI class-code client regression
 
 - Commit 06aa25f adds DirectBootTests.testPCIClassCodesReachClientBuffersInBothGraphicsModes: walks PCI node 21 children via child/peer with both softwareDrawing settings, getproplen/getprop class-code into emulated RAM, checks exact BE bytes from Heathrow/video config offset 8, buffer sentinel, mac-io first halfword 0x00FF (the lhz SPDisplaysReporter faulted on).
@@ -671,3 +708,462 @@ AUTOPILOT: BLOCKED. I made no change and no commit this cycle. Every useful next
 No parity folder is configured, so nothing was mirrored. Your uncommitted files are untouched.
 
 Session ended — blocked — needs the user after 3 cycle(s) (2026-12-15 00:08)
+
+## Cycle 1 (session 2026-12-15 09:00) — native ATI NDRV
+- Accelerator-enabled mach boot panicked in IONDRVSupport _ATIIsAllInOne (DAR 0xFF000004); guest patch patches/tiger-gossamer-ndrv.py (commit "Patch Tiger ATIUtils...").
+- NDRV then failed for missing AAPL,slot-name; f8dcc15 publishes F1/B1. Finder at 1152x870 via native NDRV, 100 Mach64 rectangles, accelerator match enabled. Docs 9be2c58. 224 focused tests pass.
+- Next: input + colour verification on /tmp/tiger-slot.img; check whether ATIRagePro IOAccelerator/OpenGL path is exercised.
+## Cycle 1 — 2026-12-15 10:31
+Tiger 10.4 now reaches the Finder through ATI's own Rage Pro display driver, with the accelerator left switched on. It ran at 1152x870 and the emulated graphics chip did the drawing. It's not finished: input, correct colours and Rage Pro OpenGL acceleration still aren't checked.
+
+**What was wrong and what I changed:**
+1. **Kernel panic in a stock Tiger graphics driver.** With the accelerator on, Tiger panicked after the login screen started. One of Tiger's own graphics support routines reads a Beige G3 hardware register that Tiger never maps, so real hardware without XPostFacto would panic the same way. XPostFacto replaces those same three routines, and the installed disk doesn't have its add-on. I added `patches/tiger-gossamer-ndrv.py`, which makes the three routines safe. It only runs on a mounted throwaway copy of the disk, keeps a backup of the original file and preserves its timestamps.
+2. **Missing slot-name entry in the hardware list BeigeBox gives Tiger.** The ATI driver then reported "Not usable" because the video card's entry had no slot name. A real Beige G3 hardware listing posted on a MacRumors forum shows `F1` for the built-in video and `B1` for a card in slot E. BeigeBox now gives those names (commit f8dcc15).
+
+**Results:**
+- The Finder came up on a throwaway copy of the disk (`/tmp/tiger-slot.img`). Text recognition on the screenshot (`/tmp/tiger-slot.png`) reads the Finder menu bar and sidebar.
+- The emulated chip drew 100 rectangles, and nothing it was asked to do was unsupported.
+- The earlier workaround that switched the accelerator off was not applied to this copy.
+- The release build passes, and all 224 focused `DirectBootTests|Rage128` tests pass after one test was updated for the new entry.
+- All three commits contain only my files. The write-up is `Docs/TigerNativeNDRV.md`, and I saved notes to project memory and `progress.md`.
+
+**Things to know:**
+- Your Tiger session (PID 22431) wasn't running any more when I checked partway through. I didn't stop it.
+- Another tab rebuilt the app during this cycle and the rebuild included its uncommitted change to `BeigeBoxCommand.swift`. So my test runs used a copy of the app that had that change. I left the change uncommitted.
+- I booted several separate headless copies of the disk for these tests. Your disks and `Tiger-boot-recovery.img` were not touched.
+- No parity folder is configured, so nothing was mirrored.
+
+**Still open:**
+- Check keyboard and mouse input, and compare colours with known guest pixels.
+- Find out whether ATI's Rage Pro accelerator (the OpenGL path) actually draws anything. All the drawing logged so far came from the display driver.
+
+## Cycle 2 — 2026-12-15 10:36
+(no summary — cycle ended without task_complete)
+
+Session ended — Stop All (2026-12-15 10:42)
+
+# Auto-pilot session — 2026-12-15 18:08
+Goal: run it so I can see it, then work on next set of AGP 2D/3D Tasks please
+Budget: no time limit, unlimited cycles
+
+## Cycle 1 — 2026-12-15 18:11 — visible AGP boot and texture page coverage
+- Built release and launched a copied binary with --display on cloned saved Tiger disk/NVRAM: /tmp/tiger-agp-visible.F0pIUJ/, PID 72914. Activated bb-agp-visible; AX read_text confirms its live window at 11600M instructions. No claim of desktop visual correctness from AX chrome alone.
+- Commit 905feab adds AGP-backed 8/16/32-bit texture regression coverage for all four format-endian settings, noncontiguous physical pages, nonzero AGP base, 96-byte rows, color/alpha and untouched border pixels (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:209–261).
+- Release build passed; Radeon/UniNorthAGP/MetalScanout tests: 43 executed, 2 skipped, zero failures (/tmp/tiger-agp-page-tests.log). New coverage passed without a renderer change.
+- Visible guest remains running. Next: reproduce the Network Setup Assistant alert and Dock artifacts with this corrected binary; capture offending draw state if they persist. Host-GPU acceleration and full visual correctness remain unverified.
+- No parity folder configured in project progress. No mirroring performed; unrelated modifications retained. This progress append is left uncommitted with the pre-existing progress changes.
+## Cycle 1 — 2026-12-15 18:11
+Launched the corrected release build in a visible window and brought it forward. It remains running as PID 72914, using disposable Tiger disk/NVRAM copies in /tmp/tiger-agp-visible.F0pIUJ/. The live emulator window was confirmed through accessibility; guest desktop colours were not visually verified.
+
+Committed 905feab: AGP texture regression coverage for 8-, 16-, and 32-bit texels, all four format-endian settings, noncontiguous physical pages, 96-byte rows, colour/alpha, and untouched edge pixels (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:209–261). These checks passed without another renderer change.
+
+Release build passed. Focused Radeon/AGP/Metal scanout suite: 43 tests, 2 skipped, zero failures. Build retains Homebrew deployment-target warnings.
+
+Next: reproduce the alert-sheet and Dock artifacts in the corrected guest and capture the offending draw operations. Those artifacts are not yet verified fixed. Unrelated changes were preserved; progress was recorded. No parity folder was configured in the project progress, so no mirroring was performed.
+
+Session ended — Stop All (2026-12-15 18:12)
+
+## Artifact investigation — 2026-12-15 18:29
+- 952551e captures supported CP draw packets before dispatch, capped at 4096. Disposable strict run /tmp/tiger-artifact.IPcekN captured 961 primitives and a 1600x900 frame; no existing guest was stopped.
+- Captured surface base 0x599000 with 6400/3328-byte pitches exposed absolute-address tiling in 2D/3D. 20d78eb reproduces relocated render/copy corruption (66 failed assertions); 3eaa944 and 34c523f apply tiling to relative coordinates before adding each surface base.
+- Release build passes; 45 Radeon|UniNorthAGP|MetalScanout tests, 2 skipped, zero failures. Logs: /tmp/agp-origin-before.log, /tmp/agp-origin-build.log, /tmp/agp-origin-tests.log.
+- IMPORTANT: fresh corrected boot /tmp/tiger-origin-fixed.6HvsFe/desktop.png differs from before in ONLY 70 pixels, all in the top-right menu-bar 32x32 block (x1504,y0). Window and Dock pixels unchanged. The concrete addressing corrections do NOT resolve the user's visible artifact report. OCR returned no text for either full frame. Do not report visual correctness or goal completion.
+- Both headless runs exhausted their 14-billion instruction budgets and saved frames. Original saved reference image/NVRAM/binary untouched. No new visible guest launched.
+- Next: isolate texture upload versus compositing/scanout with a captured backing store or exact draw replay; avoid another speculative endian change. Real RV100 tile geometry remains unverified.
+- No parity folder configured in the progress. Unrelated changes preserved. Index append returned zero files; not usable for navigation.
+
+# Auto-pilot session — 2026-12-15 20:10
+Goal: keep going on 2/3d accel
+Budget: no time limit, unlimited cycles
+
+## Texture scratch reuse cycle — 2026-12-15 20:14 local
+- Committed 9af17cf: regression for all eight texture-unit enable masks, selecting each unit through the combiner, spatially varying color/alpha, disabled-unit defaults and untouched edge pixels (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:340–375).
+- Committed c0ce739: initialize texture sample storage once per triangle rather than once per covered pixel (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:373–385). Enabled units overwrite their samples per pixel; disabled units retain their defaults.
+- Release build passed; focused Radeon/UniNorthAGP/MetalScanout suite: 51 tests, 2 skipped, zero failures. Logs: /tmp/radeon-scratch-build.log and /tmp/radeon-scratch-tests.log. Baseline 3D tests also passed before optimization.
+- No speedup benchmark, guest visual verification or host-GPU drawing added. Artifact diagnosis and further drawing acceleration remain open. Existing guests and unrelated changes left untouched.
+- No parity folder configured in this progress; no mirroring performed. Progress append remains uncommitted with pre-existing changes. Independent scanout-endian-review notification reported failure: no LLM service available.
+
+## Cycle 1 — 2026-12-15 20:15
+Completed another 3D drawing optimization: texture sample storage is now initialized once per triangle instead of once per covered pixel (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:373–385).
+
+Added regression coverage for all eight texture-unit enable combinations, each unit selected through the combiner, varying colour/alpha, disabled-unit defaults, and untouched edge pixels (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:340–375).
+
+Verification: release build passed; Radeon/AGP/Metal scanout suite ran 51 tests, 2 skipped, zero failures.
+Commits: 9af17cf (tests), c0ce739 (optimization).
+
+No speedup was benchmarked. This remains CPU-emulated drawing; host-GPU acceleration and artifact resolution remain unfinished. Existing guests and unrelated changes were preserved. Progress recorded and index updated. No parity folder was configured, so no mirroring was performed. No blocker to further drawing work; the independent scanout review failed because no LLM service was available.
+
+## Cycle 2 — VRAM texture fetch — 2026-12-15 20:22 local
+- Commits 9782f01 (tests) and 81804bf (implementation): direct VRAM texel reads after one enclosing-dword bounds check, retaining per-byte cardByte fallback outside physical VRAM or the framebuffer aperture (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:219–236).
+- Regression compares VRAM with AGP for formats 0–8, both endian controls, linear/tiled storage and nearest/linear filtering; also checks relocated framebuffer, physical VRAM end and transition to AGP. Baseline 17 3D tests passed before implementation.
+- Final release build passed; complete Radeon|UniNorthAGP|MetalScanout selection: 53 tests, 2 skipped, zero failures. Logs: /tmp/radeon-vram-final-build.log and /tmp/radeon-vram-final-tests.log.
+- Intermediate suite had 98 failures in two existing 2D endian tests after concurrent commit f01e434. External test changes arrived afterward; the final full selection above passes without exclusions. Neither concurrent implementation nor its test changes were altered or committed by this cycle.
+- No guest launched or stopped. No measured speedup, host-GPU drawing, or artifact fix claimed. Further drawing acceleration and artifact replay remain open. No parity folder configured; no mirroring. This append remains with pre-existing uncommitted progress.
+
+## Cycle 2 — 2026-12-15 20:22
+Completed a 3D texture-fetch optimization: VRAM texels now use direct reads after one enclosing-dword bounds check, retaining the existing fallback outside VRAM or the framebuffer aperture (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:219–236).
+
+Added regression coverage comparing VRAM and AGP across all nine supported texture formats, both byte-order controls, linear/tiled storage, and nearest/linear filtering, plus framebuffer/VRAM boundary cases (Tests/BeigeBoxCoreTests/Radeon3DTests.swift, commit 9782f01:423–484).
+
+Verification: release build passed; complete Radeon/AGP/Metal scanout selection ran 53 tests, 2 skipped, zero failures. Intermediate failures from concurrent 2D changes cleared after externally supplied test updates; the final run used no exclusions.
+
+Commits: 9782f01 (tests), 81804bf (optimization).
+
+No speedup was benchmarked, and no host-GPU drawing or artifact fix is claimed. Further acceleration and artifact diagnosis remain open, with no blocker to continuing. Existing guests and unrelated edits were preserved. Progress and index updated; no parity folder was configured, so nothing was mirrored.
+
+## Cycle 3 — combiner setup — 2026-12-15 20:26 local
+- Commits b9e99a4 (regression) and a8e4bad (optimization): snapshot active combiner registers and decode constant colours once per triangle, rather than per covered pixel (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:277–278,381–384).
+- Regression covers all eight stage enable masks, changing factor registers, factor/complement selection and untouched edge pixels (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:382–406). Baseline 18 3D tests passed before optimization.
+- Release build passed; Radeon|UniNorthAGP|MetalScanout suite: 54 tests, 2 skipped, zero failures. Logs: /tmp/radeon-combiner-build.log and /tmp/radeon-combiner-tests.log.
+- No benchmark or guest visual verification performed. CPU-emulated drawing remains distinct from host-GPU acceleration; artifact diagnosis remains open. No guests or unrelated edits touched. No parity folder configured in the progress, so no mirroring performed. Progress append left uncommitted with pre-existing changes.
+
+## Cycle 3 — 2026-12-15 20:28
+Completed a 3D combiner optimization: active-stage register reads and constant-colour decoding now happen once per triangle instead of per covered pixel (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:277–278,381–384).
+
+Added regression coverage for all eight stage-enable combinations, factor-register changes between draws, factor/complement selection, and untouched edge pixels (Tests/BeigeBoxCoreTests/Radeon3DTests.swift, commit b9e99a4:382–406).
+
+Verification: release build passed. After the external test-file changes, the complete Radeon/AGP/Metal scanout selection passed again: 54 tests, 2 skipped, zero failures. Final log: /tmp/radeon-combiner-final-tests.log.
+
+Commits: b9e99a4 (tests), a8e4bad (optimization).
+
+No speedup was benchmarked; host-GPU drawing and artifact resolution remain unfinished. No blocker to further work. Existing guests and unrelated edits were left untouched. Progress, project memory, and index updated. No parity folder was configured, so nothing was mirrored.
+
+## Cycle 4 — destination-independent fills — 2026-12-15 20:34 local
+- Commits 2c04db0 (tests) and f3b7b26 (optimization). Destination-independent, full-mask solid fills now compute their ROP colour once and iterate only over the clipped rectangle (Sources/BeigeBoxCore/ATIRadeon7000+2D.swift:198–209). Other operations retain the existing path.
+- Byte-reference regression covers 8/16/32-bit formats, linear/tiled destinations, full/partial masks, four destination-independent ROPs, partial/empty clipping and VRAM-end bounds (Tests/BeigeBoxCoreTests/Radeon7000Tests.swift:336–376).
+- Baseline release build and 10 Radeon2DTests passed. Final release build passed; Radeon|UniNorthAGP|MetalScanout selection: 58 tests, 2 skipped, zero failures. Logs: /tmp/radeon-fill-build.log and /tmp/radeon-fill-tests.log. Linker deployment-target warnings remain.
+- No benchmark or guest visual verification performed; no artifact fix or host-GPU drawing claimed. Further 2D/3D work remains, with no blocker identified. Existing guests and unrelated edits preserved. Assumed parity configuration unchanged from prior progress: none configured, so nothing mirrored. Progress append remains uncommitted alongside pre-existing edits.
+
+## Cycle 4 — 2026-12-15 20:35
+Completed and committed a 2D solid-fill optimization: destination-independent, full-mask fills calculate their colour once and iterate only over clipped pixels (Sources/BeigeBoxCore/ATIRadeon7000+2D.swift:198–209).
+
+Added byte-reference regression coverage for 8/16/32-bit formats, linear/tiled destinations, masks, four raster operations, clipping and VRAM boundaries (Tests/BeigeBoxCoreTests/Radeon7000Tests.swift:336–376).
+
+Verification: release build passed; focused Radeon/AGP/MetalScanout suite passed with 58 tests, 2 skipped, zero failures. Logs: /tmp/radeon-fill-build.log and /tmp/radeon-fill-tests.log. Existing linker deployment-target warnings remain.
+
+Commits: 2c04db0 (tests), f3b7b26 (optimization).
+
+No speedup benchmark or guest visual verification was performed. Further acceleration and artifact diagnosis remain; no blocker identified. Existing guests and unrelated edits were preserved. Progress, memory and index updated. Assumed parity configuration unchanged from prior progress—none configured, so nothing mirrored.
+
+## Cycle 5 — AGP texel word reads — 2026-12-15 20:41 local
+- Commits d46f81f (baseline read-budget coverage), 82f7b6f (optimization), 3483f6e (strict counts/fresh-data regression). AGP/PCI-GART texture fetches now read one enclosing system-memory word per texel instead of one word per byte; cardByte shares the translation helper (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:183–201,232–237).
+- Regression requires 16 reads for a 4x4 textured draw across noncontiguous pages at 1/2/4-byte texel sizes and all four format lane swaps; framebuffer-boundary case falls from 48 to 12 reads. A second draw verifies changed memory is fetched (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:483–573). Existing nine-format/endian/filter/tiling equivalence tests also passed.
+- Final release build passed; Radeon|UniNorthAGP|MetalScanout: 58 tests, 2 skipped, zero failures. Logs /tmp/radeon-agp-final-build.log and /tmp/radeon-agp-final-tests.log. Deployment-target linker warnings remain. Read-count reduction verified, not elapsed-time speedup or guest visuals.
+- Left other tab's ATIRadeon7000.swift/RadeonMemoryIOTests.swift and unrelated edits untouched. No guest run performed. Further acceleration and artifact diagnosis remain open; no blocker identified. Assumed parity configuration unchanged (none configured); other tab's branch is not treated as a parity target. Progress remains uncommitted alongside pre-existing edits.
+
+## Cycle 5 — 2026-12-15 20:42
+Completed AGP texture-fetch optimization: one system-memory word read per texel instead of one per byte, sharing the existing page-translation logic (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:183–201,232–237).
+
+Regression checks verify exact read counts, noncontiguous pages, 1/2/4-byte texels, byte order and fresh memory on subsequent draws. The framebuffer-boundary case now requires 12 reads instead of 48 (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:483–573).
+
+Verification: release build passed; Radeon/AGP/MetalScanout suite passed—58 tests, 2 skipped, zero failures. Logs: /tmp/radeon-agp-final-build.log and /tmp/radeon-agp-final-tests.log.
+
+Commits: d46f81f (baseline tests), 82f7b6f (optimization), 3483f6e (strict read-count/fresh-data tests).
+
+Read-count reduction verified; elapsed-time speedup, guest visuals and artifact resolution remain unverified. No blocker to further acceleration work. Other tab's files, unrelated edits and existing guests were left untouched. Progress, memory and index updated. Assumed parity configuration remains unchanged: none configured, so nothing mirrored.
+
+## Cycle 6 — clipped VRAM copy snapshots — 2026-12-15 20:49 local
+- Commits 2554616 (byte-reference regression), e2e62ba (optimization), 716ca4f (large-copy regression). Brush-free VRAM copies snapshot only pixels inside destination scissors, retaining read-before-write overlap semantics. System-memory sources and brush-dependent copies retain full traversal (Sources/BeigeBoxCore/ATIRadeon7000+2D.swift:215–257).
+- Tests cover both overlap directions, 8/16/32-bit pixels, all source byte orders, tiled/linear surfaces, masks, copy/XOR, empty/partial clipping and VRAM boundaries. A 4096x4096 copy with a 2x2 clip and a fully clipped copy both pass (Tests/BeigeBoxCoreTests/Radeon7000Tests.swift:378–445).
+- Final release build passed; Radeon|UniNorthAGP|MetalScanout: 60 tests, 2 skipped, zero failures. Logs: /tmp/radeon-clip-final-build.log and /tmp/radeon-clip-final-tests.log. Existing deployment-target linker warnings remain. No elapsed-time benchmark, guest visual verification or artifact fix claimed.
+- Other tab's discoloration work, unrelated edits and existing guests left untouched. Further 2D/3D acceleration remains open; no blocker identified. Assumed parity configuration unchanged from prior progress: none configured; no mirroring performed. Progress append left uncommitted with pre-existing changes.
+
+## Cycle 6 — 2026-12-15 20:49
+Completed clipped VRAM-copy optimization: brush-free copies now snapshot only pixels within destination scissors while preserving overlap behavior. System-memory and brush-dependent copies retain their existing traversal (Sources/BeigeBoxCore/ATIRadeon7000+2D.swift:215–257).
+
+Added regressions for both overlap directions, 8/16/32-bit formats, byte orders, tiled/linear surfaces, masks, copy/XOR operations and VRAM boundaries. A 4096×4096 copy with a 2×2 clip, plus a fully clipped copy, also passes (Tests/BeigeBoxCoreTests/Radeon7000Tests.swift:378–445).
+
+Verification: release build passed; focused Radeon/AGP/MetalScanout suite passed—60 tests, 2 skipped, zero failures. Logs: /tmp/radeon-clip-final-build.log and /tmp/radeon-clip-final-tests.log.
+
+Commits: 2554616 (reference tests), e2e62ba (optimization), 716ca4f (large clipped-copy tests).
+
+Further acceleration and artifact diagnosis remain open; no blocker identified. No elapsed-time speedup or guest visual correctness claimed. Other tab’s work, unrelated edits and existing guests were preserved. Progress, memory and index updated. Assumed parity configuration unchanged: none configured, so nothing mirrored.
+
+## Cycle 7 — 2026-12-15 20:54
+(no summary — cycle ended without task_complete)
+
+## Cycle 8 — 2026-12-15 20:54
+(no summary — cycle ended without task_complete)
+
+## Cycle 9 — finish interrupted linear row copies — 2026-12-15 20:56 local
+- Completed and committed the pending cycle-7 implementation as ebdf939. Linear, unswapped, full-mask SRCCOPY uses a byte snapshot and bulk row transfers only when the full source/destination spans are inside VRAM; other cases retain the pixel path (Sources/BeigeBoxCore/ATIRadeon7000+2D.swift:223–242). All source rows are captured before any destination row is written.
+- Regression commit f58a822 from cycle 7 covers unaligned offsets, zero/short/unequal pitches, overlapping scanlines in both directions and VRAM-end fallback at 8/16/32 bits (Tests/BeigeBoxCoreTests/Radeon7000Tests.swift:447–481). Its baseline had passed 13 2D tests before implementation.
+- The prior build was interrupted; this cycle's release build completed and the Radeon|UniNorthAGP|MetalScanout suite passed: 61 tests, 2 skipped, zero failures. Logs: /tmp/radeon-row-cycle9-build.log and /tmp/radeon-row-cycle9-tests.log. Existing linker deployment-target warnings remain.
+- No benchmark, guest visual verification or artifact fix claimed. Further acceleration and discoloration diagnosis remain open; no blocker identified. Other tab's work, unrelated changes and guests were untouched. Assumed parity configuration unchanged from previous progress (none configured), so no mirroring performed. Progress remains uncommitted with earlier edits.
+
+## Cycle 9 — 2026-12-15 20:57
+Completed the interrupted linear VRAM-copy optimization and committed it as ebdf939. Linear, unswapped, full-mask copies now use bulk row transfers through a byte snapshot, with full-span bounds checks and overlap safety; other cases retain the pixel path (Sources/BeigeBoxCore/ATIRadeon7000+2D.swift:223–242).
+
+Regression commit f58a822 covers unaligned offsets, zero/short/unequal pitches, overlapping rows in both directions and VRAM-end fallback at 8/16/32 bits (Tests/BeigeBoxCoreTests/Radeon7000Tests.swift:447–481).
+
+Verification: release build passed; Radeon/AGP/MetalScanout suite ran 61 tests, 2 skipped, zero failures. Logs: /tmp/radeon-row-cycle9-build.log and /tmp/radeon-row-cycle9-tests.log. Existing linker deployment-target warnings remain.
+
+Further acceleration and artifact diagnosis remain open; no blocker identified. No elapsed-time speedup or guest visual correctness claimed. Other tab’s work, unrelated edits and existing guests were preserved. Progress, memory and index updated. Assumed parity configuration unchanged—none configured, so nothing mirrored.
+
+## Cycle 10 — 2026-12-15 21:00
+(no summary — cycle ended without task_complete)
+
+## Cycle 11 — finish disjoint VRAM copies — 2026-12-15 21:02 local
+- Committed the interrupted optimization as e6bce25: bounded linear, unswapped, full-mask copies bypass scratch allocation when their entire source and destination spans are disjoint; overlapping spans retain the snapshot (Sources/BeigeBoxCore/ATIRadeon7000+2D.swift:223–246).
+- Regression ae931fe from cycle 10 covers adjacent/separated spans, both directions, 8/16/32-bit pixels and zero/short/unequal pitches (Tests/BeigeBoxCoreTests/Radeon7000Tests.swift:483–511). Baseline passed 14 2D tests before the change.
+- Release build passed; Radeon|UniNorthAGP|MetalScanout: 62 tests, 2 skipped, zero failures. Logs: /tmp/radeon-disjoint-cycle11-build.log and /tmp/radeon-disjoint-cycle11-tests.log. Existing deployment-target linker warnings remain.
+- No benchmark or guest visual verification performed. Further acceleration and artifact diagnosis remain open; no blocker identified. Other tab's work, unrelated edits and guests untouched. Assumed parity configuration unchanged from prior progress (none configured); no mirroring performed. Progress remains uncommitted alongside earlier edits.
+
+## Cycle 11 — 2026-12-15 21:03
+Completed cycle 11: committed e6bce25 to bypass temporary snapshots for provably disjoint, bounded linear VRAM copies; overlapping spans retain snapshot behavior (Sources/BeigeBoxCore/ATIRadeon7000+2D.swift:223–246). Regression tests were committed as ae931fe.
+
+Verification: release build passed; Radeon/UniNorthAGP/MetalScanout suite ran 62 tests, 2 skipped, zero failures. Logs: /tmp/radeon-disjoint-cycle11-build.log and /tmp/radeon-disjoint-cycle11-tests.log. Existing linker deployment-target warnings remain.
+
+Plan, progress, project memory and index updated. Further 2D/3D acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, other tab’s work and running guests were left untouched. Assumed parity configuration remains unchanged—none configured, so nothing mirrored.
+
+## Cycle 12 — 2026-12-15 21:05
+(no summary — cycle ended without task_complete)
+
+## Cycle 13 — 2026-12-15 21:05
+(no summary — cycle ended without task_complete)
+
+## Cycle 14 — linear solid row reuse — 2026-12-15 21:09 local
+- Committed regression 7e51d23 and implementation d2a1142. Bounded linear destination-independent solid fills generate the first clipped row and copy it to subsequent nonoverlapping rows; tiled, overlapping-pitch and out-of-bounds cases retain pixel writes (Sources/BeigeBoxCore/ATIRadeon7000+2D.swift:198–223).
+- Byte-reference coverage includes 8/16/32-bit formats, unaligned offsets, zero/short/exact/odd pitches, clipping, empty scissors and VRAM-end fallback (Tests/BeigeBoxCoreTests/Radeon7000Tests.swift:378–410). Baseline: 15 2D tests passed.
+- Release build passed; Radeon|UniNorthAGP|MetalScanout: 63 tests, 2 skipped, zero failures. Logs: /tmp/radeon-fill-cycle14-build.log and /tmp/radeon-fill-cycle14-tests.log. Existing linker deployment-target warnings remain.
+- Further acceleration, benchmarking and guest visual verification remain open; no blocker identified. No measured speedup or artifact fix claimed. Unrelated files, guests and the discoloration tab were untouched. Assumed parity remains unconfigured, as recorded in prior progress; no mirroring performed. Progress remains uncommitted with earlier edits.
+
+## Cycle 14 — 2026-12-15 21:09
+Completed cycle 14: committed d2a1142 to generate one row for bounded linear solid fills and copy it to subsequent nonoverlapping rows. Tiled, overlapping-pitch and out-of-bounds cases retain pixel writes (Sources/BeigeBoxCore/ATIRadeon7000+2D.swift:198–223).
+
+Regression commit 7e51d23 covers 8/16/32-bit formats, unaligned offsets, zero/short/exact/odd pitches, clipping and VRAM-end fallback (Tests/BeigeBoxCoreTests/Radeon7000Tests.swift:378–410).
+
+Verification: release build passed; focused Radeon/UniNorthAGP/MetalScanout suite ran 63 tests, 2 skipped, zero failures. Logs: /tmp/radeon-fill-cycle14-build.log and /tmp/radeon-fill-cycle14-tests.log. Existing linker warnings remain.
+
+Progress, memory and index updated. Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, running guests and the discoloration tab were untouched. Assumed no parity folders remain configured; nothing mirrored.
+
+## Cycle 15 — triangle edge setup — 2026-12-15 21:13 local
+- Regression 1c23b00 compares triangle coverage with a direct edge reference across both windings, integer/half-pixel centers, fractional coordinates, offscreen vertices and scissors (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:85–119). Baseline: 19 3D tests passed.
+- Implementation e7fe383 prepares edge deltas once per triangle rather than expressing their calculation inside the per-pixel edge function; arithmetic order is retained (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:378–388,403).
+- Release build passed; Radeon|UniNorthAGP|MetalScanout: 64 tests, 2 skipped, zero failures. Logs: /tmp/radeon-edge-cycle15-build.log and /tmp/radeon-edge-cycle15-tests.log. Existing linker warnings remain.
+- No elapsed-time speedup, hardware accuracy or guest visual correctness claimed. Further acceleration and artifact work remain; no blocker identified. Unrelated edits, guests and discoloration work untouched. Assumed parity still unconfigured; no mirroring performed. Progress remains uncommitted with prior edits.
+
+## Cycle 15 — 2026-12-15 21:14
+Completed cycle 15 with two commits:
+- e7fe383 prepares triangle edge deltas once per triangle, outside the per-pixel calculation, retaining arithmetic order (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:378–388,403).
+- 1c23b00 adds coverage-reference tests for both windings, fractional coordinates, integer/half-pixel centers, offscreen vertices and clipping (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:85–119).
+
+Verification: release build passed; focused Radeon/UniNorthAGP/MetalScanout suite ran 64 tests, 2 skipped, zero failures. Logs: /tmp/radeon-edge-cycle15-build.log and /tmp/radeon-edge-cycle15-tests.log. Existing linker warnings remain.
+
+Progress, memory, plan and index updated. Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, running guests and the discoloration tab were untouched. Assumed parity remains unconfigured; nothing mirrored.
+
+## Cycle 16 — active texture inputs — 2026-12-15 21:18 local
+- Implementation d27a001 prepares enabled textures and their three vertex coordinates once per triangle, then iterates only those inputs per covered pixel while preserving original texture slots (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:366–369,408–410).
+- Regression 8d8b612 covers all eight enable masks and each selected texture slot with independent normal, transposed and reversed coordinates (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:412–447). Baseline: 20 3D tests passed.
+- Release build passed; Radeon|UniNorthAGP|MetalScanout: 65 tests, 2 skipped, zero failures. Logs: /tmp/radeon-active-cycle16-build.log and /tmp/radeon-active-cycle16-tests.log. Existing linker warnings remain.
+- No measured speedup or guest visual verification. Further acceleration and artifact diagnosis remain open; no blocker identified. Unrelated edits, guests and other tab's work untouched. Assumed parity configuration unchanged (none configured); no mirroring performed. Progress remains uncommitted alongside earlier edits.
+
+## Cycle 16 — 2026-12-15 21:18
+Completed cycle 16 with two commits:
+- d27a001 prepares enabled textures and their vertex coordinates once per triangle, then iterates only active inputs per covered pixel while preserving texture-slot identity (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:366–369,408–410).
+- 8d8b612 adds regression coverage for all eight enable masks and independent normal, transposed and reversed texture coordinates (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:412–447).
+
+Verification: release build passed; focused Radeon/UniNorthAGP/MetalScanout suite ran 65 tests, 2 skipped, zero failures. Logs: /tmp/radeon-active-cycle16-build.log and /tmp/radeon-active-cycle16-tests.log. Existing linker warnings remain.
+
+Progress, memory, plan and index updated. Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, running guests and the discoloration tab were untouched. Assumed parity remains unconfigured; nothing mirrored.
+
+## Cycle 17 — scanline edge terms — 2026-12-15 21:22 local
+- Implementation 4731e80 prepares the three Y-dependent edge terms once per scanline, preserving expression order without incremental floating-point updates (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:379–380,400–405).
+- Regression 2104d7f checks byte-exact interpolated colors against direct edge calculations for both windings, integer/half-pixel centers, fractional/offscreen vertices and clipping (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:121–153). Baseline: 21 3D tests passed.
+- Release build passed; Radeon|UniNorthAGP|MetalScanout: 66 tests, 2 skipped, zero failures. Logs: /tmp/radeon-scanline-cycle17-build.log and /tmp/radeon-scanline-cycle17-tests.log. Existing linker warnings remain.
+- Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated edits, guests and other tab's work untouched. Assumed parity remains unconfigured; nothing mirrored. Progress remains uncommitted with earlier edits.
+
+## Cycle 17 — 2026-12-15 21:23
+Completed cycle 17 with two commits:
+- 4731e80 prepares triangle Y-dependent edge terms once per scanline, without incremental floating-point updates (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:379–380,400–405).
+- 2104d7f adds byte-exact interpolated-color reference tests covering both windings, pixel-center modes, fractional/offscreen vertices and clipping (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:121–153).
+
+Verification: release build passed; Radeon/UniNorthAGP/MetalScanout suite ran 66 tests, 2 skipped, zero failures. Logs: /tmp/radeon-scanline-cycle17-build.log and /tmp/radeon-scanline-cycle17-tests.log. Existing linker warnings remain.
+
+Progress, memory, plan and index updated. Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, running guests and the discoloration tab were untouched. Assumed parity remains unconfigured; nothing mirrored.
+
+## Cycle 18 — in-range texture coordinates — 2026-12-15 21:27 local
+- Implementation 76b9ad5 returns in-range texture coordinates before address-mode dispatch, avoiding wrapping arithmetic for those samples (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:204–212).
+- Regression 5c4b8e1 compares all 64 S/T address-mode combinations with a coordinate reference for sizes 1, 3 and 4 and negative, interior and boundary coordinates (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:590–632). Baseline: 22 3D tests passed.
+- Release build passed; Radeon|UniNorthAGP|MetalScanout: 67 tests, 2 skipped, zero failures. Logs: /tmp/radeon-wrap-cycle18-build.log and /tmp/radeon-wrap-cycle18-tests.log. Existing linker warnings remain.
+- Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, guests and discoloration work untouched. Assumed parity remains unconfigured; nothing mirrored. Progress remains uncommitted with earlier edits.
+
+## Cycle 18 — 2026-12-15 21:27
+Completed cycle 18 with two commits:
+- 76b9ad5 adds an in-range texture-coordinate fast path, bypassing address-mode dispatch and wrapping arithmetic for those samples (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:204–212).
+- 5c4b8e1 adds reference tests for all 64 S/T address-mode combinations, texture sizes 1/3/4, and negative, interior and boundary coordinates (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:590–632).
+
+Verification: release build passed; Radeon/UniNorthAGP/MetalScanout suite ran 67 tests, 2 skipped, zero failures. Logs: /tmp/radeon-wrap-cycle18-build.log and /tmp/radeon-wrap-cycle18-tests.log. Existing linker warnings remain.
+
+Progress, memory, plan and index updated. Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, running guests and the discoloration tab were untouched. Assumed parity remains unconfigured; nothing mirrored.
+
+## Cycle 19 — single-remainder texture addressing — 2026-12-15 21:31 local
+- Implementation cf71f47 uses one remainder and negative-result correction for out-of-range wrap/mirror coordinates (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:204–214).
+- Regression 440d06a extends the address-mode reference test with repeated positive/negative period boundaries and distant coordinates (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:616–630). Baseline: 22 3D tests passed.
+- Release build passed; Radeon|UniNorthAGP|MetalScanout: 67 tests, 2 skipped, zero failures. Logs: /tmp/radeon-remainder-cycle19-build.log and /tmp/radeon-remainder-cycle19-tests.log. Existing linker warnings remain.
+- Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, guests and discoloration work untouched. Assumed parity remains unconfigured; nothing mirrored. Progress remains uncommitted with earlier edits.
+
+## Cycle 19 — 2026-12-15 21:31
+Completed cycle 19 with two commits:
+- cf71f47 reduces out-of-range texture wrap and mirror calculations to one remainder operation, preserving negative-coordinate correction (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:204–214).
+- 440d06a extends reference tests across repeated positive/negative texture boundaries and distant coordinates (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:616–630).
+
+Verification: release build passed; Radeon/UniNorthAGP/MetalScanout suite ran 67 tests, 2 skipped, zero failures. Logs: /tmp/radeon-remainder-cycle19-build.log and /tmp/radeon-remainder-cycle19-tests.log. Existing linker warnings remain.
+
+Progress, memory, plan and index updated. Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, running guests and the discoloration tab were untouched. Assumed parity remains unconfigured; nothing mirrored.
+
+## Cycle 20 — framebuffer aperture setup — 2026-12-15 21:38 local
+- Implementation b46a443 prepares framebuffer aperture bounds during texture setup instead of decoding the register in each normal texel fetch (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:137,174–175,229–237). The byte fallback remains unchanged.
+- Regression 4d25d07 checks framebuffer relocation between draws, switching between VRAM and AGP with nearest/bilinear sampling, exact pixels and memory-read counts (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:636–666). Baseline: 23 3D tests passed. Corrected a malformed test insertion before committing.
+- Release build passed; Radeon|UniNorthAGP|MetalScanout: 68 tests, 2 skipped, zero failures. Logs: /tmp/radeon-aperture-cycle20-build.log and /tmp/radeon-aperture-cycle20-tests.log. Existing linker warnings remain.
+- Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, running guests and discoloration work untouched. Assumed parity remains unconfigured; nothing mirrored. Progress remains uncommitted with earlier edits.
+
+## Cycle 20 — 2026-12-15 21:38
+Completed cycle 20 with two commits:
+- b46a443 moves framebuffer-aperture decoding into texture setup, removing it from each normal texel fetch (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:137,174–175,229–237).
+- 4d25d07 adds regression coverage for framebuffer relocation between draws, VRAM/AGP selection, nearest/bilinear sampling, exact pixels and memory-read counts (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:636–666).
+
+Verification: release build passed; Radeon/UniNorthAGP/MetalScanout suite ran 68 tests, 2 skipped, zero failures. Logs: /tmp/radeon-aperture-cycle20-build.log and /tmp/radeon-aperture-cycle20-tests.log. Existing linker warnings remain.
+
+Progress, project memory and index updated. Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, running guests and discoloration work were untouched. Assumed parity remains unconfigured; nothing mirrored.
+
+## Cycle 21 — packed VRAM texels — 2026-12-15 21:43 local
+- Implementation 073a4b0 uses a bounded packed little-endian word load for 32-bit VRAM textures without TXFORMAT lane swapping, retaining the byte-wise fallback (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:231–240).
+- Regression 6ba78f0 checks both 32-bit formats at the final VRAM word against a byte reference, all format/offset endian modes and nearest/bilinear sampling (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:668–699). Baseline: 24 3D tests passed.
+- Release build passed; Radeon|UniNorthAGP|MetalScanout: 69 tests, 2 skipped, zero failures. Logs: /tmp/radeon-packed-cycle21-build.log and /tmp/radeon-packed-cycle21-tests.log. Existing linker warnings remain.
+- Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, running guests and discoloration work untouched. Assumed parity remains unconfigured; nothing mirrored. Progress remains uncommitted with earlier edits.
+
+## Cycle 21 — 2026-12-15 21:43
+Completed cycle 21 with two commits:
+- 073a4b0 adds a bounded packed-word load for unswapped 32-bit VRAM textures, retaining the byte-wise fallback (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:231–240).
+- 6ba78f0 adds byte-reference coverage for both 32-bit formats at the final VRAM word, all format/offset endian modes, and nearest/bilinear sampling (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:668–699).
+
+Verification: release build passed; Radeon/UniNorthAGP/MetalScanout suite ran 69 tests, 2 skipped, zero failures. Logs: /tmp/radeon-packed-cycle21-build.log and /tmp/radeon-packed-cycle21-tests.log. Existing linker warnings remain.
+
+Progress, project memory, plan and index updated. Further acceleration, benchmarking and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, running guests and discoloration work were untouched. Assumed parity remains unconfigured; nothing mirrored.
+
+## Cycle 22 — packed AGP texels — 2026-12-15 21:47 local
+- Implementation dd1d80e replaces byte assembly with word.byteSwapped for unswapped 32-bit system-memory texels, retaining the other-format fallback (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:241–250).
+- Regression b398da9 extends the byte-reference test to AGP, both 32-bit formats, all endian modes, nearest/bilinear sampling and memory-read counts (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:668–716). Baseline: 24 3D tests passed.
+- Release build passed; Radeon|UniNorthAGP|MetalScanout: 69 tests, 2 skipped, zero failures. Logs: /tmp/radeon-agp-packed-cycle22-build.log and /tmp/radeon-agp-packed-cycle22-tests.log. Existing linker warnings remain.
+- Benchmarking, further acceleration and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, guests and discoloration work untouched. Assumed parity remains unconfigured; nothing mirrored. Progress remains uncommitted with earlier edits.
+
+## Cycle 22 — 2026-12-15 21:48
+Completed cycle 22 with two commits:
+- dd1d80e replaces byte-by-byte assembly with a byte-swapped word for unswapped 32-bit system-memory textures, retaining the fallback (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:241–250).
+- b398da9 extends byte-reference tests to AGP, both 32-bit formats, all endian modes, nearest/bilinear sampling, and memory-read counts (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:668–716).
+
+Verification: release build passed; focused graphics suite ran 69 tests, 2 skipped, zero failures. Logs: /tmp/radeon-agp-packed-cycle22-build.log and /tmp/radeon-agp-packed-cycle22-tests.log. Existing linker warnings remain.
+
+Progress, memory, plan and index updated. Benchmarking, further acceleration and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Running guests, unrelated changes and discoloration work were untouched. Assumed parity remains unconfigured; nothing mirrored.
+
+## Cycle 23 — packed render-target stores — 2026-12-15 21:52 local
++- Implementation d603eec stores aligned, unswapped 32-bit render-target pixels as one little-endian word, retaining byte writes for other cases (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:495–501).
++- Regression 060bda5 checks final VRAM pixels and an unaligned base, every destination endian mode, full/partial/zero masks, blending and neighbor preservation (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:555–588). Baseline: 25 3D tests passed.
++- Release build passed; Radeon|UniNorthAGP|MetalScanout: 70 tests, 2 skipped, zero failures. Logs: /tmp/radeon-target-cycle23-build.log and /tmp/radeon-target-cycle23-tests.log. Existing linker warnings remain.
++- Benchmarking, further acceleration and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Unrelated changes, running guests and discoloration work untouched. Assumed parity remains unconfigured; nothing mirrored. Progress remains uncommitted with earlier edits.
+
+## Cycle 23 — 2026-12-15 21:52
+Completed cycle 23 with two commits:
+- d603eec stores aligned, unswapped 32-bit render-target pixels as one little-endian word, retaining byte-wise writes for other cases (Sources/BeigeBoxCore/ATIRadeon7000+3D.swift:495–501).
+- 060bda5 adds regression coverage for final VRAM pixels and an unaligned base, every destination endian mode, full/partial/zero masks, blending and neighbor preservation (Tests/BeigeBoxCoreTests/Radeon3DTests.swift:555–588).
+
+Verification: release build passed; Radeon/UniNorthAGP/MetalScanout suite ran 70 tests, 2 skipped, zero failures. Logs: /tmp/radeon-target-cycle23-build.log and /tmp/radeon-target-cycle23-tests.log. Existing linker warnings remain.
+
+Progress, project memory, plan and index updated. Benchmarking, further acceleration and guest visual verification remain; no blocker identified. No measured speedup or artifact fix claimed. Running guests, unrelated changes and discoloration work were untouched. Assumed parity remains unconfigured; nothing mirrored.
+
+## Cycle 24 — 2026-12-15 22:02
+Completed cycle 24 with two commits. e998c82 adds a blended destination-read regression test (ONE+ONE blend at the VRAM boundary, all four endian modes, byte reference, plus a no-op blend check); 32ce7f2 makes writePixel in Sources/BeigeBoxCore/ATIRadeon7000+3D.swift read aligned, unswapped 32-bit destination pixels as one little-endian word during blend/mask, keeping the byte-wise path for other cases. Verification: release build passed (/tmp/radeon-destread-cycle24-build.log); Radeon|UniNorthAGP|MetalScanout ran 81 tests, 3 skipped, 0 failures (/tmp/radeon-destread-cycle24-tests.log). The new test passed before the implementation too, so it is semantic coverage rather than a red-test proof. No speedup, artifact fix or guest-visual claim; no guest boot this cycle. Records: cycle-24 entry appended to .agent/tabs/main/progress.md (left uncommitted per repo convention), project memory /memories/radeon-packed-destread.md created, index appended. Remaining: further per-pixel work reduction with byte-reference tests, plus benchmarks, artifact diagnosis and guest visual verification. No parity folder configured; nothing mirrored. Unrelated uncommitted files untouched.
+
+## Cycle 25 — 2026-12-15 22:06
+Cycle 25 is done, with two commits that speed up 2D copies whose source is in system memory. Quartz Extreme copies window contents to the screen this way.
+
+- **5d89c56 (test):** a 2D copy from AGP memory is checked byte by byte against a reference. It covers a source that crosses a memory page, aligned and unaligned start addresses, and all four byte-order settings. It also counts guest-memory reads.
+- **93ae51f (change):** in `Sources/BeigeBoxCore/ATIRadeon7000+2D.swift`, a 32-bit source pixel that is aligned, not byte-swapped and outside the video-memory window is now read with one guest-memory read instead of four. I made the existing word-read helper in `ATIRadeon7000+3D.swift` usable from the 2D file. Every other case still reads byte by byte.
+
+**Verification:** before the change, the new test's pixel values already matched, but it counted 24 memory reads where 6 were expected. After the change, the release build passed, and the Radeon, UniNorthAGP and MetalScanout tests ran 82 tests: 3 skipped, none failed. Logs are in `/tmp/radeon-sysblit-cycle25-*.log`.
+
+I didn't time anything or boot a guest, so I can't claim a measured speedup, an artifact fix or a visual change.
+
+**Records:** I added a cycle-25 entry to `progress.md` (left uncommitted, as before), saved project memory `/memories/radeon-packed-sysblit.md`, and updated the index.
+
+**What remains:** the same one-read change for 16-bit and byte-swapped pixels, timing measurements, finding the cause of the artifacts, and checking the result visually in a guest. Nothing is blocking. I assumed no parity folder is set up, so nothing was mirrored. Other uncommitted changes and the discoloration tab's files were left alone.
+
+## Cycle 26 — 2026-12-15 22:09
+Cycle 26 is done, with two commits. 2D copies from system memory now read each pixel with one guest-memory read in more cases: 16-bit pixels, byte-swapped pixels, and pixels that start partway into a 4-byte word.
+
+- **b5a5547 (test):** checks 16- and 32-bit pixels, all four byte-order settings, and source start offsets 0–3 within a 4-byte word, with the source crossing a memory page. It compares every byte of the destination against a reference, including pixels that should be left alone, and checks the exact number of guest-memory reads.
+- **ec2802f (change):** in `Sources/BeigeBoxCore/ATIRadeon7000+2D.swift`, any source pixel whose bytes all sit inside one 4-byte word of system memory is now taken from a single read. A pixel that spans two words still reads byte by byte.
+
+**Verification:** before the change, the test's pixel values already matched, but it counted too many reads (for example 12 where 6 were expected). After the change, the release build passed, and the Radeon, UniNorthAGP and MetalScanout tests ran 83 tests: 3 skipped, none failed. Logs are in `/tmp/radeon-sysblit16-cycle26-*.log`.
+
+I didn't time anything or boot a guest, so I can't claim a measured speedup, an artifact fix or a visual change.
+
+**Records:** I added a cycle-26 entry to `progress.md` (left uncommitted, as before), updated project memory `/memories/radeon-packed-sysblit.md`, and updated the index.
+
+**What remains:** timing measurements, finding the cause of the artifacts, checking the result visually in a guest, and further per-pixel speedups. One example of those speedups is reading textures for pixels in other formats with fewer memory reads. Nothing is blocking. I assumed no parity folder is set up, so nothing was mirrored. Other uncommitted changes were left alone.
+
+## Cycle 27 — 2026-12-15 22:12
+Cycle 27 is done, with two commits. The 2D drawing engine now reads and writes each 16- or 32-bit pixel in video memory with a single operation instead of one byte at a time. This affects fills, copies that combine source and destination, masked writes, and pixels sent directly from the CPU.
+
+- **f43d693 (test):** a copy that XORs the source into the destination is checked against a byte-by-byte reference. It covers 8-, 16- and 32-bit pixels, a destination ending exactly at the end of video memory or one byte before it, and runs with and without a write mask. It checks the last 1 KB of video memory, including bytes that should be left alone.
+- **2642b15 (change):** in `Sources/BeigeBoxCore/ATIRadeon7000+2D.swift`, the two helpers that read and write one pixel do it in one step for 16- and 32-bit pixels, even when the address isn't aligned. 8-bit pixels and the check against running past the end of video memory are unchanged.
+
+**Verification:** the new test also passed before the change, so it confirms the output didn't change rather than proving a fix. After the change, the release build passed, and the Radeon, UniNorthAGP and MetalScanout tests ran 84 tests: 3 skipped, none failed. Logs are in `/tmp/radeon-2dpixel-cycle27-*.log`.
+
+I didn't time anything or boot a guest, so I can't claim a measured speedup, an artifact fix or a visual change.
+
+**Records:** I added a cycle-27 entry to `progress.md` (left uncommitted, as before), saved project memory `/memories/radeon-2d-word-pixels.md`, and updated the index.
+
+**What remains:**
+- Timing measurements.
+- Finding the cause of the artifacts and checking the result visually in a guest.
+- More per-pixel speedups, such as 2D copies within video memory that use byte-swapping or tiled layouts.
+
+Nothing is blocking. I assumed no parity folder is set up, so nothing was mirrored. Other uncommitted changes were left alone.
+
+## Cycle 28 — 2026-12-15 22:16
+Cycle 28 is done, with two commits. These speed up 2D copies within video memory that the existing fast path skips, such as XOR or masked copies, byte-swapped sources and tiled layouts. Each source pixel is now read with one memory load instead of byte by byte.
+
+- **7c55542 (test):** checks a copy that XORs the source into the destination, where the source runs past the end of video memory. It covers 8-, 16- and 32-bit pixels, all four byte-order settings, and several starting points near the end. Every destination byte, including ones that should be left alone, is compared against a byte-by-byte reference.
+- **c26b98b (change):** in `Sources/BeigeBoxCore/ATIRadeon7000+2D.swift`, a source pixel that isn't byte-swapped and fits inside video memory is read in one step. A byte-swapped pixel whose bytes all sit in one 4-byte word is taken from a single load of that word. Pixels that span two words or run past the end of video memory still read byte by byte, and bytes past the end still read as zero.
+
+**Verification:** the new test also passed before the change, so it confirms the output didn't change rather than proving a fix. After the change, the release build passed, and the Radeon, UniNorthAGP and MetalScanout tests ran 85 tests: 3 skipped, none failed. Logs are in `/tmp/radeon-vramsrc-cycle28-*.log`.
+
+I didn't time anything or boot a guest, so I can't claim a measured speedup, an artifact fix or a visual change.
+
+**Records:** I added a cycle-28 entry to `progress.md` (left uncommitted, as before), updated project memory `/memories/radeon-2d-word-pixels.md`, and updated the index.
+
+**What remains:**
+- Timing measurements.
+- Finding the cause of the artifacts and checking the result visually in a guest.
+- More per-pixel speedups, such as moving work out of the 3D per-pixel loop.
+
+Nothing is blocking. I assumed no parity folder is set up, so nothing was mirrored. Other uncommitted changes were left alone.
+
+## Cycle 29 — 2026-12-15 22:25
+Cycle 29 is done, with one commit: I can now measure how fast the 3D engine draws. I tried two speedups and neither made a difference I could measure, so I undid both.
+
+**8158c0e (test):** a new test, `testReportsPixelPipelineThroughput`, draws a 64×64 quad 200 times and prints the time per pixel. It only prints and has no time limit, so it can't fail randomly. Results in release builds on this Mac, per pixel:
+
+| Path | Time (ns/pixel) |
+|---|---|
+| Flat colour | about 10 |
+| Blended | about 12 |
+| Textured (one texture) | 26–30 |
+| Textured and blended | 31–37 |
+
+Repeated runs vary by roughly ±2 ns, so differences smaller than that are noise. Texturing makes drawing about 2–3 times slower than flat colour, so it is where future speedups will matter most.
+
+**Speedup attempts, undone (no code change kept):**
+- Keeping each pixel's texture results in a fixed set of three values instead of an array: textured measured 29.3, within the noise.
+- Forcing the compiler to inline the texture-read and colour-combining functions: 26.4, 30.1 and 27.1 on three runs, also within the noise.
+
+**Verification:** the release build passed, and the Radeon, UniNorthAGP and MetalScanout tests ran 86 tests: 3 skipped, none failed. Logs are in `/tmp/radeon-throughput-cycle29-*.log`.
+
+**Couldn't do:** I tried to profile the test to find where the time goes, but it didn't work. The test finished before the profiler could attach, and the setting I used to make it run longer never reached the test. A separate build of only the tests also failed with an error about finding the main module, so I used the normal test command instead.
+
+**Records:** I added a cycle-29 entry to `progress.md` (left uncommitted, as before), saved project memory `/memories/radeon-3d-throughput.md` with these numbers, and updated the index.
+
+**Next:** speed up the texturing path and use this test to confirm any gain. Places to start are copying texture settings for every pixel, the colour-combining step, and the divisions in texture colour conversion. Finding the cause of the artifacts and checking the result visually in a guest also remain. Nothing is blocking. I assumed no parity folder is set up, so nothing was mirrored. Other uncommitted changes were left alone.
+

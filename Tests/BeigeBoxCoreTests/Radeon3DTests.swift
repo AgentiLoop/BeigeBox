@@ -207,7 +207,7 @@ final class Radeon3DTests: XCTestCase {
                 body += [x.bitPattern, y.bitPattern, Float(0).bitPattern, 0x8040_20A0]
                 if textured { body += [(x / 16).bitPattern, (y / 16).bitPattern] }
             }
-            let iterations = 200
+            let iterations = 6000
             let start = DispatchTime.now().uptimeNanoseconds
             for _ in 0..<iterations { try c.drawImmediate(body) }
             let ns = Double(DispatchTime.now().uptimeNanoseconds - start)

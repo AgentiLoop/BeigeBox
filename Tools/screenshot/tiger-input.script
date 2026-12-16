@@ -1,0 +1,13 @@
+snap /tmp/tiger-input-before.png
+keydown 37
+keydown 0d
+keyup 0d
+keyup 37
+wait 400
+snap /tmp/tiger-input-closed.png
+keydown 37
+keydown 2d
+keyup 2d
+keyup 37
+wait 600
+snap /tmp/tiger-input-reopened.png

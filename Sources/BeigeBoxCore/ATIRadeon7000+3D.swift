@@ -363,8 +363,9 @@ extension ATIRadeon7000 {
         let t = try target()
         let pp = reg(0x1C38)
         guard pp & 0x0000_8080 == 0 else { throw fault3D(String(format: "texture unit/stage 3 (PP_CNTL 0x%08X)", pp)) }
-        var units: [Texture?] = [nil, nil, nil]
-        for u in 0..<3 where pp >> (4 + u) & 1 != 0 { units[u] = try texture(u) }
+        let units = try (0..<3).filter { pp >> (4 + $0) & 1 != 0 }.map { u in
+            (slot: u, texture: try texture(u), a: a.tex[u], b: b.tex[u], c: c.tex[u])
+        }
         let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
         guard area != 0, area.isFinite else { return }
         let center: Float = reg(0x1C4C) & 0x0800_0000 != 0 ? 0.5 : 0
@@ -404,10 +405,8 @@ extension ATIRadeon7000 {
                 guard w0 > 0 || (w0 == 0 && ownA), w1 > 0 || (w1 == 0 && ownB), w2 > 0 || (w2 == 0 && ownC) else { continue }
                 let l0 = w0 * inverse, l1 = w1 * inverse, l2 = 1 - l0 - l1
                 let diffuse = a.color * l0 + b.color * l1 + c.color * l2
-                for u in 0..<3 {
-                    if let tex = units[u] {
-                        texels[u] = try sample(tex, a.tex[u] * l0 + b.tex[u] * l1 + c.tex[u] * l2, cache: &cache)
-                    }
+                for unit in units {
+                    texels[unit.slot] = try sample(unit.texture, unit.a * l0 + unit.b * l1 + unit.c * l2, cache: &cache)
                 }
                 var color = diffuse
                 for s in stages { color = try combine(stage: s, current: color, diffuse: diffuse, textures: texels) }

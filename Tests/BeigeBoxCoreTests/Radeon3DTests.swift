@@ -246,6 +246,46 @@ final class Radeon3DTests: XCTestCase {
             } }
         }
     }
+    func testUploadedRGBXTextureIsOpaqueUnlessAlphaInMapIsEnabled() throws {
+        for alphaInMap in [false, true] {
+            let c = card(endian: 0)
+            try quad(c, color: 0xFF20_4060)
+            // Upload big-endian window pixels with the 2D source byte swap.
+            c.put(0x146C, 0x42CC_36F3)
+            c.put(0x16E8, 0x3FFF_3FFF)
+            c.put(0x1428, 0x80 | 1 << 22)
+            c.put(0x142C, 0x40 | 1 << 22)
+            c.put(0x15D4, 2)
+            for y in 0..<4 { for x in 0..<4 {
+                let p = 0x20000 + y * 64 + x * 4
+                for (k, byte) in [UInt8(x * 64), 0x10, 0x20, 0x30].enumerated() {
+                    c.vram[p + k] = byte
+                }
+            } }
+            c.put(0x140C, 4); c.put(0x1410, 4)
+            try c.drawRectangle()
+            c.put(0x1C38, 1 << 4 | 1 << 12)
+            c.put(0x1C50, 1 << 8)
+            c.put(0x1C58, 0x86 | (alphaInMap ? 0x40 : 0))
+            c.put(0x1C5C, 0x10000)
+            c.put(0x1D04, 3 << 16 | 3)
+            c.put(0x1D08, 32)
+            c.put(0x1C60, 10 << 10 | 1 << 23)
+            c.put(0x1C64, 5 << 8 | 1 << 23)
+            c.put(0x1C3C, 6 << 10 | 1)
+            c.put(0x1C20, 0x2721_0000)
+            try quad(c, color: 0xFFFF_FFFF, textured: true)
+            for y in 0..<4 { for x in 0..<4 {
+                let alpha = alphaInMap ? x * 64 : 255
+                let expected = [48, 32, 16].enumerated().map { k, value in
+                    UInt8((Float(value) + Float([96, 64, 32][k]) * Float(255 - alpha) / 255).rounded())
+                } + [255]
+                XCTAssertEqual(pixelBytes(c, x: x, y: y), expected, "alpha in map \(alphaInMap), pixel \(x),\(y)")
+            } }
+            XCTAssertEqual(pixelBytes(c, x: 4, y: 0), [0, 0, 0, 0])
+        }
+    }
+
     func testAGPTextureEndianAcrossNoncontiguousPagesAndTexelSizes() throws {
         for (format, bytes) in [(UInt32(0), 1), (1, 2), (6, 4)] {
             for endian in 0..<4 {

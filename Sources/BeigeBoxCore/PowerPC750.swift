@@ -318,9 +318,10 @@ public final class PowerPC750 {
         }
         elapsedCycles += UInt64(count)
         let phase = UInt64(tbPhase) + UInt64(count), divider = UInt64(timeBaseDivider)
+        // Compiled blocks call this after every few instructions: most calls owe no tick.
+        if phase < divider { tbPhase = UInt32(phase); return }
         let ticks = phase / divider
-        tbPhase = UInt32(phase % divider)
-        guard ticks > 0 else { return }
+        tbPhase = UInt32(phase &- ticks &* divider)
         timeBase &+= ticks
         let before = decrementer, after = before &- UInt32(truncatingIfNeeded: ticks)
         if before & 0x8000_0000 == 0 && (ticks > UInt64(before) || after & 0x8000_0000 != 0) { decrementerPending = true }

@@ -10,15 +10,16 @@ import Darwin
 // instruction, so that a boot retires the same instructions and draws the same picture
 // either way (that comparison is the test of it):
 //
-// - A block is the instructions at consecutive addresses in one page, up to and including
-//   the first branch. It is found by the host address of its first instruction together
+// - A block is the instructions at consecutive addresses in one page (at most 32), up to
+//   and including the first branch that is taken: a conditional branch that falls through
+//   lets the block go on. It is found by the host address of its first instruction together
 //   with the guest address it runs at (the ROM and shared pages are mapped at more than one,
 //   and a block has its own address compiled in), and its words are compared with memory
 //   every time before it runs, so code the guest rewrote is simply compiled again. A store
 //   into the block that is running ends it at once.
 // - A block runs only when the interpreter would have run it without interruption: no
 //   interrupt deliverable now and the decrementer not about to cross zero with interrupts
-//   on. When the machine's 64-instruction slice has room for only part of it, a second
+//   on. When the machine's slice has room for only part of it, a second
 //   version of the block is used that counts and stops after exactly that many.
 // - Guest time is added once, after the block, for the instructions it completed. Anything
 //   that could observe time from inside (a device access, mftb) first brings time up to the
@@ -252,7 +253,7 @@ extension PowerPC750 {
 
 /// The compiled blocks of one processor and the memory they live in.
 final class JITEngine {
-    static let slotBits: UInt = 20, slots = 1 << 20, maxBlock = 16
+    static let slotBits: UInt = 20, slots = 1 << 20, maxBlock = 32
     /// Offsets into `PowerPC750.state`, in bytes, as compiled code addresses them.
     static let pcOffset = PowerPC750.pcSlot * 4, crOffset = PowerPC750.crSlot * 4, xerOffset = PowerPC750.xerSlot * 4
     static let lrOffset = PowerPC750.lrSlot * 4, ctrOffset = PowerPC750.ctrSlot * 4
@@ -343,7 +344,22 @@ final class JITEngine {
         else if count == 2 {
             unchanged = stored.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
                 == UnsafeRawPointer(host).loadUnaligned(fromByteOffset: 4, as: UInt32.self)
-        } else { unchanged = memcmp(stored, host, count * 4) == 0 }
+        } else {
+            // Inline 8-byte compares (blocks are at most 64 bytes): cheaper than a memcmp call
+            // made for every block run. The first word was checked above.
+            let guest = UnsafeRawPointer(host), bytes = count * 4
+            var offset = 4, same = true
+            while offset + 8 <= bytes {
+                if stored.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+                    != guest.loadUnaligned(fromByteOffset: offset, as: UInt64.self) { same = false; break }
+                offset += 8
+            }
+            if same && offset < bytes {
+                same = stored.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+                    == guest.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+            }
+            unchanged = same
+        }
         if !unchanged {
             missRewritten &+= 1
             found.pointee.key = 0
@@ -730,9 +746,10 @@ final class JITEngine {
             condition(&a, bo: d, bi: ra, notTaken)
             let displacement = UInt32(bitPattern: Int32(Int16(bitPattern: UInt16(uimm & 0xFFFC))))
             leaveBlock(&a, count: index + 1, pc: i & 2 == 0 ? pc &+ displacement : displacement, leave)
+            // Not taken: the block goes on with the next instruction (a superblock), so a
+            // run of short conditional skips costs one block lookup instead of several.
             a.bind(notTaken)
-            leaveBlock(&a, count: index + 1, pc: next, leave)
-            return false
+            return true
         case 19:
             switch xo {
             case 0: // mcrf
@@ -775,8 +792,7 @@ final class JITEngine {
                 a.movImm(0, UInt32(index + 1))
                 a.b(leave)
                 a.bind(notTaken)
-                leaveBlock(&a, count: index + 1, pc: next, leave)
-                return false
+                return true
             case 150: return true // isync
             default: break
             }

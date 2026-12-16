@@ -420,6 +420,68 @@ final class Radeon3DTests: XCTestCase {
         }
     }
 
+    func testVRAMTextureMatchesAGPForEverySupportedFormatAndByteOrder() throws {
+        let local = card(endian: 0), remote = card(endian: 0)
+        let data = (0..<2048).map { UInt8(truncatingIfNeeded: $0 * 37 + ($0 >> 3)) }
+        for c in [local, remote] {
+            c.put(0x148, 0x81FF_8000) // Relocated framebuffer, including the target.
+            c.put(0x1C40, 0x8000_0000)
+            c.put(0x1C38, 1 << 4 | 1 << 12)
+            c.put(0x1C50, 1 << 8)
+            c.put(0x1D04, 3 << 16 | 3); c.put(0x1D08, 224)
+            c.put(0x1C60, 10 << 10 | 1 << 23); c.put(0x1C64, 5 << 8 | 1 << 23)
+        }
+        for i in data.indices { local.vram[0x10000 + i] = data[i] }
+        remote.put(0x14C, 0x1000_1000)
+        remote.agpTranslate = { _ in 0x3000 }
+        remote.systemMemory = { address in
+            (0..<4).reduce(UInt32(0)) { $0 << 8 | UInt32(data[Int(address & 0xFFF) + $1]) }
+        }
+        for format: UInt32 in 0...8 { for formatEndian: UInt32 in 0...3 {
+            for offsetEndian: UInt32 in 0...3 { for tiled in [false, true] {
+                for linear in [false, true] {
+                    for c in [local, remote] {
+                        c.put(0x1C58, 0xC0 | format | formatEndian << 26)
+                        c.put(0x1C54, linear ? 1 : 0)
+                    }
+                    local.put(0x1C5C, 0x8001_0000 | offsetEndian | (tiled ? 4 : 0))
+                    remote.put(0x1C5C, 0x1000_0000 | offsetEndian | (tiled ? 4 : 0))
+                    try quad(local, color: .max, textured: true)
+                    try quad(remote, color: .max, textured: true)
+                    XCTAssertEqual((0..<1024).map { local.vram[$0] }, (0..<1024).map { remote.vram[$0] },
+                                   "format \(format), format endian \(formatEndian), offset endian \(offsetEndian), tiled \(tiled), linear \(linear)")
+                }
+            } }
+        } }
+    }
+
+    func testTextureFetchCrossesFramebufferAndVRAMEnds() throws {
+        for beyondVRAM in [false, true] {
+            let c = card(endian: 0)
+            let end = ATIRadeon7000.vramSize
+            // Either the next row is AGP, or it is still in the framebuffer
+            // aperture but beyond physical VRAM and must read as zero.
+            c.put(0x148, beyondVRAM ? 0x83FF_8000 : 0x81FF_8000)
+            c.put(0x1C40, 0x8000_0000)
+            c.put(0x1C38, 1 << 4 | 1 << 12); c.put(0x1C50, 1 << 8)
+            c.put(0x1C58, 0xC6); c.put(0x1C5C, 0x81FF_FFE0)
+            c.put(0x1D04, 3 << 16 | 3); c.put(0x1D08, 0)
+            c.put(0x1C60, 10 << 10 | 1 << 23); c.put(0x1C64, 5 << 8 | 1 << 23)
+            for i in (end - 32)..<end { c.vram[i] = 0x55 }
+            c.put(0x14C, 0x8200_8200)
+            c.agpTranslate = { _ in 0x3000 }
+            var reads = 0
+            c.systemMemory = { _ in reads += 1; return 0x1122_3344 }
+            try quad(c, color: .max, textured: true)
+            for y in 0..<4 { for x in 0..<4 {
+                let expected: [UInt8] = y == 0 ? [0x55, 0x55, 0x55, 0x55]
+                    : beyondVRAM ? [0, 0, 0, 0] : [0x11, 0x22, 0x33, 0x44]
+                XCTAssertEqual(pixelBytes(c, x: x, y: y), expected)
+            } }
+            XCTAssertEqual(reads, beyondVRAM ? 0 : 48)
+        }
+    }
+
     func testAGPTextureEndianAcrossNoncontiguousPagesAndTexelSizes() throws {
         for (format, bytes) in [(UInt32(0), 1), (1, 2), (6, 4)] {
             for endian in 0..<4 {

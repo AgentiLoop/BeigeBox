@@ -134,6 +134,7 @@ extension ATIRadeon7000 {
     struct Texture {
         var width = 1, height = 1, pitch = 0, format: UInt32 = 0, bytes = 4
         var base: UInt32 = 0, tiled = false, endian: UInt32 = 0
+        var fbStart: UInt32 = 0, fbTop: UInt32 = 0
         var formatEndian = 0
         var clampS: UInt32 = 0, clampT: UInt32 = 0, linear = false
         var nonParametric = false, perspective = false, alphaInMap = false
@@ -170,6 +171,8 @@ extension ATIRadeon7000 {
         t.nonParametric = reg(0x1C50) >> (8 + unit) & 1 != 0
         t.perspective = fmt & 0x8000_0000 != 0
         t.border = reg(0x1D40 + unit * 4)
+        let fb = reg(0x148)
+        t.fbStart = (fb & 0xFFFF) << 16; t.fbTop = (fb >> 16) << 16 | 0xFFFF
         return t
     }
 
@@ -223,16 +226,15 @@ extension ATIRadeon7000 {
         var raw: UInt32 = 0
         // TXFORMAT swaps byte lanes within memory dwords, including adjacent
         // texels for 8/16-bit formats; TXOFFSET's swap is applied separately below.
-        let fb = reg(0x148), fbStart = (fb & 0xFFFF) << 16, fbTop = (fb >> 16) << 16 | 0xFFFF
         let wordAddress = t.base &+ UInt32(linear & ~3)
         // Aligned 1/2/4-byte texels and lane swaps stay inside this dword.
-        if wordAddress >= fbStart, wordAddress <= fbTop - 3,
-           Int(wordAddress - fbStart) <= Self.vramSize - 4 {
-            let offset = Int(wordAddress - fbStart)
+        if wordAddress >= t.fbStart, wordAddress <= t.fbTop - 3,
+           Int(wordAddress - t.fbStart) <= Self.vramSize - 4 {
+            let offset = Int(wordAddress - t.fbStart)
             for k in 0..<t.bytes {
                 raw |= UInt32(vram[offset + (((linear + k) & 3) ^ t.formatEndian)]) << (8 * k)
             }
-        } else if wordAddress < fbStart || wordAddress > fbTop {
+        } else if wordAddress < t.fbStart || wordAddress > t.fbTop {
             let word = try systemWord(wordAddress, cache: &cache)
             for k in 0..<t.bytes {
                 let lane = ((linear + k) & 3) ^ t.formatEndian

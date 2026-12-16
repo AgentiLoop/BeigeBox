@@ -189,6 +189,36 @@ final class Radeon3DTests: XCTestCase {
         XCTAssertEqual(c.engineAlias(0x1408), 128)
     }
 
+    /// Reports host time per covered pixel for the 3D paths Quartz Extreme uses.
+    /// Prints only; no timing assertion, so it cannot flake.
+    func testReportsPixelPipelineThroughput() throws {
+        func run(_ name: String, textured: Bool, blend: Bool) throws {
+            let c = card(endian: 0)
+            if textured {
+                c.put(0x1C38, 1 << 4 | 1 << 12)
+                c.put(0x1C50, 1 << 8)
+                c.put(0x1C58, 0xC6); c.put(0x1C5C, 0x10000)
+                c.put(0x1D04, 3 << 16 | 3); c.put(0x1D08, 0)
+                c.put(0x1C60, 10 << 10 | 1 << 23); c.put(0x1C64, 5 << 8 | 1 << 23)
+            }
+            if blend { c.put(0x1C3C, 6 << 10 | 1); c.put(0x1C20, 0x2726_0000) }  // SRC_ALPHA, 1-SRC_ALPHA
+            var body: [UInt32] = [0x8000_0008 | (textured ? 0x80 : 0), 4 << 16 | 0x35]
+            for (x, y) in [(Float(0), Float(0)), (64, 0), (64, 64), (0, 64)] {
+                body += [x.bitPattern, y.bitPattern, Float(0).bitPattern, 0x8040_20A0]
+                if textured { body += [(x / 16).bitPattern, (y / 16).bitPattern] }
+            }
+            let iterations = 200
+            let start = DispatchTime.now().uptimeNanoseconds
+            for _ in 0..<iterations { try c.drawImmediate(body) }
+            let ns = Double(DispatchTime.now().uptimeNanoseconds - start)
+            print(String(format: "RADEON3D-THROUGHPUT %@: %.1f ns/pixel", name, ns / Double(iterations * 64 * 64)))
+        }
+        try run("flat", textured: false, blend: false)
+        try run("blend", textured: false, blend: true)
+        try run("textured", textured: true, blend: false)
+        try run("textured+blend", textured: true, blend: true)
+    }
+
     func testTextureAndTargetHaveIndependentByteOrders() throws {
         let c = card()
         c.put(0x1C38, 1 << 4 | 1 << 12)

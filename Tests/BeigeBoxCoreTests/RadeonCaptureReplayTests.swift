@@ -79,6 +79,83 @@ final class RadeonCaptureReplayTests: XCTestCase {
         XCTAssertEqual(restored.rectangles, post.rectangles)
         XCTAssertEqual(restored.primitives3D, post.primitives)
     }
+    func testWatchedCaptureSkipsOffscreenDrawAndReplaysMatchingDraw() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let prefix = directory.appendingPathComponent("draw").path
+        let card = ATIRadeon7000(agp: true)
+        card.put(0x16E8, 0x1FFF_1FFF)
+        card.put(0x142C, 1 << 22)
+        card.put(0x146C, 0x52F0_36D2)
+        card.put(0x147C, 0xFF12_3456)
+        let request = try JSONSerialization.data(withJSONObject: ["watchStart": 4, "watchLength": 4])
+        try request.write(to: URL(fileURLWithPath: prefix))
+        try card.writeCommandRegister(0x1598, 1 << 16 | 1, request: prefix)
+        XCTAssertEqual(card.vram[0], 0x56) // Off-target draw still executes.
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: prefix)), request)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: prefix + ".json"))
+        // Repeating a draw with no byte changes must also leave the request armed.
+        try card.writeCommandRegister(0x1598, 1 << 16 | 1, request: prefix)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: prefix))
+        try card.writeCommandRegister(0x1594, 1 << 16, request: prefix)
+        try card.writeCommandRegister(0x1598, 1 << 16 | 1, request: prefix)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: prefix))
+        let (restored, state, before) = try restore(prefix)
+        XCTAssertEqual(Array(before.prefix(8)), [0x56, 0x34, 0x12, 0xFF, 0, 0, 0, 0])
+        XCTAssertEqual(state.rectangles, 2)
+        try replay(restored, state)
+        let expected = try Data(contentsOf: URL(fileURLWithPath: prefix + ".after.vram"))
+        XCTAssertEqual(Data(bytes: restored.vram, count: ATIRadeon7000.vramSize), expected)
+        let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf:
+            URL(fileURLWithPath: prefix + ".json"))) as? [String: Any])
+        XCTAssertEqual(metadata["watchStart"] as? Int, 4)
+        XCTAssertEqual(metadata["watchLength"] as? Int, 4)
+    }
+
+    func testWatchBoundsValidationAndLastVRAMByte() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let prefix = directory.appendingPathComponent("draw").path
+        let card = ATIRadeon7000()
+        let size = ATIRadeon7000.vramSize
+        for (start, length) in [(-1, 1), (0, 0), (size, 1), (size - 1, 2), (0, Int.max)] {
+            try JSONSerialization.data(withJSONObject: ["watchStart": start, "watchLength": length])
+                .write(to: URL(fileURLWithPath: prefix))
+            XCTAssertThrowsError(try card.captureDraw(request: prefix, command: [:]) {
+                XCTFail("Invalid watch must be rejected before executing")
+            })
+            XCTAssertTrue(FileManager.default.fileExists(atPath: prefix))
+        }
+        try JSONSerialization.data(withJSONObject: ["watchStart": size - 1, "watchLength": 1])
+            .write(to: URL(fileURLWithPath: prefix))
+        try card.captureDraw(request: prefix, command: [:]) { card.vram[size - 1] = 0xAB }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: prefix))
+        let after = try Data(contentsOf: URL(fileURLWithPath: prefix + ".after.vram"))
+        XCTAssertEqual(after.last, 0xAB)
+    }
+
+    func testWatchedCaptureRetainsErrorEvenWithoutMatchingChange() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let prefix = directory.appendingPathComponent("draw").path
+        let card = ATIRadeon7000()
+        try JSONSerialization.data(withJSONObject: ["watchStart": 4, "watchLength": 4])
+            .write(to: URL(fileURLWithPath: prefix))
+        XCTAssertThrowsError(try card.executePacket3(0x9A, [], request: prefix)) { error in
+            XCTAssertTrue(String(describing: error).contains("too short"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: prefix))
+        let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf:
+            URL(fileURLWithPath: prefix + ".after.json"))) as? [String: Any])
+        XCTAssertTrue((metadata["error"] as? String)?.contains("too short") == true)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: prefix + ".vram")),
+                       try Data(contentsOf: URL(fileURLWithPath: prefix + ".after.vram")))
+    }
+
+
 
     func testReplayExternalCapture() throws {
         guard let prefix = ProcessInfo.processInfo.environment["BEIGEBOX_RADEON_REPLAY"] else {

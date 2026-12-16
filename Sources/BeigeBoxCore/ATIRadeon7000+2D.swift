@@ -195,6 +195,18 @@ extension ATIRadeon7000 {
             return
         }
         guard w > 0, h > 0 else { return }
+        if !s.needsS && !s.needsD && (!s.needsP || m >> 4 & 0xF == 13) {
+            let left = max(x0, s.clip.left), right = min(x0 + w, s.clip.right)
+            let top = max(y0, s.clip.top), bottom = min(y0 + h, s.clip.bottom)
+            guard left < right, top < bottom else { return }
+            let color = Self.rop3(s.rop, s.needsP ? reg(0x147C) : 0, 0, 0)
+            for y in top..<bottom {
+                for x in left..<right {
+                    writePixel(address(s.dst, s.pitch, s.tiled, x: x, y: y, bpp: s.bpp), s.bpp, color)
+                }
+            }
+            return
+        }
         if s.needsS {
             guard m >> 24 & 7 == 2 else { throw engineFault("source \(m >> 24 & 7)") }
             guard m >> 12 & 3 == 3 else { throw engineFault("mono memory source") }

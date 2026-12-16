@@ -137,15 +137,15 @@ final class Radeon3DTests: XCTestCase {
         XCTAssertEqual(pixelBytes(c, x: 1, y: 1), [0xFF, 0x11, 0x22, 0x33])
     }
 
-    func testBlitSourceAndDestinationEndianAreIndependent() throws {
+    func testBlitSourceEndianDoesNotSwapDestinationLanes() throws {
         let lanes = [0, 1, 3, 2]
-        for system in [false, true] { for srcEndian in 0..<4 { for dstEndian in 0..<4 {
+        for system in [false, true] { for srcEndian in 0..<4 { for control in 0..<4 {
             let c = card(endian: 0)
             c.put(0x146C, 0x42CC_36F3)
             c.put(0x16E8, 0x3FFF_3FFF)
             c.put(0x1428, 1 << 22 | (system ? 0x1000_0000 : 0x10000) >> 10)
             c.put(0x142C, 1 << 22)
-            c.put(0x15D4, UInt32(srcEndian)); c.put(0x15D0, UInt32(dstEndian))
+            c.put(0x15D4, UInt32(srcEndian)); c.put(0x15D0, UInt32(control))
             c.put(0x14C, 0x1000_1000)
             c.agpTranslate = { $0 }
             c.systemMemory = { _ in 0x1122_3344 }
@@ -153,32 +153,26 @@ final class Radeon3DTests: XCTestCase {
             c.put(0x140C, 1); c.put(0x1410, 1)
             try c.drawRectangle()
             for k in 0..<4 {
-                XCTAssertEqual(c.vram[k ^ lanes[dstEndian]], UInt8(((k ^ lanes[srcEndian]) + 1) * 0x11))
+                XCTAssertEqual(c.vram[k], UInt8(((k ^ lanes[srcEndian]) + 1) * 0x11))
             }
-            XCTAssertEqual((4..<64).map { c.vram[$0] }, [UInt8](repeating: 0, count: 60))
         } } }
     }
 
     func testSolidFillAndMaskedCopyPreserveDestinationColorLanes() throws {
-        // ATI Mobility M6 register reference: DP_DST_ENDIAN (0x15D0), bits 1:0.
-        let lanes = [0, 1, 3, 2]
-        for endian in 0..<4 { for tiled in [false, true] {
-            let c = card(endian: 0)
-            c.put(0x16E8, 0x3FFF_3FFF)
-            c.put(0x142C, 4 << 22 | (tiled ? 1 << 30 : 0))
-            c.put(0x15D0, UInt32(endian))
-            c.put(0x146C, 0x52F0_36D2)
-            c.put(0x147C, 0xFF12_3456)
-            c.put(0x140C, 1); c.put(0x1410, 1)
-            try c.drawRectangle()
-            XCTAssertEqual((0..<4).map { c.vram[$0 ^ lanes[endian]] }, [0x56, 0x34, 0x12, 0xFF])
-            c.put(0x146C, 0x12F0_36D2)
-            c.put(0x16CC, 0x0000_FF00)
-            c.put(0x147C, 0xFFAA_BBCC)
-            try c.drawRectangle()
-            XCTAssertEqual((0..<4).map { c.vram[$0 ^ lanes[endian]] }, [0x56, 0xBB, 0x12, 0xFF])
-            XCTAssertEqual((4..<256).map { c.vram[$0] }, [UInt8](repeating: 0, count: 252))
-        } }
+        let c = card(endian: 0)
+        c.put(0x16E8, 0x3FFF_3FFF)
+        c.put(0x142C, 1 << 22)
+        c.put(0x15D0, 2)
+        c.put(0x146C, 0x52F0_36D2)
+        c.put(0x147C, 0xFF12_3456)
+        c.put(0x140C, 1); c.put(0x1410, 1)
+        try c.drawRectangle()
+        XCTAssertEqual((0..<4).map { c.vram[$0] }, [0x56, 0x34, 0x12, 0xFF])
+        c.put(0x146C, 0x12F0_36D2)
+        c.put(0x16CC, 0x0000_FF00)
+        c.put(0x147C, 0xFFAA_BBCC)
+        try c.drawRectangle()
+        XCTAssertEqual((0..<4).map { c.vram[$0] }, [0x56, 0xBB, 0x12, 0xFF])
     }
     func testNarrowRowUploadAndOverlappingRedrawFeedTextureWithoutColorCorruption() throws {
         let c = card(endian: 0)

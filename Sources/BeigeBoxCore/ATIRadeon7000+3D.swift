@@ -136,7 +136,7 @@ extension ATIRadeon7000 {
         var base: UInt32 = 0, tiled = false, endian: UInt32 = 0
         var formatEndian = 0
         var clampS: UInt32 = 0, clampT: UInt32 = 0, linear = false
-        var nonParametric = false, perspective = false
+        var nonParametric = false, perspective = false, alphaInMap = false
         var border: UInt32 = 0
     }
 
@@ -144,6 +144,7 @@ extension ATIRadeon7000 {
         let fmt = reg(0x1C58 + unit * 0x18), filter = reg(0x1C54 + unit * 0x18), offset = reg(0x1C5C + unit * 0x18)
         var t = Texture()
         t.format = fmt & 0x1F
+        t.alphaInMap = fmt & 0x40 != 0
         switch t.format {
         case 0, 2, 8: t.bytes = 1                  // I8, RGB332, Y8
         case 1, 3, 4, 5: t.bytes = 2               // AI88, ARGB1555, RGB565, ARGB4444
@@ -225,16 +226,20 @@ extension ATIRadeon7000 {
         default: break
         }
         func f(_ v: UInt32, _ bits: UInt32) -> Float { Float(v) / Float((1 << bits) - 1) }
+        var color: SIMD4<Float>
         switch t.format {
-        case 0, 8: let i = f(raw & 255, 8); return SIMD4(i, i, i, t.format == 8 ? 1 : i)
-        case 1: let i = f(raw & 255, 8); return SIMD4(i, i, i, f(raw >> 8 & 255, 8))
-        case 2: return SIMD4(f(raw >> 5 & 7, 3), f(raw >> 2 & 7, 3), f(raw & 3, 2), 1)
-        case 3: return SIMD4(f(raw >> 10 & 31, 5), f(raw >> 5 & 31, 5), f(raw & 31, 5), raw & 0x8000 != 0 ? 1 : 0)
-        case 4: return SIMD4(f(raw >> 11 & 31, 5), f(raw >> 5 & 63, 6), f(raw & 31, 5), 1)
-        case 5: return SIMD4(f(raw >> 8 & 15, 4), f(raw >> 4 & 15, 4), f(raw & 15, 4), f(raw >> 12 & 15, 4))
-        case 7: return SIMD4(f(raw >> 24 & 255, 8), f(raw >> 16 & 255, 8), f(raw >> 8 & 255, 8), f(raw & 255, 8))
-        default: return unpackARGB(raw)
+        case 0, 8: let i = f(raw & 255, 8); color = SIMD4(i, i, i, t.format == 8 ? 1 : i)
+        case 1: let i = f(raw & 255, 8); color = SIMD4(i, i, i, f(raw >> 8 & 255, 8))
+        case 2: color = SIMD4(f(raw >> 5 & 7, 3), f(raw >> 2 & 7, 3), f(raw & 3, 2), 1)
+        case 3: color = SIMD4(f(raw >> 10 & 31, 5), f(raw >> 5 & 31, 5), f(raw & 31, 5), raw & 0x8000 != 0 ? 1 : 0)
+        case 4: color = SIMD4(f(raw >> 11 & 31, 5), f(raw >> 5 & 63, 6), f(raw & 31, 5), 1)
+        case 5: color = SIMD4(f(raw >> 8 & 15, 4), f(raw >> 4 & 15, 4), f(raw & 15, 4), f(raw >> 12 & 15, 4))
+        case 7: color = SIMD4(f(raw >> 24 & 255, 8), f(raw >> 16 & 255, 8), f(raw >> 8 & 255, 8), f(raw & 255, 8))
+        default: color = unpackARGB(raw)
         }
+        // RGB/L textures share storage formats with RGBA/I; unused alpha is opaque.
+        if !t.alphaInMap { color.w = 1 }
+        return color
     }
 
     private func unpackARGB(_ p: UInt32) -> SIMD4<Float> {

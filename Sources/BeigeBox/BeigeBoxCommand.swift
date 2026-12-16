@@ -1300,6 +1300,7 @@ struct BeigeBoxCommand {
         let jit = cpu.jitCounts
         if jit.compiled > 0 {
             print("JIT: \(jit.compiled) blocks compiled, \(jit.runs) runs, \(jit.instructions) instructions (\(String(format: "%.1f", Double(jit.instructions) * 100 / Double(max(1, cpu.retired))))% of those retired)")
+            print("JIT compiles: " + cpu.jitCompileReport)
         }
         print("LR=\(hex(cpu.lr)) CTR=\(hex(cpu.ctr)) XER=\(hex(cpu.xer))")
         for row in stride(from: 0, to: 32, by: 4) {

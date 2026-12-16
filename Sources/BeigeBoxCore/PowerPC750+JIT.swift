@@ -170,6 +170,11 @@ extension PowerPC750 {
     public func disableJIT() { jitReference = nil; jit = nil }
 
     /// Blocks compiled, blocks run and instructions completed by compiled code so far.
+    /// JIT compile reasons (diagnostic text), empty when the JIT is off.
+    public var jitCompileReport: String {
+        guard let j = jit else { return "" }
+        return "empty \(j.missEmpty), collision \(j.missCollision), first word changed \(j.missChanged), rewritten \(j.missRewritten), counted \(j.countedCompiles), resets \(j.resets)"
+    }
     public var jitCounts: (compiled: Int, runs: UInt64, instructions: UInt64) {
         jit.map { ($0.compiled, $0.runs, $0.instructions) } ?? (0, 0, 0)
     }
@@ -268,10 +273,14 @@ final class JITEngine {
     }
     private let table: UnsafeMutablePointer<Slot>
     private let buffer: UnsafeMutableRawPointer
-    private let capacity = 96 << 20
+    private let capacity = 256 << 20   // reserved; pages are only touched as code is installed
     private var used = 0
     private(set) var compiled = 0, resets = 0
     private(set) var runs: UInt64 = 0, instructions: UInt64 = 0
+    /// Why blocks were compiled (diagnostic): empty slot, another block in the slot, first
+    /// word changed, later words changed, and slice-limited (counted) variants.
+    private(set) var missEmpty: UInt64 = 0, missCollision: UInt64 = 0, missChanged: UInt64 = 0
+    private(set) var missRewritten: UInt64 = 0, countedCompiles: UInt64 = 0
 
     init?() {
         guard let memory = mmap(nil, capacity, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0),
@@ -310,9 +319,20 @@ final class JITEngine {
         if msr & PowerPC750.msrLE != 0 { return 0 }
         let key = UInt(bitPattern: host)
         let hash = (key >> 2) &* 0x9E37_79B9_7F4A_7C15 ^ UInt(pc >> 12) &* 0xC2B2_AE3D_27D4_EB4F
-        let found = table + Int(hash >> (64 - Self.slotBits))
-        if found.pointee.key != key || found.pointee.pc != pc || found.pointee.first != Self.word(host, 0) {
-            compile(found, host: host, pc: pc)
+        // Two-way sets: the most recently used block of a set sits in its first slot.
+        let found = table + (Int(hash >> (64 - Self.slotBits)) & ~1)
+        let first = Self.word(host, 0)
+        if found.pointee.key != key || found.pointee.pc != pc || found.pointee.first != first {
+            let other = found + 1
+            if other.pointee.key == key && other.pointee.pc == pc && other.pointee.first == first {
+                swap(&found.pointee, &other.pointee)
+            } else {
+                if found.pointee.key == 0 { missEmpty &+= 1 }
+                else if found.pointee.key != key || found.pointee.pc != pc { missCollision &+= 1 }
+                else { missChanged &+= 1 }
+                other.pointee = found.pointee
+                compile(found, host: host, pc: pc)
+            }
         }
         let count = Int(found.pointee.count)
         guard count > 0 else { return 0 }
@@ -325,6 +345,7 @@ final class JITEngine {
                 == UnsafeRawPointer(host).loadUnaligned(fromByteOffset: 4, as: UInt32.self)
         } else { unchanged = memcmp(stored, host, count * 4) == 0 }
         if !unchanged {
+            missRewritten &+= 1
             found.pointee.key = 0
             return 0 // rewritten: compile again next time
         }
@@ -332,6 +353,7 @@ final class JITEngine {
         if count > limit {
             // The slice ends inside the block: the version that stops after `limit`.
             if found.pointee.counted == 0 {
+                countedCompiles &+= 1
                 let code = assemble(host: host, pc: pc, most: count, counting: true).code
                 let installed = install(code, words: [])
                 // Making room may have forgotten every block, this one among them.
@@ -1028,6 +1050,7 @@ extension PowerPC750 {
     @discardableResult public func enableJIT() -> Bool { false }
     public func disableJIT() {}
     public var jitCounts: (compiled: Int, runs: UInt64, instructions: UInt64) { (0, 0, 0) }
+    public var jitCompileReport: String { "" }
     @inline(__always) func runCompiled(limit: Int) -> Int { 0 }
 }
 

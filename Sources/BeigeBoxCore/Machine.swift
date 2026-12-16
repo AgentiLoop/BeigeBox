@@ -311,6 +311,8 @@ public final class Machine {
     }
     public var acceleratedSpans: UInt64 { guestRoutines.runs[QuickDrawAcceleration.routine.name] ?? 0 }
 
+    /// Instructions per device pass while compiled blocks run (64 when interpreting).
+    public var jitSliceLength = 256
     /// Run up to `count` instructions; throws on emulator-level stops.
     public func run(_ count: Int, perInstruction: ((PowerPC750) -> Void)? = nil) throws {
         var remaining = count
@@ -320,8 +322,12 @@ public final class Machine {
         let drives = driveChannels, dma = dmaChannels
         // Host routines, like compiled blocks, stand aside for whoever watches instructions.
         let routines = perInstruction == nil && !guestRoutines.enabled.isEmpty
+        // Devices, DMA and interrupt lines are serviced once per slice. Compiled code runs
+        // longer slices (fewer device passes per instruction); DMA keeps its rate per
+        // instruction by running one descriptor per 64 instructions of slice.
+        let sliceLength = compiled ? jitSliceLength : 64
         while remaining > 0 && !poweredOff {
-            let slice = min(remaining, 64)
+            let slice = min(remaining, sliceLength)
             let startCycles = cpu.elapsedCycles
             var executed = 0
             while executed < slice {
@@ -376,7 +382,7 @@ public final class Machine {
                 dma[index]._withUnsafeGuaranteedRef { channel in
                     guard channel.status & 0x0400 != 0 else { return }
                     channel.accrue(elapsed)
-                    channel.run(bus: bus, budget: 1)
+                    channel.run(bus: bus, budget: max(1, executed / 64))
                     if channel.interruptRaised {
                         channel.interruptRaised = false
                         let source = index == 2 || index == 3 ? index + 30 : index

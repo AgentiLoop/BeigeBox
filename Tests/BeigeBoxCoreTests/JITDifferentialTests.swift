@@ -914,6 +914,8 @@ final class JITDifferentialTests: XCTestCase {
         let compiled = try Machine(rom: [UInt8](data), ramSize: 64 << 20)
         compiled.compilesBlocks = true
         guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
+        // Compare compiled code, not slice policy: service devices as often as the interpreter.
+        compiled.jitSliceLength = 64
         for stretch in 0..<150 {
             try interpreted.run(1_000_003)
             try compiled.run(1_000_003)

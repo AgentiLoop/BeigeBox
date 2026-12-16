@@ -296,6 +296,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         0xB00,  // SURFACE_CNTL (non-surface swaps only)
         0xB04, 0xB08, 0xB0C, 0xB14, 0xB18, 0xB1C, 0xB24, 0xB28, 0xB2C, 0xB34, 0xB38, 0xB3C, // SURFACE0–3
         0xB44, 0xB48, 0xB4C, 0xB54, 0xB58, 0xB5C, 0xB64, 0xB68, 0xB6C, 0xB74, 0xB78, 0xB7C, // SURFACE4–7
+        0x17C,  // MEM_IO_CNTL_A1 (ATI M6 RRG pp. 2-72–73): latched pad/clock controls; no electrical timing model.
         0x178,  // MEM_REFRESH_CNTL (memory timing; nothing to refresh in this model)
         0x140, 0x144, 0x158, // MEM_CNTL, MEM_TIMING_CNTL, MEM_SDRAM_MODE_REG (read as programmed; 0 at reset)
         0x210, 0x300, // CRTC_VLINE_CRNT_VLINE, CRTC2_* (read by the NDRV; stored)

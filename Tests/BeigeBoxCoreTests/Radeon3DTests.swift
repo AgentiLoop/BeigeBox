@@ -503,7 +503,7 @@ final class Radeon3DTests: XCTestCase {
                     : beyondVRAM ? [0, 0, 0, 0] : [0x11, 0x22, 0x33, 0x44]
                 XCTAssertEqual(pixelBytes(c, x: x, y: y), expected)
             } }
-            if beyondVRAM { XCTAssertEqual(reads, 0) } else { XCTAssertGreaterThan(reads, 0) }
+            XCTAssertEqual(reads, beyondVRAM ? 0 : 12)
         }
     }
 
@@ -552,7 +552,7 @@ final class Radeon3DTests: XCTestCase {
                     }
                 }
                 try quad(c, color: 0xFFFF_FFFF, textured: true)
-                XCTAssertLessThanOrEqual(reads, 16 * bytes)
+                XCTAssertEqual(reads, 16)
                 XCTAssertEqual(translated, [0x2000_0000, 0x2000_1000])
                 for y in 0..<4 { for x in 0..<4 {
                     XCTAssertEqual(pixelBytes(c, x: x, y: y), expected[y * 4 + x],
@@ -560,6 +560,14 @@ final class Radeon3DTests: XCTestCase {
                 } }
                 XCTAssertEqual(pixelBytes(c, x: 4, y: 0), [0, 0, 0, 0])
                 XCTAssertEqual(pixelBytes(c, x: 0, y: 4), [0, 0, 0, 0])
+                // A later draw must fetch changed memory rather than reuse texel data.
+                for address in Array(memory.keys) { memory[address] = 0 }
+                reads = 0
+                try quad(c, color: .max, textured: true)
+                XCTAssertEqual(reads, 16)
+                for y in 0..<4 { for x in 0..<4 {
+                    XCTAssertEqual(pixelBytes(c, x: x, y: y), [0, 0, 0, 0])
+                } }
             }
         }
     }

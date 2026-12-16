@@ -337,6 +337,53 @@ final class Radeon3DTests: XCTestCase {
         }
     }
 
+    func testRenderTargetFormatsPreserveMaskedAndBlendedPixels() throws {
+        for format: UInt32 in [3, 4, 6, 15] {
+            let bytes = format == 6 ? 4 : 2
+            let fullMask: UInt32 = bytes == 4 ? .max : 0xFFFF
+            func packed(_ color: UInt32) -> UInt32 {
+                func q(_ shift: UInt32, _ bits: UInt32) -> UInt32 {
+                    UInt32((Float(color >> shift & 255) / 255 * Float((1 << bits) - 1)).rounded())
+                }
+                switch format {
+                case 3: return (color >> 24 >= 128 ? 0x8000 : 0) | q(16, 5) << 10 | q(8, 5) << 5 | q(0, 5)
+                case 4: return q(16, 5) << 11 | q(8, 6) << 5 | q(0, 5)
+                case 15: return q(24, 4) << 12 | q(16, 4) << 8 | q(8, 4) << 4 | q(0, 4)
+                default: return color
+                }
+            }
+            for endian in UInt32(0)...3 { for tiled in [false, true] {
+                let c = card(endian: endian, tiled: tiled)
+                let base = 1024, pitch = 64 * bytes, lane = [0, 1, 3, 2][Int(endian)]
+                c.put(0x1C40, UInt32(base))
+                let initial = (0..<8192).map { UInt8(truncatingIfNeeded: $0 * 37 + 19) }
+                for mask: UInt32 in [.max, fullMask, 0x5AC3, 0] {
+                    for blend in [false, true] {
+                        for i in initial.indices { c.vram[i] = initial[i] }
+                        c.put(0x1C3C, format << 10 | 2 | (blend ? 1 : 0))
+                        c.put(0x1D84, mask)
+                        // ZERO source + ONE destination must preserve the packed target.
+                        c.put(0x1C20, 0x2120_0000)
+                        try quad(c, color: 0xB76D_39E1)
+                        var expected = initial
+                        for y in 0..<4 { for x in 0..<4 {
+                            let relative = y * pitch + x * bytes
+                            let address = base + (tiled ? ATIRadeon7000.macroTiled(relative, pitch: pitch) : relative)
+                            for k in 0..<bytes {
+                                let at = (address + k) ^ lane
+                                let bits = UInt8(truncatingIfNeeded: mask >> (8 * k))
+                                let value = UInt8(truncatingIfNeeded: packed(0xB76D_39E1) >> (8 * k))
+                                if !blend { expected[at] = value & bits | initial[at] & ~bits }
+                            }
+                        } }
+                        XCTAssertEqual((0..<8192).map { c.vram[$0] }, expected,
+                                       "format \(format), endian \(endian), tiled \(tiled), mask \(mask), blend \(blend)")
+                    }
+                }
+            } }
+        }
+    }
+
     func testAGPTextureEndianAcrossNoncontiguousPagesAndTexelSizes() throws {
         for (format, bytes) in [(UInt32(0), 1), (1, 2), (6, 4)] {
             for endian in 0..<4 {

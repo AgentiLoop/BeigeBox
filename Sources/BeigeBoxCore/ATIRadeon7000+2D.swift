@@ -276,9 +276,17 @@ extension ATIRadeon7000 {
                     for col in columns {
                         let a = address(src, pitch, tiled, x: sx + col, y: sy + row, bpp: s.bpp)
                         var v: UInt32 = 0
-                        for k in 0..<s.bpp {
-                            let lane = (a + k) ^ endian
-                            if lane >= 0 && lane < Self.vramSize { v |= UInt32(vram[lane]) << (8 * k) }
+                        if endian == 0 && a >= 0 && a + s.bpp <= Self.vramSize {
+                            v = readPixel(a, s.bpp)
+                        } else if a >= 0 && Int(a & 3) + s.bpp <= 4 && (a & ~3) + 4 <= Self.vramSize {
+                            // Lane swaps stay inside the dword holding the whole pixel.
+                            let word = UInt32(littleEndian: UnsafeRawPointer(vram + (a & ~3)).loadUnaligned(as: UInt32.self))
+                            for k in 0..<s.bpp { v |= (word >> (8 * ((a + k) & 3 ^ endian)) & 255) << (8 * k) }
+                        } else {
+                            for k in 0..<s.bpp {
+                                let lane = (a + k) ^ endian
+                                if lane >= 0 && lane < Self.vramSize { v |= UInt32(vram[lane]) << (8 * k) }
+                            }
                         }
                         source[(row - rows.lowerBound) * columns.count + col - columns.lowerBound] = v
                     }

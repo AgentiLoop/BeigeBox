@@ -210,6 +210,12 @@ extension ATIRadeon7000 {
             gpu.rectangle(rect)
             return
         }
+        if let gpu = metal3D, s.needsS, let rect = metalRectangle(s, x0: x0, y0: y0, w: w, h: h, systemSource: true),
+           gpu.hasPendingWork || Int(rect.cols) * Int(rect.rows) >= metal2DMinimumPixels,
+           let source = try systemSource(s, rect, w: w, h: h) {
+            gpu.rectangle(rect, source: source)
+            return
+        }
         flushMetal3D()   // the CPU paths below read and write VRAM
         if !s.needsS && !s.needsD && (!s.needsP || m >> 4 & 0xF == 13) {
             let left = max(x0, s.clip.left), right = min(x0 + w, s.clip.right)
@@ -347,7 +353,7 @@ extension ATIRadeon7000 {
     /// draw it: system-memory or host sources, unsupported brushes/sources (the CPU path
     /// reports them), an empty clip, or destination pixels that alias (pitch narrower
     /// than the clipped row), which only an ordered CPU loop reproduces.
-    private func metalRectangle(_ s: Setup, x0: Int, y0: Int, w: Int, h: Int) -> MetalRadeon3D.Rect2D? {
+    private func metalRectangle(_ s: Setup, x0: Int, y0: Int, w: Int, h: Int, systemSource: Bool = false) -> MetalRadeon3D.Rect2D? {
         let m = master
         var r = MetalRadeon3D.Rect2D()
         if s.needsP {
@@ -358,7 +364,7 @@ extension ATIRadeon7000 {
         if s.needsS {
             guard m >> 24 & 7 == 2, m >> 12 & 3 == 3,
                   let (src, pitch, tiled) = try? selectedSurface(0x1428, enabled: m & 1 != 0),
-                  src < Self.vramSize, !tiled || pitch > 0 else { return nil }
+                  (src < Self.vramSize) != systemSource, !tiled || pitch > 0 else { return nil }
             r.src = Int64(src); r.srcPitch = Int32(pitch); r.srcTiled = tiled ? 1 : 0
             r.srcEndian = Int32([0, 1, 3, 2][Int(reg(0x15D4) & 3)])
             r.sx = Int32(reg(0x1414)); r.sy = Int32(reg(0x1418))
@@ -380,6 +386,38 @@ extension ATIRadeon7000 {
         r.rop = s.rop; r.mask = s.mask
         r.needsS = s.needsS ? 1 : 0; r.needsP = s.needsP ? 1 : 0; r.needsD = s.needsD ? 1 : 0
         return r
+    }
+    /// Source pixels of a system-memory copy, read exactly as the CPU path reads them
+    /// (every pixel of the unclipped rectangle, same order, same faults), then cut to the
+    /// clipped range. Nil when any read could reach VRAM (the span touches the frame
+    /// buffer range, or a pixel straddles a dword), since queued GPU work may change it.
+    private func systemSource(_ s: Setup, _ rect: MetalRadeon3D.Rect2D, w: Int, h: Int) throws -> [UInt32]? {
+        let (src, pitch, tiled) = try selectedSurface(0x1428, enabled: master & 1 != 0)
+        let sx = Int(reg(0x1414)), sy = Int(reg(0x1418)), endian = [0, 1, 3, 2][Int(reg(0x15D4) & 3)]
+        let fb = reg(0x148), fbStart = Int((fb & 0xFFFF) << 16), fbTop = Int((fb >> 16) << 16 | 0xFFFF)
+        let first = src + sy * pitch + sx * s.bpp, last = src + (sy + h - 1) * pitch + (sx + w) * s.bpp - 1
+        guard !tiled, src % s.bpp == 0, pitch % s.bpp == 0, first >= 0, last <= Int(UInt32.max),
+              last < fbStart || first > fbTop else { return nil }
+        var cache: [UInt32: Int] = [:]
+        var source = [UInt32](repeating: 0, count: Int(rect.cols) * Int(rect.rows))
+        for row in 0..<h {
+            for col in 0..<w {
+                let a = UInt32(src + (sy + row) * pitch + (sx + col) * s.bpp)
+                let word = try systemWord(a, cache: &cache)
+                var v: UInt32 = 0
+                if s.bpp == 4 && endian == 0 {
+                    v = word.byteSwapped
+                } else {
+                    for k in 0..<s.bpp {
+                        let lane = (Int(a & 3) + k) ^ endian
+                        v |= (word >> ((3 - lane) * 8) & 255) << (8 * k)
+                    }
+                }
+                let r = row - Int(rect.row0), c = col - Int(rect.col0)
+                if r >= 0, r < Int(rect.rows), c >= 0, c < Int(rect.cols) { source[r * Int(rect.cols) + c] = v }
+            }
+        }
+        return source
     }
     /// HOST_DATA0–7 and HOST_DATA_LAST (0x17C0–0x17E0): source pixels for the pending
     /// host blit, rows padded to whole dwords.

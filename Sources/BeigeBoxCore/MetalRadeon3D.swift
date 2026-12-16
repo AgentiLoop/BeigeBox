@@ -390,6 +390,25 @@ final class MetalRadeon3D {
         encoder.dispatchThreads(grid, threadsPerThreadgroup: MTLSize(width: rectanglePipeline.threadExecutionWidth, height: 4, depth: 1))
         rectangles += 1
     }
+    /// Encodes a 2D rectangle whose source pixels were gathered by the CPU (system memory
+    /// through AGP/GART, which queued GPU work cannot change), clipped range, row-major.
+    func rectangle(_ rect: Rect2D, source: [UInt32]) {
+        precondition(rect.needsS != 0 && source.count == Int(rect.cols) * Int(rect.rows))
+        guard let buffer = memory.device.makeBuffer(bytes: source, length: source.count * 4, options: .storageModeShared) else {
+            preconditionFailure("Metal source buffer allocation failed")
+        }
+        let encoder = encoder()
+        var r = rect
+        encoder.setBytes(&r, length: MemoryLayout<Rect2D>.stride, index: 1)
+        encoder.setBuffer(buffer, offset: 0, index: 2)
+        encoder.setComputePipelineState(rectanglePipeline)
+        encoder.dispatchThreads(MTLSize(width: Int(rect.cols), height: Int(rect.rows), depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: rectanglePipeline.threadExecutionWidth, height: 4, depth: 1))
+        rectangles += 1
+        uploadedRectangles += 1
+    }
+    /// 2D rectangles whose source came from system memory.
+    private(set) var uploadedRectangles = 0
     func draw(_ edges: Edges, _ setup: Setup, _ texturing: Texturing = Texturing()) {
         let encoder = encoder()
         encoder.setComputePipelineState(pipeline)

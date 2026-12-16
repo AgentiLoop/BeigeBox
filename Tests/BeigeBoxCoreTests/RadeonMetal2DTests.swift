@@ -109,4 +109,78 @@ final class RadeonMetal2DTests: XCTestCase {
         let a = try run(false), b = try run(true)
         XCTAssertEqual((0..<0x9000).filter { a.vram[$0] != b.vram[$0] }.count, 0)
     }
+
+    private func agp(_ c: ATIRadeon7000) {
+        c.put(0x14C, 0x10FF_1000)               // AGP aperture 0x1000_0000...0x10FF_FFFF
+        c.agpTranslate = { $0 }
+        c.systemMemory = { a in (a &* 2654435761) ^ (a >> 7) }
+    }
+    /// Copies from AGP memory: random depths, ROPs, masks, scissors, source byte orders
+    /// and unaligned starts, against the CPU's system-memory reads.
+    func testGPUSystemMemoryCopiesMatchCPUBytes() throws {
+        var seed: UInt64 = 0xA6A6_0001
+        func next() -> UInt64 { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return seed >> 11 }
+        func pick<T>(_ v: [T]) -> T { v[Int(next() % UInt64(v.count))] }
+        let cpu = try card(gpu: false), gpu = try card(gpu: true)
+        agp(cpu); agp(gpu)
+        for round in 0..<200 {
+            let datatype = pick([UInt32(2), 3, 4, 6])
+            let rop = pick([UInt32(0xCC), 0x66, 0x88, 0xEE, UInt32(next() & 0xFF)])
+            let clip = next() % 3 == 0
+            var master = 3 | (clip ? 8 : 0) | 13 << 4 | datatype << 8 | 3 << 12 | rop << 16 | 2 << 24 | 1 << 28
+            if next() & 1 == 0 { master |= 1 << 30 }
+            let source = UInt32(0x1000_0000 + Int(next() % 64) * 1024) >> 10 | UInt32(4 + next() % 20) << 22
+            let registers: [(Int, UInt32)] = [
+                (0x146C, master), (0x142C, UInt32(0x10000 >> 10) | 16 << 22 | (next() & 1 == 0 ? 1 << 30 : 0)), (0x1428, source),
+                (0x16CC, UInt32(truncatingIfNeeded: next())), (0x147C, UInt32(truncatingIfNeeded: next())), (0x15D4, UInt32(next() % 4)),
+                (0x16EC, UInt32(next() % 40) << 16 | UInt32(next() % 60)), (0x16F0, UInt32(20 + next() % 60) << 16 | UInt32(30 + next() % 200)),
+                (0x1414, UInt32(next() % 100)), (0x1418, UInt32(next() % 60)),
+                (0x141C, UInt32(next() % 100)), (0x1420, UInt32(next() % 60)),
+                (0x140C, UInt32(1 + next() % 150)), (0x1410, UInt32(1 + next() % 60)),
+            ]
+            for c in [cpu, gpu] { for (r, v) in registers { c.put(r, v) } }
+            let a = Result { try cpu.drawRectangle() }, b = Result { try gpu.drawRectangle() }
+            XCTAssertEqual(String(describing: a), String(describing: b), "round \(round)")
+            for i in 0..<0x10_0000 where cpu.vram[i] != gpu.vram[i] {
+                XCTFail(String(format: "round %d master %08X: byte 0x%X cpu %02X gpu %02X", round, master, i, cpu.vram[i], gpu.vram[i]))
+                return
+            }
+        }
+        XCTAssertGreaterThan(gpu.metal3D?.uploadedRectangles ?? 0, 150)
+    }
+    /// An AGP upload between triangles (Quartz Extreme's backing-store update) joins the
+    /// same Metal command buffer instead of forcing a wait.
+    func testIndirectBufferQueuesSystemMemoryCopyBetween3D() throws {
+        func ib(_ c: ATIRadeon7000) throws {
+            agp(c)
+            c.put(0x704, 2 << 16)
+            c.put(0x1C3C, 6 << 10 | 1); c.put(0x1C20, 0x2721_0000)
+            c.put(0x1C48, 64); c.put(0x1C44, 255 << 16 | 255)
+            func quad(_ x0: Float, _ y0: Float, _ size: Float, _ color: [Float]) -> [UInt32] {
+                var body: [UInt32] = [6, 4 << 16 | 0x35]
+                for (x, y) in [(x0, y0), (x0 + size, y0), (x0 + size, y0 + size), (x0, y0 + size)] {
+                    body += [x.bitPattern, y.bitPattern] + color.map(\.bitPattern)
+                }
+                return [3 << 30 | UInt32(body.count - 1) << 16 | 0x25 << 8] + body
+            }
+            func regs(_ first: Int, _ values: [UInt32]) -> [UInt32] { [UInt32(values.count - 1) << 16 | UInt32(first / 4)] + values }
+            var words = quad(2, 2, 50, [0.8, 0.2, 0.1, 1])
+            words += regs(0x146C, [3 | 6 << 8 | 3 << 12 | 0xCC << 16 | 2 << 24 | 1 << 28 | 1 << 30])
+            words += regs(0x1428, [UInt32(0x1000_0000 >> 10) | 4 << 22]) + regs(0x142C, [4 << 22]) + regs(0x16E8, [0x3FFF_3FFF])
+            words += regs(0x1434, [0]) + regs(0x1438, [20 << 16 | 30]) + regs(0x143C, [40 << 16 | 40])
+            words += quad(16, 6, 44, [0.1, 0.5, 0.9, 0.5])
+            let base = 0x10_0000
+            for (n, w) in words.enumerated() { for k in 0..<4 { c.vram[base + n * 4 + k] = UInt8(truncatingIfNeeded: w >> (24 - 8 * k)) } }
+            try c.runIndirectBuffer(base: UInt32(base), dwords: words.count)
+        }
+        let cpu = try card(gpu: false), gpu = try card(gpu: true)
+        gpu.metal2DMinimumPixels = .max
+        gpu.metal3DMinimumPixels = 1000
+        try ib(cpu); try ib(gpu)
+        let metal = try XCTUnwrap(gpu.metal3D)
+        XCTAssertEqual(metal.uploadedRectangles, 1)
+        XCTAssertEqual(metal.triangles, 4)
+        XCTAssertEqual(metal.submissions, 1)
+        XCTAssertEqual((0..<0x10000).filter { cpu.vram[$0] != gpu.vram[$0] }.count, 0)
+    }
 }

@@ -26,6 +26,12 @@ final class RadeonMemoryIOTests: XCTestCase {
         try card.memoryWrite(base + 0x188, width: 4, value: 0x007C_0000)
         XCTAssertEqual(try card.memoryRead(base + 0x188, width: 4), 0x007C_0000)
     }
+    /// A live Tiger session stopped here: the driver writes MEM_INIT_LAT_TIMER = 0x77777777.
+    func testMemoryInitLatencyTimer0x154IsStored() throws {
+        let card = try mapped()
+        try card.memoryWrite(base + 0x154, width: 4, value: 0x7777_7777)
+        XCTAssertEqual(try card.memoryRead(base + 0x154, width: 4), 0x7777_7777)
+    }
     func testMemoryDriveStrengthPreservesByteLanesAndIndirectAccess() throws {
         let card = try mapped()
         try card.memoryWrite(base + 0x17C, width: 4, value: 0x1234_5678)

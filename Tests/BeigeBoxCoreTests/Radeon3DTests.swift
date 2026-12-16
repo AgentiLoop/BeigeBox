@@ -337,6 +337,42 @@ final class Radeon3DTests: XCTestCase {
         }
     }
 
+    func testTextureScratchPreservesDisabledUnitsAcrossDraws() throws {
+        let c = card(endian: 0)
+        c.put(0x1C50, 7 << 8)
+        for unit in 0..<3 {
+            c.put(0x1C58 + unit * 0x18, 0xC6)
+            c.put(0x1C5C + unit * 0x18, UInt32((unit + 1) * 0x10000))
+            c.put(0x1D04 + unit * 8, 3 << 16 | 3)
+            c.put(0x1D08 + unit * 8, 0)
+            for y in 0..<4 { for x in 0..<4 {
+                let address = (unit + 1) * 0x10000 + y * 32 + x * 4
+                let bytes = [UInt8(16 + x * 8), UInt8(32 + y * 8), UInt8(64 + unit * 16), UInt8(128 + x * 8)]
+                for k in 0..<4 { c.vram[address + k] = bytes[k] }
+            } }
+        }
+        var body: [UInt32] = [0x8000_0588, 4 << 16 | 0x35]
+        for (x, y) in [(Float(0), Float(0)), (4, 0), (4, 4), (0, 4)] {
+            body += [x.bitPattern, y.bitPattern, Float(0).bitPattern, 0xFFFF_FFFF,
+                     x.bitPattern, y.bitPattern, x.bitPattern, y.bitPattern, x.bitPattern, y.bitPattern]
+        }
+        for enabled in stride(from: 7, through: 0, by: -1) {
+            for selected in 0..<3 {
+                c.put(0x1C38, UInt32(enabled) << 4 | 1 << 12)
+                c.put(0x1C60, UInt32(10 + selected * 2) << 10 | 1 << 23)
+                c.put(0x1C64, UInt32(5 + selected) << 8 | 1 << 23)
+                try c.drawImmediate(body)
+                for y in 0..<4 { for x in 0..<4 {
+                    let expected: [UInt8] = enabled & (1 << selected) == 0 ? [0, 0, 0, 255]
+                        : [UInt8(16 + x * 8), UInt8(32 + y * 8), UInt8(64 + selected * 16), UInt8(128 + x * 8)]
+                    XCTAssertEqual(pixelBytes(c, x: x, y: y), expected,
+                                   "enabled \(enabled), selected \(selected), pixel \(x),\(y)")
+                } }
+                XCTAssertEqual(pixelBytes(c, x: 4, y: 0), [0, 0, 0, 0])
+            }
+        }
+    }
+
     func testRenderTargetFormatsPreserveMaskedAndBlendedPixels() throws {
         for format: UInt32 in [3, 4, 6, 15] {
             let bytes = format == 6 ? 4 : 2

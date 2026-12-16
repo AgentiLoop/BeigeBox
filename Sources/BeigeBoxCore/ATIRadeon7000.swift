@@ -455,10 +455,14 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         // reports a load. Tiger's RV100 NDRV powers the DAC down and leaves the CRTC
         // disabled when it reads no load.
         if offset == 0x58 { return reg(0x58) & ~0x80 | (reg(0x58) & 0x8 != 0 ? 0x80 : 0) }
-        // CRTC_VLINE_CRNT_VLINE: the beam's current line in bits 26:16 (VLINE in 10:0 as
-        // written). Quartz beam-syncs window updates on it; a frozen line tears them.
-        if offset == 0x210 { vlineReads &+= 1 }
-        if offset == 0x210, let line = rasterLine() { return reg(0x210) & 0x7FF | (line.line & 0x7FF) << 16 }
+        // CRTC_VLINE_CRNT_VLINE (bits 26:16): always the first line of vertical blank.
+        // Quartz beam-syncs window updates against it; emulated drawing is far slower than
+        // the emulated raster, so a moving (or frozen visible) line split Dashboard's zoom
+        // and fade into horizontal bands. In blank, every region is clear to update now.
+        if offset == 0x210 {
+            vlineReads &+= 1
+            return reg(0x210) & 0x7FF | (reg(0x208) >> 16 & 0x7FF) << 16
+        }
         if Self.latched.contains(offset) || Self.zeroOnly.contains(offset) || Self.engineRegisters.contains(offset)
             || Self.threeDState.contains(offset) { return reg(offset) }
         if let alias = engineAlias(offset) { return alias }

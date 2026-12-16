@@ -205,7 +205,7 @@ public struct DisplayState: Sendable, Equatable {
     /// Its base already skips clipped top rows; cursorSkipY only reduces the height.
     public var cursorPlanar = false
     /// Radeon 32-bit cursor (CRTC_GEN_CNTL CRTC_CUR_MODE 2 or 3): 64 × 64 little-endian
-    /// A-R-G-B words, 256 bytes a row; 1 = straight alpha, 2 = premultiplied (mode 3).
+    /// A-R-G-B words, 256 bytes a row, straight alpha (1); 0 = no colour cursor.
     public var cursorARGB = 0
     public var cursorBase = 0, cursorLeft = 0, cursorTop = 0, cursorSkipX = 0, cursorSkipY = 0
     /// CUR_CLR0/CUR_CLR1: red in bits 31–24, green in 23–16, blue in 15–8.

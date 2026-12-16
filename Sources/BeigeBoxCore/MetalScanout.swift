@@ -247,7 +247,7 @@ public final class MetalScanout: @unchecked Sendable {
                     uint a = s.cursorBase + (line - s.cursorSkipY) * 256 + column * 4;
                     float alpha = float(load(vram, a + 3)) / 255.0;
                     float3 k = float3(load(vram, a + 2), load(vram, a + 1), load(vram, a)) / 255.0;
-                    c = s.cursorARGB == 2 ? min(float3(1.0), k + c * (1.0 - alpha)) : mix(c, k, alpha);
+                    c = mix(c, k, alpha);
                 } else if (column < 64 && line < 64) {
                     uint code;
                     if (s.cursorPlanar != 0) {

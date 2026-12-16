@@ -699,10 +699,12 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         state.cursorPlanar = true
         // CRTC_CUR_MODE (bits 22:20): 0 = monochrome planes, 2 = 24/32-bit colour with
         // alpha (Linux radeon_reg.h RADEON_CRTC_CUR_MODE_24BPP). Tiger's RV100 NDRV uses 3,
-        // which is drawn as premultiplied ARGB (assumption; not documented in the headers).
+        // with straight (not premultiplied) alpha: it writes transparent pixels as the
+        // desktop colour with alpha 0 (0x00537CB9) and shadow pixels such as 0x54BFBFBF,
+        // whose colour exceeds their alpha. Both modes are drawn as an alpha blend.
         let cursorMode = control >> 20 & 7
         guard [0, 2, 3].contains(cursorMode) || control & 0x10000 == 0 else { return nil }
-        state.cursorARGB = cursorMode == 2 ? 1 : cursorMode == 3 ? 2 : 0
+        state.cursorARGB = cursorMode == 2 || cursorMode == 3 ? 1 : 0
         state.cursorVisible = control & 0x10000 != 0
         state.cursorBase = Int(reg(0x260) & 0x07FF_FFF0) % Self.vramSize
         state.cursorLeft = Int(reg(0x264) >> 16 & 0x3FFF)

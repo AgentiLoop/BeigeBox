@@ -82,6 +82,42 @@ final class Radeon3DTests: XCTestCase {
         }
     }
 
+    func testTriangleCoverageMatchesEdgeReference() throws {
+        let shapes: [[SIMD2<Float>]] = [
+            [SIMD2(1, 1), SIMD2(12, 1), SIMD2(1, 12)],
+            [SIMD2(2.25, 1.75), SIMD2(13.5, 5.25), SIMD2(4.75, 14.5)],
+            [SIMD2(-4, -2), SIMD2(15, 3), SIMD2(7, 15)],
+        ]
+        for points in shapes { for reversed in [false, true] { for halfCenter in [false, true] {
+            for clipped in [false, true] {
+                let c = card(endian: 0)
+                let a = points[0], b = points[reversed ? 2 : 1], d = points[reversed ? 1 : 2]
+                let left = clipped ? 3 : 0, top = clipped ? 4 : 0
+                let right = clipped ? 9 : 15, bottom = clipped ? 10 : 15
+                c.put(0x26C0, UInt32(top << 16 | left))
+                c.put(0x1C44, UInt32(bottom << 16 | right))
+                c.put(0x1C4C, halfCenter ? 1 << 27 : 0)
+                var body: [UInt32] = [8, 3 << 16 | 0x34]
+                for p in [a, b, d] { body += [p.x.bitPattern, p.y.bitPattern, 0xFFFF_0000] }
+                try c.drawImmediate(body)
+                let area = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)
+                let sign: Float = area > 0 ? 1 : -1
+                func inside(_ p: SIMD2<Float>, _ q: SIMD2<Float>, _ x: Float, _ y: Float) -> Bool {
+                    let edge = ((q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x)) * sign
+                    let dy = (q.y - p.y) * sign, dx = (q.x - p.x) * sign
+                    return edge > 0 || (edge == 0 && (dy < 0 || (dy == 0 && dx > 0)))
+                }
+                for y in 0..<16 { for x in 0..<16 {
+                    let px = Float(x) + (halfCenter ? 0.5 : 0), py = Float(y) + (halfCenter ? 0.5 : 0)
+                    let covered = x >= left && x <= right && y >= top && y <= bottom
+                        && inside(b, d, px, py) && inside(d, a, px, py) && inside(a, b, px, py)
+                    XCTAssertEqual(pixelBytes(c, x: x, y: y), covered ? [0, 0, 255, 255] : [0, 0, 0, 0],
+                                   "points=\(points) reversed=\(reversed) half=\(halfCenter) clip=\(clipped) pixel=\(x),\(y)")
+                } }
+            }
+        } } }
+    }
+
     func testBlendingReadsDestinationWithSameEndianAsWrites() throws {
         let c = card()
         try quad(c, color: 0xFF20_4060)

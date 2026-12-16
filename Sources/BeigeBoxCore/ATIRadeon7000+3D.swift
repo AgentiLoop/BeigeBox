@@ -204,8 +204,10 @@ extension ATIRadeon7000 {
     private func wrap(_ c: Int, _ size: Int, _ mode: UInt32) -> Int? {
         if c >= 0 && c < size { return c }
         switch mode {
-        case 0: return ((c % size) + size) % size                      // wrap
-        case 1: let p = ((c % (2 * size)) + 2 * size) % (2 * size)       // mirror
+        case 0: let remainder = c % size                              // wrap
+            return remainder < 0 ? remainder + size : remainder
+        case 1: let period = 2 * size, remainder = c % period          // mirror
+            let p = remainder < 0 ? remainder + period : remainder
             return p < size ? p : 2 * size - 1 - p
         case 4, 5: return c < 0 || c >= size ? nil : c                   // border
         default: return min(max(c, 0), size - 1)                         // clamp

@@ -100,7 +100,13 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     var metalBatchDepth = 0
     /// Waits for queued GPU triangles. Every CPU-side VRAM access inside command
     /// processing calls this first; outside it nothing is ever left queued.
-    func flushMetal3D() { metal3D?.flush() }
+    func flushMetal3D(_ reason: @autoclosure () -> String = "other") {
+        guard let gpu = metal3D, gpu.hasPendingWork else { return }
+        metalFlushReasons[reason(), default: 0] += 1
+        gpu.flush()
+    }
+    /// Why queued GPU work was flushed (diagnostic, only counted when work was pending).
+    public internal(set) var metalFlushReasons: [String: Int] = [:]
     /// Triangles rasterized by the host GPU.
     public var gpuTriangleCount: Int { metal3D?.triangles ?? 0 }
     public var gpuTexturedTriangleCount: Int { metal3D?.texturedTriangles ?? 0 }

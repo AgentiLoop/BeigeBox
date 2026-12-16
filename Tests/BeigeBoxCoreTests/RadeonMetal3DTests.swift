@@ -140,8 +140,8 @@ final class RadeonMetal3DTests: XCTestCase {
         XCTAssertEqual(c.gpuTriangleCount, 0)
     }
 
-    /// An indirect buffer's GPU triangles share one command buffer; a CPU-rasterized
-    /// triangle in the middle first flushes the queue, so blending order is unchanged.
+    /// An indirect buffer's GPU triangles share one command buffer: a small triangle and a
+    /// 3D state write in the middle join the queue instead of flushing it.
     func testIndirectBufferBatchesGPUTrianglesAndFlushesBeforeCPUWork() throws {
         func ib(_ c: ATIRadeon7000) throws {
             c.put(0x704, 2 << 16)           // BUF_SWAP_32BIT: big-endian command dwords
@@ -157,7 +157,7 @@ final class RadeonMetal3DTests: XCTestCase {
             var words: [UInt32] = []
             words += quad(2, 2, 50, [0.8, 0.2, 0.1, 1])
             words += quad(10, 6, 44, [0.1, 0.5, 0.9, 0.5])
-            words += quad(20, 20, 6, [0.3, 0.9, 0.3, 0.75])     // small: CPU
+            words += quad(20, 20, 6, [0.3, 0.9, 0.3, 0.75])     // small, but joins the queued batch
             words += [0x1C20 / 4, 0x2622_0000]                    // type-0 3D state latch
             words += quad(4, 12, 48, [0.6, 0.6, 0.2, 0.25])
             let base = 0x10_0000
@@ -170,8 +170,8 @@ final class RadeonMetal3DTests: XCTestCase {
         try ib(cpu)
         try ib(gpu)
         let metal = try XCTUnwrap(gpu.metal3D)
-        XCTAssertEqual(metal.triangles, 6)
-        XCTAssertEqual(metal.submissions, 2)
+        XCTAssertEqual(metal.triangles, 8)
+        XCTAssertEqual(metal.submissions, 1)
         XCTAssertFalse(metal.hasPendingWork)
         XCTAssertEqual((0..<0x10000).filter { cpu.vram[$0] != gpu.vram[$0] }.count, 0)
     }

@@ -1252,6 +1252,8 @@ struct BeigeBoxCommand {
         print("Graphics: software INIT patches \(machine.softwareDrawingPatches), host QuickDraw spans \(machine.acceleratedSpans), Mach64 rectangles \(machine.video.rectangleCount)")
         if let card = machine.radeon7000 {
             print("Radeon drawing: \(card.rectangles) 2D rectangles (\(card.gpuRectangleCount) on GPU), \(card.primitives3D) 3D primitives, \(card.gpuTriangleCount) GPU triangles (\(card.gpuTexturedTriangleCount) textured), \(card.gpuSubmissions) Metal submissions")
+            let reasons = card.metalFlushReasons.sorted { $0.value > $1.value }.prefix(8).map { "\($0.key) \($0.value)" }
+            if !reasons.isEmpty { print("Radeon Metal flushes: " + reasons.joined(separator: ", ")) }
         }
         if !machine.guestRoutines.enabled.isEmpty {
             print("Host routines run: " + machine.guestRoutines.enabled.map { "\($0.name) \(machine.guestRoutines.runs[$0.name] ?? 0)" }.joined(separator: ", "))

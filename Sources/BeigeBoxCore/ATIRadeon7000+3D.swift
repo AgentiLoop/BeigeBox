@@ -31,7 +31,7 @@ extension ATIRadeon7000 {
 
     /// PACKET3 0x25 / 0x29: vertex format, VF_CNTL, vertex dwords.
     func drawImmediate(_ body: [UInt32]) throws {
-        defer { if metalBatchDepth == 0 { flushMetal3D() } }
+        defer { if metalBatchDepth == 0 { flushMetal3D("3D outside batch") } }
         guard body.count >= 2 else { throw fault3D("short immediate packet") }
         let format = body[0], vf = body[1]
         guard vf >> 4 & 3 == 3 else { throw fault3D(String(format: "VF_CNTL walk mode 0x%08X", vf)) }
@@ -411,7 +411,8 @@ extension ATIRadeon7000 {
         }
         let inverse = 1 / (area * sign)
         if let gpu = metal3D, t.format == 6,
-           (maxX - minX + 1) * (maxY - minY + 1) >= (units.isEmpty ? metal3DMinimumPixels : metal3DMinimumTexturedPixels),
+           gpu.hasPendingWork   // joining queued work avoids a flush, so size no longer matters
+               || (maxX - minX + 1) * (maxY - minY + 1) >= (units.isEmpty ? metal3DMinimumPixels : metal3DMinimumTexturedPixels),
            !blend || [blendCntl >> 16 & 63, blendCntl >> 24 & 63].allSatisfy({ (32...42).contains($0) }),
            let texturing = metalTexturing(units.map { ($0.slot, $0.texture, $0.a, $0.b, $0.c) }, stages, t, minY, maxY) {
             var e = MetalRadeon3D.Edges()
@@ -431,7 +432,7 @@ extension ATIRadeon7000 {
             drawCount &+= 1
             return
         }
-        flushMetal3D()   // the CPU raster reads and writes VRAM
+        flushMetal3D("triangle on CPU")   // the CPU raster reads and writes VRAM
         var texels = [SIMD4<Float>](repeating: SIMD4(0, 0, 0, 1), count: 3)
         for y in minY...maxY {
             let py = Float(y) + center

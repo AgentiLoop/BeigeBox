@@ -83,7 +83,7 @@ extension ATIRadeon7000 {
         defer {
             parser = saved
             metalBatchDepth -= 1
-            if metalBatchDepth == 0 { flushMetal3D() }
+            if metalBatchDepth == 0 { flushMetal3D("end of indirect buffer") }
         }
         for index in 0..<dwords {
             try pushCommand(try fetchCommand(base &+ UInt32(index * 4)))
@@ -228,8 +228,12 @@ extension ATIRadeon7000 {
         // any other register may launch 2D work, a fence or a nested buffer.
         // 2D engine latches and launches are ordered too: drawRectangle queues GPU
         // rectangles or flushes before its CPU paths. Host data writes VRAM on the CPU.
-        if request != nil || !((0x1C00..<0x1E00).contains(offset) || offset == 0x26C0
-            || Self.engineRegisters.contains(offset) || Self.queuedEngineWrites.contains(offset)) { flushMetal3D() }
+        // WAIT_UNTIL (0x1720) needs no flush: queued GPU work runs in order and every
+        // CPU-side VRAM access flushes first, so "engine idle" already holds for the guest.
+        if request != nil || !((0x1C00..<0x1E00).contains(offset) || offset == 0x26C0 || offset == 0x1720
+            || Self.engineRegisters.contains(offset) || Self.queuedEngineWrites.contains(offset)) {
+            flushMetal3D(request != nil ? "capture" : String(format: "register 0x%04X", offset))
+        }
         try captureDraw(request: draws ? request : nil,
                         command: ["kind": "register", "offset": offset, "value": word]) {
             try writeRegister(offset, width: 4, value: word.byteSwapped)
@@ -239,7 +243,9 @@ extension ATIRadeon7000 {
     /// Capture bounded packet/state diagnostics before dispatch, including supported draws.
     func executePacket3(_ opcode: Int, _ body: [UInt32], request: String? = captureRequest) throws {
         if opcode == 0x10 { return } // NOP
-        if request != nil || ![0x25, 0x29, 0x9A, 0x9B].contains(opcode) { flushMetal3D() }
+        if request != nil || ![0x25, 0x29, 0x9A, 0x9B].contains(opcode) {
+            flushMetal3D(request != nil ? "capture" : String(format: "PACKET3 0x%02X", opcode))
+        }
         if let packetLog, packetsLogged < 4096 {
             packetsLogged += 1
             packetLog(String(format: "P3 %02X n=%d", opcode, body.count) + " body " + body.map { String(format: "%08X", $0) }.joined(separator: " ")

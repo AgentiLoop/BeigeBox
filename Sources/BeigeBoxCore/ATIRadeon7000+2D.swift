@@ -192,7 +192,7 @@ extension ATIRadeon7000 {
     }
 
     func drawRectangle() throws {
-        defer { if metalBatchDepth == 0 { flushMetal3D() } }
+        defer { if metalBatchDepth == 0 { flushMetal3D("2D outside batch") } }
         let m = master
         if m >> 4 & 0xF == 1 { throw engineFault("8x8 mono brush with transparency") }
         let s = try setup()
@@ -216,7 +216,7 @@ extension ATIRadeon7000 {
             gpu.rectangle(rect, source: source)
             return
         }
-        flushMetal3D()   // the CPU paths below read and write VRAM
+        flushMetal3D("2D on CPU")   // the CPU paths below read and write VRAM
         if !s.needsS && !s.needsD && (!s.needsP || m >> 4 & 0xF == 13) {
             let left = max(x0, s.clip.left), right = min(x0 + w, s.clip.right)
             let top = max(y0, s.clip.top), bottom = min(y0 + h, s.clip.bottom)

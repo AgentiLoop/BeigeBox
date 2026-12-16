@@ -666,13 +666,26 @@ final class Radeon3DTests: XCTestCase {
     }
 
     func test32BitTextureFetchAtFinalVRAMWordMatchesByteReference() throws {
+        for system in [false, true] {
         let c = card(endian: 0)
-        let base = ATIRadeon7000.vramSize - 32
+        let base = system ? 0x1000_0FE0 : ATIRadeon7000.vramSize - 32
         c.put(0x1C38, 1 << 4 | 1 << 12); c.put(0x1C50, 1 << 8)
         c.put(0x1D04, 7); c.put(0x1D08, 0)
         c.put(0x1C60, 10 << 10); c.put(0x1C64, 5 << 8)
         let data = (0..<32).map { UInt8($0 * 7 + 3) }
-        for i in data.indices { c.vram[base + i] = data[i] }
+        var reads = 0
+        if system {
+            c.put(0x14C, 0x1000_1000)
+            c.agpTranslate = { _ in 0x3000 }
+            c.systemMemory = { address in
+                reads += 1
+                XCTAssertEqual(address & 3, 0)
+                XCTAssertTrue(address >= 0x3FE0 && address <= 0x3FFC)
+                return (0..<4).reduce(UInt32(0)) { $0 << 8 | UInt32(data[Int(address & 31) + $1]) }
+            }
+        } else {
+            for i in data.indices { c.vram[base + i] = data[i] }
+        }
         for format: UInt32 in [6, 7] { for formatEndian in 0..<4 {
             for offsetEndian in 0..<4 { for linear in [false, true] {
                 c.put(0x1C58, 0xC0 | format | UInt32(formatEndian) << 26)
@@ -684,18 +697,22 @@ final class Radeon3DTests: XCTestCase {
                         body += [x.bitPattern, y.bitPattern, 0xFFFF_FFFF,
                                  (Float(tx) + 0.5).bitPattern, Float(0.5).bitPattern]
                     }
+                    reads = 0
                     try c.drawImmediate(body)
+                    XCTAssertEqual(reads, system ? (linear ? 64 : 16) : 0)
                     let lanes = [0, 1, 3, 2]
                     let offsetLane = offsetEndian == 1 ? 3 : offsetEndian >= 2 ? 2 : 0
                     let bytes = (0..<4).map { data[tx * 4 + ($0 ^ lanes[formatEndian] ^ offsetLane)] }
                     let expected = format == 6 ? bytes : [bytes[1], bytes[2], bytes[3], bytes[0]]
                     for y in 0..<4 { for x in 0..<4 {
                         XCTAssertEqual(pixelBytes(c, x: x, y: y), expected,
-                                       "format=\(format) endian=\(formatEndian),\(offsetEndian) linear=\(linear) tx=\(tx)")
+                                       "system=\(system) format=\(format) endian=\(formatEndian),\(offsetEndian) linear=\(linear) tx=\(tx)")
                     } }
                 }
             } }
         } }
+    }
+
     }
 
     func testTextureFetchCrossesFramebufferAndVRAMEnds() throws {

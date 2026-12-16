@@ -52,6 +52,19 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     var parser = CommandParser()
     var host: HostBlit?
     private var vblankPhase = false
+    /// Guest cycle clock and cycles per frame, set by the machine, for the raster position.
+    public var clock: (() -> UInt64)?
+    public var instructionsPerFrame: UInt64 = 0
+    /// CRTC_VLINE_CRNT_VLINE reads (diagnostic).
+    public internal(set) var vlineReads: UInt64 = 0
+    /// Current scanline (vertical total from CRTC_V_TOTAL_DISP) and whether it is in blank.
+    func rasterLine() -> (line: UInt32, vblank: Bool)? {
+        guard let clock, instructionsPerFrame > 0 else { return nil }
+        let vtd = reg(0x208), display = UInt64(vtd >> 16 & 0xFFF) + 1
+        let total = max(display + 1, UInt64(vtd & 0xFFF) + 1)
+        let line = clock() % instructionsPerFrame * total / instructionsPerFrame
+        return (UInt32(line), line >= display)
+    }
     /// 2D rectangles drawn (fills, copies and host blits started).
     public internal(set) var rectangles: UInt64 = 0
     /// The attached display, answering DDC on GPIO_VGA_DDC (the VGA connector). The DVI
@@ -442,6 +455,10 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         // reports a load. Tiger's RV100 NDRV powers the DAC down and leaves the CRTC
         // disabled when it reads no load.
         if offset == 0x58 { return reg(0x58) & ~0x80 | (reg(0x58) & 0x8 != 0 ? 0x80 : 0) }
+        // CRTC_VLINE_CRNT_VLINE: the beam's current line in bits 26:16 (VLINE in 10:0 as
+        // written). Quartz beam-syncs window updates on it; a frozen line tears them.
+        if offset == 0x210 { vlineReads &+= 1 }
+        if offset == 0x210, let line = rasterLine() { return reg(0x210) & 0x7FF | (line.line & 0x7FF) << 16 }
         if Self.latched.contains(offset) || Self.zeroOnly.contains(offset) || Self.engineRegisters.contains(offset)
             || Self.threeDState.contains(offset) { return reg(offset) }
         if let alias = engineAlias(offset) { return alias }
@@ -477,9 +494,10 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x1D4: return 0                                      // AIC_STAT: no faults
         case 0x150: return 0x4                                    // MC_STATUS: MC_IDLE
         case 0x44: return reg(0x44)                               // GEN_INT_STATUS
-        // CRTC_STATUS: no raster timing is simulated, so VBLANK_CUR alternates on every
-        // read, letting a driver's wait-for-vertical-blank loop see one begin and end.
+        // CRTC_STATUS: VBLANK_CUR from the raster when the machine provides a clock;
+        // otherwise it alternates on every read so a wait-for-vblank loop still ends.
         case 0x5C:
+            if let line = rasterLine() { return (line.vblank ? 1 : 0) | 2 }
             vblankPhase.toggle()
             return (vblankPhase ? 1 : 0) | 2
         case 0x7D4, 0x7D8: return reg(offset)                     // CP_ME_RAM_ADDR / RADDR

@@ -230,6 +230,8 @@ public final class Machine {
             throw EmulationError.configuration("A Radeon 7000 card is already attached")
         }
         let card = ATIRadeon7000(agp: agp)
+        card.clock = { [unowned self] in self.cpu.elapsedCycles }
+        card.instructionsPerFrame = UInt64(cuda.instructionsPerSecond / 60)
         card.systemMemory = { [unowned self] physical in
             guard UInt64(physical) + 4 <= UInt64(self.bus.ramSize) else {
                 throw EmulationError.configuration(String(format: "Radeon 7000: bus-master read outside RAM at 0x%08X", physical))

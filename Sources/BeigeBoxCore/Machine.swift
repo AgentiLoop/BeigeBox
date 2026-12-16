@@ -336,9 +336,10 @@ public final class Machine {
         // Devices, DMA and interrupt lines are serviced once per slice. Compiled code runs
         // longer slices (fewer device passes per instruction); DMA keeps its rate per
         // instruction by running one descriptor per 64 instructions of slice.
-        let sliceLength = compiled ? jitSliceLength : 64
+        // While CUDA is mid-transfer, slices stay at 64: its byte handshake with the guest's
+        // driver stalls (and ADB input dies) when it is serviced only every 256 instructions.
         while remaining > 0 && !poweredOff {
-            let slice = min(remaining, sliceLength)
+            let slice = min(remaining, compiled && !cuda.busy ? jitSliceLength : 64)
             let startCycles = cpu.elapsedCycles
             var executed = 0
             while executed < slice {

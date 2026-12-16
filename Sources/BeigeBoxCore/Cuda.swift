@@ -82,6 +82,9 @@ public final class Cuda {
     /// (VIA IFR bit 2), and instructions of quiet bus since it did.
     private var settle: (pending: Int, quiet: Int)? = nil
 
+    /// A transfer, a timed event or a queued packet is in progress: the VIA handshake with
+    /// the host needs fine-grained ticks (Machine runs 64-instruction slices meanwhile).
+    public var busy: Bool { state != .idle || !events.isEmpty || !queue.isEmpty || settle != nil }
     public func tick(_ instructions: Int) {
         ticked += instructions
         if state == .receiving { settle = nil } // the reply to a host command is offered promptly

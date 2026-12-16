@@ -105,16 +105,16 @@ extension ATIRadeon7000 {
                               what, master, reg(0x141C), reg(0x1420), reg(0x140C), reg(0x1410)))
     }
 
-    private func readPixel(_ address: Int, _ bpp: Int) -> UInt32 {
+    private func readPixel(_ address: Int, _ bpp: Int, endian: Int) -> UInt32 {
         guard address >= 0, address + bpp <= Self.vramSize else { return 0 }
         var v: UInt32 = 0
-        for i in 0..<bpp { v |= UInt32(vram[address + i]) << (8 * i) }
+        for i in 0..<bpp { v |= UInt32(vram[(address + i) ^ endian]) << (8 * i) }
         return v
     }
 
-    private func writePixel(_ address: Int, _ bpp: Int, _ value: UInt32) {
+    private func writePixel(_ address: Int, _ bpp: Int, _ value: UInt32, endian: Int) {
         guard address >= 0, address + bpp <= Self.vramSize else { return }
-        for i in 0..<bpp { vram[address + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+        for i in 0..<bpp { vram[(address + i) ^ endian] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
     }
 
     /// Bitwise ROP3: bit (P<<2 | S<<1 | D) of `rop` gives the result.
@@ -178,9 +178,10 @@ extension ATIRadeon7000 {
     private func store(_ s: Setup, x: Int, y: Int, p: UInt32, src: UInt32) {
         guard x >= s.clip.left, x < s.clip.right, y >= s.clip.top, y < s.clip.bottom else { return }
         let address = self.address(s.dst, s.pitch, s.tiled, x: x, y: y, bpp: s.bpp)
-        let d = s.needsD ? readPixel(address, s.bpp) : 0
+        let endian = [0, 1, 3, 2][Int(reg(0x15D0) & 3)]
+        let d = s.needsD ? readPixel(address, s.bpp, endian: endian) : 0
         let r = Self.rop3(s.rop, p, src, d)
-        writePixel(address, s.bpp, (r & s.mask) | (d & ~s.mask))
+        writePixel(address, s.bpp, (r & s.mask) | (d & ~s.mask), endian: endian)
     }
 
     func drawRectangle() throws {

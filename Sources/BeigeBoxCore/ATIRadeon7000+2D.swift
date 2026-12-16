@@ -212,20 +212,28 @@ extension ATIRadeon7000 {
             guard m >> 12 & 3 == 3 else { throw engineFault("mono memory source") }
             let (src, pitch, tiled) = try selectedSurface(0x1428, enabled: m & 1 != 0)
             let sx = Int(reg(0x1414)), sy = Int(reg(0x1418))
-            // Read the whole source first, so overlapping copies in either direction
-            // give the result DP_CNTL's direction bits exist to guarantee.
-            var source = [UInt32](repeating: 0, count: w * h)
+            var columns = 0..<w, rows = 0..<h
+            if src < Self.vramSize && !s.needsP {
+                let left = max(x0, s.clip.left), right = min(x0 + w, s.clip.right)
+                let top = max(y0, s.clip.top), bottom = min(y0 + h, s.clip.bottom)
+                guard left < right, top < bottom else { return }
+                columns = (left - x0)..<(right - x0)
+                rows = (top - y0)..<(bottom - y0)
+            }
+            // Snapshot every participating source pixel before writing overlapping
+            // destinations. System-memory sources retain their full read behavior.
+            var source = [UInt32](repeating: 0, count: columns.count * rows.count)
             let endian = [0, 1, 3, 2][Int(reg(0x15D4) & 3)]
             if src < Self.vramSize {
-                for row in 0..<h {
-                    for col in 0..<w {
+                for row in rows {
+                    for col in columns {
                         let a = address(src, pitch, tiled, x: sx + col, y: sy + row, bpp: s.bpp)
                         var v: UInt32 = 0
                         for k in 0..<s.bpp {
                             let lane = (a + k) ^ endian
                             if lane >= 0 && lane < Self.vramSize { v |= UInt32(vram[lane]) << (8 * k) }
                         }
-                        source[row * w + col] = v
+                        source[(row - rows.lowerBound) * columns.count + col - columns.lowerBound] = v
                     }
                 }
             } else {
@@ -233,18 +241,19 @@ extension ATIRadeon7000 {
                 // or PCI GART (Quartz Extreme uploads window backing stores this way).
                 guard !tiled else { throw engineFault("tiled source outside the frame buffer") }
                 var cache: [UInt32: Int] = [:]
-                for row in 0..<h {
-                    for col in 0..<w {
+                for row in rows {
+                    for col in columns {
                         let a = UInt32(truncatingIfNeeded: src + (sy + row) * pitch + (sx + col) * s.bpp)
                         var v: UInt32 = 0
                         for k in 0..<s.bpp { v |= UInt32(try cardByte((a &+ UInt32(k)) ^ UInt32(endian), cache: &cache)) << (8 * k) }
-                        source[row * w + col] = v
+                        source[(row - rows.lowerBound) * columns.count + col - columns.lowerBound] = v
                     }
                 }
             }
-            for row in 0..<h {
-                for col in 0..<w {
-                    store(s, x: x0 + col, y: y0 + row, p: try brush(s, x: x0 + col, y: y0 + row), src: source[row * w + col])
+            for row in rows {
+                for col in columns {
+                    store(s, x: x0 + col, y: y0 + row, p: try brush(s, x: x0 + col, y: y0 + row),
+                          src: source[(row - rows.lowerBound) * columns.count + col - columns.lowerBound])
                 }
             }
         } else {

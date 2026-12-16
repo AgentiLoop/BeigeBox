@@ -313,6 +313,37 @@ final class Radeon2DTests: XCTestCase {
         }
     }
 
+    func testVRAMSourceStraddlingEndMatchesByteReferenceInEveryLaneOrder() throws {
+        let size = ATIRadeon7000.vramSize
+        for (datatype, bpp) in [(UInt32(2), 1), (4, 2), (6, 4)] {
+            for endian: UInt32 in 0...3 {
+                for slack in 1...(2 * bpp) {
+                    let c = ATIRadeon7000(agp: true)
+                    let base = size - slack                // later pixels run past VRAM
+                    for i in (size - 64)..<size { c.vram[i] = UInt8(truncatingIfNeeded: i &* 29 &+ 3) }
+                    for i in 0..<64 { c.vram[i] = UInt8(truncatingIfNeeded: i &* 41 &+ 5) }
+                    let before = (0..<64).map { c.vram[$0] }
+                    c.put(0x16E8, 0x1FFF_1FFF)
+                    c.put(0x1404, 4); c.put(0x1408, 256)
+                    c.put(0x15AC, UInt32(base)); c.put(0x15B0, 256)
+                    c.put(0x146C, 0x5266_30F3 | datatype << 8)   // S xor D
+                    c.put(0x15D4, endian)
+                    try c.writeCommandRegister(0x1590, 0, request: nil)
+                    try c.writeCommandRegister(0x1594, 0, request: nil)
+                    try c.writeCommandRegister(0x1598, 3 << 16 | 1, request: nil)
+                    let lane = [0, 1, 3, 2][Int(endian)]
+                    var expected = before
+                    for col in 0..<3 { for k in 0..<bpp {
+                        let at = (base + col * bpp + k) ^ lane
+                        let s = at < size ? UInt8(truncatingIfNeeded: at &* 29 &+ 3) : 0
+                        expected[4 + col * bpp + k] = before[4 + col * bpp + k] ^ s
+                    } }
+                    XCTAssertEqual((0..<64).map { c.vram[$0] }, expected, "bpp=\(bpp) endian=\(endian) slack=\(slack)")
+                }
+            }
+        }
+    }
+
     func testDestinationReadingRopsMatchByteReferenceAtVRAMEnd() throws {
         let size = ATIRadeon7000.vramSize
         for (datatype, bpp) in [(UInt32(2), 1), (4, 2), (6, 4)] {

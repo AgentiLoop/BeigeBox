@@ -118,6 +118,40 @@ final class Radeon3DTests: XCTestCase {
         } } }
     }
 
+    func testTriangleInterpolatedColorsMatchDirectEdgeReference() throws {
+        let positions: [SIMD2<Float>] = [SIMD2(-2.25, 1.75), SIMD2(14.5, 4.25), SIMD2(3.75, 15.5)]
+        let colors: [SIMD4<Float>] = [SIMD4(0.125, 0.75, 0.25, 1), SIMD4(0.875, 0.25, 0.5, 0.75), SIMD4(0.5, 0.125, 1, 0.25)]
+        for reversed in [false, true] { for halfCenter in [false, true] {
+            let c = card(endian: 0)
+            c.put(0x26C0, 2 << 16 | 1); c.put(0x1C44, 13 << 16 | 12)
+            c.put(0x1C4C, halfCenter ? 1 << 27 : 0)
+            let order = reversed ? [0, 2, 1] : [0, 1, 2]
+            let p = order.map { positions[$0] }, color = order.map { colors[$0] }
+            var body: [UInt32] = [6, 3 << 16 | 0x34]
+            for i in 0..<3 {
+                body += [p[i].x.bitPattern, p[i].y.bitPattern]
+                body += (0..<4).map { color[i][$0].bitPattern }
+            }
+            try c.drawImmediate(body)
+            let area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x)
+            let sign: Float = area > 0 ? 1 : -1, inverse = 1 / (area * sign)
+            for y in 0..<16 { for x in 0..<16 {
+                let px = Float(x) + (halfCenter ? 0.5 : 0), py = Float(y) + (halfCenter ? 0.5 : 0)
+                var weights: [Float] = [], covered = x >= 1 && x <= 12 && y >= 2 && y <= 13
+                for (i, j) in [(1, 2), (2, 0), (0, 1)] {
+                    let edge = ((p[j].x - p[i].x) * (py - p[i].y) - (p[j].y - p[i].y) * (px - p[i].x)) * sign
+                    let dy = (p[j].y - p[i].y) * sign, dx = (p[j].x - p[i].x) * sign
+                    covered = covered && (edge > 0 || (edge == 0 && (dy < 0 || (dy == 0 && dx > 0))))
+                    weights.append(edge * inverse)
+                }
+                let value = color[0] * weights[0] + color[1] * weights[1] + color[2] * (1 - weights[0] - weights[1])
+                let expected: [UInt8] = covered ? [2, 1, 0, 3].map { UInt8((min(max(value[$0], 0), 1) * 255).rounded()) } : [0, 0, 0, 0]
+                XCTAssertEqual(pixelBytes(c, x: x, y: y), expected,
+                               "reversed=\(reversed) half=\(halfCenter) pixel=\(x),\(y)")
+            } }
+        } }
+    }
+
     func testBlendingReadsDestinationWithSameEndianAsWrites() throws {
         let c = card()
         try quad(c, color: 0xFF20_4060)

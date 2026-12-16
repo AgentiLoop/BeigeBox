@@ -454,13 +454,14 @@ struct BeigeBoxCommand {
                           : "Display: BeigeBox HD — 1920x1080, 1280x720 and 960x540, \(machine.video.edid.count)-byte EDID")
             }
         }
+        // Radeon 2D/3D drawing on Metal, live or headless (BEIGEBOX_RADEON_METAL=0: CPU only).
+        if let card = machine.radeon7000, ProcessInfo.processInfo.environment["BEIGEBOX_RADEON_METAL"] != "0" {
+            print(card.enableMetalDrawing() ? "GPU drawing: Radeon 2D and 3D on Metal" : "GPU drawing: unavailable; Radeon drawing on CPU")
+        }
         if live {
             guard let device = MTLCreateSystemDefaultDevice() else { throw EmulationError.configuration("No Metal device available") }
             if graphics == "mach", videoCard == .mach64 {
                 print(machine.video.enableMetalDrawing() ? "GPU drawing: Metal fills and copies enabled" : "GPU drawing: unavailable; CPU fallback")
-            }
-            if let card = machine.radeon7000 {
-                print(card.enableMetalDrawing() ? "GPU drawing: Radeon 3D triangles on Metal" : "GPU drawing: unavailable; Radeon 3D on CPU")
             }
             let shared = GuestFrame()
             let box = MachineBox(machine)
@@ -805,7 +806,7 @@ struct BeigeBoxCommand {
                         let reason = ticks != 0 && ticks == lastTicks ? "guest Ticks stopped" : pages.count == 1 ? "PC never left one page" : ""
                         let hostSeconds = max(0.001, ProcessInfo.processInfo.systemUptime - pacingFrom)
                         let ratio = Double(guestCycles) / rate / hostSeconds
-                        log("DRAW ENGINE: \(m.video.rectangleCount) commands, \(m.video.gpuRectangleCount) completed on GPU" + (m.radeon7000.map { ", Radeon 3D primitives \($0.primitives3D), GPU triangles \($0.gpuTriangleCount)" } ?? ""))
+                        log("DRAW ENGINE: \(m.video.rectangleCount) commands, \(m.video.gpuRectangleCount) completed on GPU" + (m.radeon7000.map { ", Radeon 2D \($0.rectangles) (\($0.gpuRectangleCount) on GPU), 3D primitives \($0.primitives3D), GPU triangles \($0.gpuTriangleCount)" } ?? ""))
                         log("HEALTH \(done / 1_000_000)M guest/wall \(String(format: "%.3f", ratio)) pc \(hex(c.pc)) 68k \(hex(c.gpr[24])) ticks \(ticks) (+\(ticks &- lastTicks)) ide0 [\(ide)] cdbs \(m.heathrow.mesh.cdbCount) cuda \(m.cuda.packetCount) rest 1/\(share) idle \(idleFrames) spread \(spread) paths \(repeats) woke \(wokeWorking)/\(wokeInput)/\(wokeSpread) pages \(pages.count) top \(top)" + (reason.isEmpty ? "" : " LOOP? \(reason)"))
                         if !reason.isEmpty && !flagged { log("LOOP? diagnostics:\n\(m.diagnostics())\nDIAG \(c.m68kState)") }
                         flagged = !reason.isEmpty
@@ -1249,6 +1250,9 @@ struct BeigeBoxCommand {
         let seconds = Date().timeIntervalSince(started)
         let cpu = machine.cpu
         print("Graphics: software INIT patches \(machine.softwareDrawingPatches), host QuickDraw spans \(machine.acceleratedSpans), Mach64 rectangles \(machine.video.rectangleCount)")
+        if let card = machine.radeon7000 {
+            print("Radeon drawing: \(card.rectangles) 2D rectangles (\(card.gpuRectangleCount) on GPU), \(card.primitives3D) 3D primitives, \(card.gpuTriangleCount) GPU triangles (\(card.gpuTexturedTriangleCount) textured), \(card.gpuSubmissions) Metal submissions")
+        }
         if !machine.guestRoutines.enabled.isEmpty {
             print("Host routines run: " + machine.guestRoutines.enabled.map { "\($0.name) \(machine.guestRoutines.runs[$0.name] ?? 0)" }.joined(separator: ", "))
         }

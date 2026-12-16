@@ -103,6 +103,9 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     func flushMetal3D() { metal3D?.flush() }
     /// Triangles rasterized by the host GPU.
     public var gpuTriangleCount: Int { metal3D?.triangles ?? 0 }
+    public var gpuTexturedTriangleCount: Int { metal3D?.texturedTriangles ?? 0 }
+    public var gpuRectangleCount: Int { metal3D?.rectangles ?? 0 }
+    public var gpuSubmissions: Int { metal3D?.submissions ?? 0 }
     /// Enable host-GPU rasterization of supported 3D triangles.
     @discardableResult public func enableMetalDrawing() -> Bool {
         if metal3D == nil { metal3D = MetalRadeon3D(pointer: vram, size: Self.vramSize) }

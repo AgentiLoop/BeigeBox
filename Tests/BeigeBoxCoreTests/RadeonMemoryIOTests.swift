@@ -20,6 +20,12 @@ final class RadeonMemoryIOTests: XCTestCase {
         XCTAssertTrue(card.surveyLog.isEmpty)
     }
 
+    /// Tiger's live session stopped here after ~30 minutes: the driver writes 0x188.
+    func testMemoryControllerLatch0x188IsStored() throws {
+        let card = try mapped()
+        try card.memoryWrite(base + 0x188, width: 4, value: 0x007C_0000)
+        XCTAssertEqual(try card.memoryRead(base + 0x188, width: 4), 0x007C_0000)
+    }
     func testMemoryDriveStrengthPreservesByteLanesAndIndirectAccess() throws {
         let card = try mapped()
         try card.memoryWrite(base + 0x17C, width: 4, value: 0x1234_5678)

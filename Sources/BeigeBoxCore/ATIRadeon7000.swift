@@ -337,6 +337,8 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         0xB44, 0xB48, 0xB4C, 0xB54, 0xB58, 0xB5C, 0xB64, 0xB68, 0xB6C, 0xB74, 0xB78, 0xB7C, // SURFACE4–7
         0x17C,  // MEM_IO_CNTL_A1 (ATI M6 RRG pp. 2-72–73): latched pad/clock controls; no electrical timing model.
         0x178,  // MEM_REFRESH_CNTL (memory timing; nothing to refresh in this model)
+        0x188,  // memory-controller latch Tiger's ATIRadeon driver writes (0x007C0000) after
+                // ~30 min of a live session; stored and read back, no timing model.
         0x140, 0x144, 0x158, // MEM_CNTL, MEM_TIMING_CNTL, MEM_SDRAM_MODE_REG (read as programmed; 0 at reset)
         0x210, 0x300, // CRTC_VLINE_CRNT_VLINE, CRTC2_* (read by the NDRV; stored)
         // Command processor configuration. Stored only: the CP does not execute, so a

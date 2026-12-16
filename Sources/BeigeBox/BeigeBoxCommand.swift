@@ -943,6 +943,7 @@ struct BeigeBoxCommand {
         let sampleFrom = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SAMPLE_FROM"] ?? "") ?? .max
         let scriptAt = UInt64(ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT_AT"] ?? "") ?? .max // TEMP-SCRIPT
         let script = ((try? String(contentsOfFile: ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT"] ?? "", encoding: .utf8)) ?? "").split(separator: "\n").map { $0.split(separator: " ").map(String.init) }.filter { !$0.isEmpty }
+        let scriptUsesElapsedCycles = ProcessInfo.processInfo.environment["BEIGEBOX_SCRIPT_CLOCK"] == "elapsed"
         var scriptPC = 0, scriptWait: UInt64 = 0, scriptButton = false, scriptOtherButtons: UInt8 = 0
         var samples: [UInt32: Int] = [:]
         var ppcSamples: [UInt32: Int] = [:]
@@ -1056,10 +1057,11 @@ struct BeigeBoxCommand {
                 if diagEvery > 0 && cpu.retired % diagEvery == 0 {
                     print("PROGRESS \(cpu.retired / 1_000_000)M sccB_R0 \(machine.heathrow.scc.stats["B R0", default: 0]) CDBs \(machine.heathrow.mesh.cdbCount) cudaPackets \(machine.cuda.packetCount) ticks \((try? bus.read(0x16A)) ?? 0) irq500 \(cpu.exceptionCounts[0x500, default: 0]) pc \(hex(cpu.pc))")
                 }
-                if cpu.retired >= scriptAt && (fast || cpu.retired % 400_000 == 0) && scriptPC < script.count && cpu.retired >= scriptWait { // TEMP-SCRIPT
+                let scriptClock = scriptUsesElapsedCycles ? cpu.elapsedCycles : cpu.retired
+                if scriptClock >= scriptAt && (fast || scriptUsesElapsedCycles || cpu.retired % 400_000 == 0) && scriptPC < script.count && scriptClock >= scriptWait { // TEMP-SCRIPT
                     let c = script[scriptPC]
                     switch c[0] {
-                    case "wait": scriptWait = cpu.retired + (UInt64(c[1]) ?? 1) * 1_000_000; scriptPC += 1
+                    case "wait": scriptWait = scriptClock + (UInt64(c[1]) ?? 1) * 1_000_000; scriptPC += 1
                     case "moveto":
                         let v = Int(cpu.peek(0x830, width: 2) ?? 0), h = Int(cpu.peek(0x832, width: 2) ?? 0)
                         let dx = (Int(c[1]) ?? 0) - h, dy = (Int(c[2]) ?? 0) - v
@@ -1067,13 +1069,13 @@ struct BeigeBoxCommand {
                             func s(_ d: Int) -> Int { abs(d) > 40 ? (d > 0 ? 8 : -8) : abs(d) > 6 ? (d > 0 ? 3 : -3) : d.signum() }
                             machine.cuda.mouse(dx: s(dx), dy: s(dy), buttons: (scriptButton ? 1 : 0) | scriptOtherButtons)
                         }
-                        scriptWait = cpu.retired + 800_000
-                    case "rel": machine.cuda.mouse(dx: Int(c[1]) ?? 0, dy: Int(c[2]) ?? 0, buttons: (scriptButton ? 1 : 0) | scriptOtherButtons); scriptPC += 1; scriptWait = cpu.retired + 800_000
-                    case "down", "up": scriptButton = c[0] == "down"; machine.cuda.mouse(dx: 0, dy: 0, buttons: (scriptButton ? 1 : 0) | scriptOtherButtons); scriptPC += 1; scriptWait = cpu.retired + 3_000_000
+                        scriptWait = scriptClock + 800_000
+                    case "rel": machine.cuda.mouse(dx: Int(c[1]) ?? 0, dy: Int(c[2]) ?? 0, buttons: (scriptButton ? 1 : 0) | scriptOtherButtons); scriptPC += 1; scriptWait = scriptClock + 800_000
+                    case "down", "up": scriptButton = c[0] == "down"; machine.cuda.mouse(dx: 0, dy: 0, buttons: (scriptButton ? 1 : 0) | scriptOtherButtons); scriptPC += 1; scriptWait = scriptClock + 3_000_000
                     case "rdown", "rup": // the mouse's second (right) button
                         scriptOtherButtons = c[0] == "rdown" ? 2 : 0
-                        machine.cuda.mouse(dx: 0, dy: 0, buttons: (scriptButton ? 1 : 0) | scriptOtherButtons); scriptPC += 1; scriptWait = cpu.retired + 3_000_000
-                    case "keydown", "keyup": machine.cuda.key(UInt8(c[1], radix: 16) ?? 0, down: c[0] == "keydown"); scriptPC += 1; scriptWait = cpu.retired + 2_000_000
+                        machine.cuda.mouse(dx: 0, dy: 0, buttons: (scriptButton ? 1 : 0) | scriptOtherButtons); scriptPC += 1; scriptWait = scriptClock + 3_000_000
+                    case "keydown", "keyup": machine.cuda.key(UInt8(c[1], radix: 16) ?? 0, down: c[0] == "keydown"); scriptPC += 1; scriptWait = scriptClock + 2_000_000
                     case "snap":
                         print("SCRIPT snap \(c[1]) at \(cpu.retired / 1_000_000)M mouse v\(cpu.peek(0x830, width: 2) ?? 0) h\(cpu.peek(0x832, width: 2) ?? 0) IDE " + machine.heathrow.ide[0].commandCounts.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " "))
                         screenshot(machine, c[1]); fflush(stdout); scriptPC += 1

@@ -55,13 +55,13 @@ extension ATIRadeon7000 {
             let target = p.register
             if p.header & 0x8000 == 0 { p.register += 4 }
             parser = p
-            try writeRegister(target, width: 4, value: dword.byteSwapped)
+            try writeCommandRegister(target, dword)
             p = parser
         case 1:
             // PACKET1: two registers, indices in bits 10:0 and 21:11.
             let target = p.remaining == 1 ? Int(p.header & 0x7FF) * 4 : Int(p.header >> 11 & 0x7FF) * 4
             parser = p
-            try writeRegister(target, width: 4, value: dword.byteSwapped)
+            try writeCommandRegister(target, dword)
             p = parser
         default:
             p.body.append(dword)
@@ -157,22 +157,74 @@ extension ATIRadeon7000 {
         .configuration("Radeon 7000 CP: \(what)")
     }
 
-    /// Opt-in, one-shot capture: create REQUEST to snapshot the next draw before it runs.
-    /// The adjacent .json and .vram files retain the packet, registers and backing stores.
-    private static let captureRequest = ProcessInfo.processInfo.environment["BEIGEBOX_RADEON_CAPTURE"]
+    /// Create REQUEST to capture the next CP draw. An empty request captures any draw;
+    /// JSON {"watchStart": byteOffset, "watchLength": byteCount} waits for a change
+    /// in that VRAM range. Off-target commands execute normally and leave it armed.
+    /// .json/.vram hold pre-draw state; .after.json/.after.vram hold its result.
+    static let captureRequest = ProcessInfo.processInfo.environment["BEIGEBOX_RADEON_CAPTURE"]
+
+    func captureDraw(request: String?, command: [String: Any], operation: () throws -> Void) throws {
+        guard let request, FileManager.default.fileExists(atPath: request) else {
+            try operation()
+            return
+        }
+        struct Watch: Decodable {
+            let watchStart: Int
+            let watchLength: Int
+        }
+        let requestData = try Data(contentsOf: URL(fileURLWithPath: request))
+        let watch = requestData.isEmpty ? nil : try JSONDecoder().decode(Watch.self, from: requestData)
+        if let watch {
+            guard watch.watchStart >= 0, watch.watchStart < Self.vramSize,
+                  watch.watchLength > 0, watch.watchLength <= Self.vramSize - watch.watchStart else {
+                throw cpFault("capture watch range outside VRAM")
+            }
+        }
+        func state(error: Error? = nil) -> [String: Any] {
+            var state = command
+            state["registers"] = stride(from: 0, to: 0x10000, by: 4).map { reg($0) }
+            state["primitives"] = primitives3D
+            state["rectangles"] = rectangles
+            if let watch {
+                state["watchStart"] = watch.watchStart
+                state["watchLength"] = watch.watchLength
+            }
+            if let error { state["error"] = String(describing: error) }
+            return state
+        }
+        // Retain pre-state in memory until we know whether this command matches.
+        // This full VRAM copy is deliberately limited to an armed diagnostic request.
+        let before = Data(bytes: vram, count: Self.vramSize)
+        let beforeState = state()
+        var operationError: Error?
+        do { try operation() } catch { operationError = error }
+        if let watch, operationError == nil {
+            let end = watch.watchStart + watch.watchLength
+            guard (watch.watchStart..<end).contains(where: { before[$0] != vram[$0] }) else { return }
+        }
+        func snapshot(_ suffix: String, bytes: Data, state: [String: Any]) throws {
+            try bytes.write(to: URL(fileURLWithPath: request + suffix + ".vram"), options: .atomic)
+            try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
+                .write(to: URL(fileURLWithPath: request + suffix + ".json"), options: .atomic)
+        }
+        try snapshot("", bytes: before, state: beforeState)
+        try snapshot(".after", bytes: Data(bytes: vram, count: Self.vramSize), state: state(error: operationError))
+        try FileManager.default.removeItem(atPath: request)
+        if let operationError { throw operationError }
+    }
+
+    func writeCommandRegister(_ offset: Int, _ word: UInt32, request: String? = captureRequest) throws {
+        // Rectangle launch aliases and host-data words can change VRAM without PACKET3.
+        let draws = offset == 0x143C || offset == 0x1598 || (0x17C0...0x17E0).contains(offset)
+        try captureDraw(request: draws ? request : nil,
+                        command: ["kind": "register", "offset": offset, "value": word]) {
+            try writeRegister(offset, width: 4, value: word.byteSwapped)
+        }
+    }
 
     /// Capture bounded packet/state diagnostics before dispatch, including supported draws.
-    func executePacket3(_ opcode: Int, _ body: [UInt32]) throws {
+    func executePacket3(_ opcode: Int, _ body: [UInt32], request: String? = captureRequest) throws {
         if opcode == 0x10 { return } // NOP
-        if let request = Self.captureRequest, FileManager.default.fileExists(atPath: request) {
-            let state: [String: Any] = ["opcode": opcode, "body": body,
-                                       "registers": stride(from: 0, to: 0x10000, by: 4).map { reg($0) },
-                                       "primitives": primitives3D, "rectangles": rectangles]
-            try Data(bytes: vram, count: Self.vramSize).write(to: URL(fileURLWithPath: request + ".vram"), options: .atomic)
-            try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
-                .write(to: URL(fileURLWithPath: request + ".json"), options: .atomic)
-            try FileManager.default.removeItem(atPath: request)
-        }
         if let packetLog, packetsLogged < 4096 {
             packetsLogged += 1
             packetLog(String(format: "P3 %02X n=%d", opcode, body.count) + " body " + body.map { String(format: "%08X", $0) }.joined(separator: " ")
@@ -181,13 +233,15 @@ extension ATIRadeon7000 {
                     + Array(stride(from: 0x1D04, through: 0x1D10, by: 4)))
                     .map { String(format: "%04X=%08X", $0, reg($0)) }.joined(separator: " "))
         }
-        if opcode == 0x9A || opcode == 0x9B { try controlBlit(opcode, body); return }
-        if opcode == 0x25 || opcode == 0x29 { try drawImmediate(body); return }
-        guard survey else {
-            throw cpFault(String(format: "unsupported PACKET3 opcode 0x%02X with %d dwords (first 0x%08X)",
-                                 opcode, body.count, body.first ?? 0))
+        try captureDraw(request: request, command: ["kind": "packet3", "opcode": opcode, "body": body]) {
+            if opcode == 0x9A || opcode == 0x9B { try controlBlit(opcode, body); return }
+            if opcode == 0x25 || opcode == 0x29 { try drawImmediate(body); return }
+            guard survey else {
+                throw cpFault(String(format: "unsupported PACKET3 opcode 0x%02X with %d dwords (first 0x%08X)",
+                                     opcode, body.count, body.first ?? 0))
+            }
+            noteSurvey("P3_", opcode, UInt32(body.count))
         }
-        noteSurvey("P3_", opcode, UInt32(body.count))
     }
 
     /// CNTL_PAINT_MULTI (0x9A) and CNTL_BITBLT_MULTI (0x9B): GUI_MASTER_CNTL, then

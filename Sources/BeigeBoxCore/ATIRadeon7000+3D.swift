@@ -376,8 +376,8 @@ extension ATIRadeon7000 {
         guard minX <= maxX, minY <= maxY else { return }
         let sign: Float = area > 0 ? 1 : -1
         // Edge function and top-left tie-break for edge p->q (opposite vertex r).
-        func edge(_ p: Vertex, _ delta: SIMD2<Float>, _ x: Float, _ y: Float) -> Float {
-            (delta.x * (y - p.y) - delta.y * (x - p.x)) * sign
+        func edge(_ p: Vertex, _ delta: SIMD2<Float>, _ x: Float, _ row: Float) -> Float {
+            (row - delta.y * (x - p.x)) * sign
         }
         func owns(_ p: Vertex, _ q: Vertex) -> Bool {
             let dy = (q.y - p.y) * sign, dx = (q.x - p.x) * sign
@@ -399,9 +399,10 @@ extension ATIRadeon7000 {
         var texels = [SIMD4<Float>](repeating: SIMD4(0, 0, 0, 1), count: 3)
         for y in minY...maxY {
             let py = Float(y) + center
+            let rowA = deltaA.x * (py - b.y), rowB = deltaB.x * (py - c.y), rowC = deltaC.x * (py - a.y)
             for x in minX...maxX {
                 let px = Float(x) + center
-                let w0 = edge(b, deltaA, px, py), w1 = edge(c, deltaB, px, py), w2 = edge(a, deltaC, px, py)
+                let w0 = edge(b, deltaA, px, rowA), w1 = edge(c, deltaB, px, rowB), w2 = edge(a, deltaC, px, rowC)
                 guard w0 > 0 || (w0 == 0 && ownA), w1 > 0 || (w1 == 0 && ownB), w2 > 0 || (w2 == 0 && ownC) else { continue }
                 let l0 = w0 * inverse, l1 = w1 * inverse, l2 = 1 - l0 - l1
                 let diffuse = a.color * l0 + b.color * l1 + c.color * l2

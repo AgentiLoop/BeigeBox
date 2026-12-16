@@ -157,6 +157,48 @@ final class RadeonCaptureReplayTests: XCTestCase {
 
 
 
+    // Reduced from cycle-4's headless Tiger boot capture: the first watched
+    // scanout write copied a uniform tiled backing store to the linear CRTC.
+    // This preserves observed emulator output, not a hardware correctness oracle.
+    func testObservedTigerBootCopyKeepsAlphaInScanoutHighByte() throws {
+        let card = ATIRadeon7000(agp: true)
+        let source = 0x599000, destination = 0x8000, count = 1600 * 900 * 4
+        card.put(0x1428, 0x5900_1664)
+        card.put(0x142C, 0x1900_0020)
+        card.put(0x146C, 0x52CC_36FB)
+        card.put(0x15D0, 2)
+        card.put(0x15D4, 2)
+        card.put(0x16CC, 0xFFFF_FFFF)
+        card.put(0x16E8, 0x1FFF_1FFF)
+        card.put(0x16F0, 0x0384_0640)
+        card.put(0x50, 0x0331_0600)
+        card.put(0x200, 0x00C7_010C)
+        card.put(0x208, 0x0383_03AB)
+        card.put(0x224, UInt32(destination))
+        card.put(0x22C, 0xC8)
+        // Captured source bytes FF 42 6B AD became scanout AD 6B 42 FF.
+        // The source is uniform, so this case cannot validate tile geometry.
+        let sourcePixel: [UInt8] = [0xFF, 0x42, 0x6B, 0xAD]
+        let scanoutPixel: [UInt8] = [0xAD, 0x6B, 0x42, 0xFF]
+        for i in 0..<(1600 * 904 * 4) { card.vram[source + i] = sourcePixel[i & 3] }
+        card.vram[destination - 1] = 0x5A
+        card.vram[destination + count] = 0xA5
+        try card.writeCommandRegister(0x1598, 0x0640_0384, request: nil)
+        let display = try XCTUnwrap(card.displayState())
+        XCTAssertEqual(display.start, destination)
+        XCTAssertEqual(display.pitch, 6400)
+        XCTAssertEqual(display.width, 1600)
+        XCTAssertEqual(display.height, 900)
+        let expected = Data((0..<count).map { scanoutPixel[$0 & 3] })
+        XCTAssertTrue(Data(bytes: card.vram + destination, count: count) == expected)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: card.vram + 675968, count: 4)), scanoutPixel)
+        XCTAssertEqual(card.vram[destination - 1], 0x5A)
+        XCTAssertEqual(card.vram[destination + count], 0xA5)
+        XCTAssertEqual(card.rectangles, 1)
+    }
+
+    
+
     func testReplayExternalCapture() throws {
         guard let prefix = ProcessInfo.processInfo.environment["BEIGEBOX_RADEON_REPLAY"] else {
             throw XCTSkip("Set BEIGEBOX_RADEON_REPLAY to a saved capture prefix")

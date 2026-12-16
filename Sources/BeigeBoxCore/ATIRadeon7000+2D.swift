@@ -280,11 +280,17 @@ extension ATIRadeon7000 {
                 // or PCI GART (Quartz Extreme uploads window backing stores this way).
                 guard !tiled else { throw engineFault("tiled source outside the frame buffer") }
                 var cache: [UInt32: Int] = [:]
+                let fb = reg(0x148), fbStart = (fb & 0xFFFF) << 16, fbTop = (fb >> 16) << 16 | 0xFFFF
                 for row in rows {
                     for col in columns {
                         let a = UInt32(truncatingIfNeeded: src + (sy + row) * pitch + (sx + col) * s.bpp)
                         var v: UInt32 = 0
-                        for k in 0..<s.bpp { v |= UInt32(try cardByte((a &+ UInt32(k)) ^ UInt32(endian), cache: &cache)) << (8 * k) }
+                        // An aligned, unswapped 32-bit pixel is one big-endian system word.
+                        if s.bpp == 4 && endian == 0 && a & 3 == 0 && (a < fbStart || a > fbTop) {
+                            v = try systemWord(a, cache: &cache).byteSwapped
+                        } else {
+                            for k in 0..<s.bpp { v |= UInt32(try cardByte((a &+ UInt32(k)) ^ UInt32(endian), cache: &cache)) << (8 * k) }
+                        }
                         source[(row - rows.lowerBound) * columns.count + col - columns.lowerBound] = v
                     }
                 }

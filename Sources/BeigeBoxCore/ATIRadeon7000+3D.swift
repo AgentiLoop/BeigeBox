@@ -187,7 +187,7 @@ extension ATIRadeon7000 {
         return UInt8(truncatingIfNeeded: word >> ((3 - Int(address & 3)) * 8))
     }
 
-    private func systemWord(_ address: UInt32, cache: inout [UInt32: Int]) throws -> UInt32 {
+    func systemWord(_ address: UInt32, cache: inout [UInt32: Int]) throws -> UInt32 {
         let page = address & ~0xFFF
         let physical: Int
         if let p = cache[page] { physical = p } else {

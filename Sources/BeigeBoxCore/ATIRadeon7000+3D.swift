@@ -493,6 +493,10 @@ extension ATIRadeon7000 {
         default: value = q(out.w, 8) << 24 | q(out.x, 8) << 16 | q(out.y, 8) << 8 | q(out.z, 8)
         }
         value = (value & mask) | (old & ~mask)
-        for k in 0..<t.bytes { vram[(linear + k) ^ t.endian] = UInt8(truncatingIfNeeded: value >> (8 * k)) }
+        if t.bytes == 4 && t.endian == 0 && linear & 3 == 0 {
+            UnsafeMutableRawPointer(vram + linear).storeBytes(of: value.littleEndian, as: UInt32.self)
+        } else {
+            for k in 0..<t.bytes { vram[(linear + k) ^ t.endian] = UInt8(truncatingIfNeeded: value >> (8 * k)) }
+        }
     }
 }

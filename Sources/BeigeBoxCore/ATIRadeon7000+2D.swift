@@ -220,10 +220,29 @@ extension ATIRadeon7000 {
                 columns = (left - x0)..<(right - x0)
                 rows = (top - y0)..<(bottom - y0)
             }
+            let endian = [0, 1, 3, 2][Int(reg(0x15D4) & 3)]
+            if s.rop == 0xCC && s.mask == .max && endian == 0 && !tiled && !s.tiled {
+                let rowBytes = columns.count * s.bpp
+                let sourceStart = src + (sy + rows.lowerBound) * pitch + (sx + columns.lowerBound) * s.bpp
+                let targetStart = s.dst + (y0 + rows.lowerBound) * s.pitch + (x0 + columns.lowerBound) * s.bpp
+                let sourceEnd = sourceStart + (rows.count - 1) * pitch + rowBytes
+                let targetEnd = targetStart + (rows.count - 1) * s.pitch + rowBytes
+                if sourceStart >= 0 && sourceEnd <= Self.vramSize && targetStart >= 0 && targetEnd <= Self.vramSize {
+                    var bytes = [UInt8](repeating: 0, count: rowBytes * rows.count)
+                    bytes.withUnsafeMutableBufferPointer { buffer in
+                        for row in 0..<rows.count {
+                            (buffer.baseAddress! + row * rowBytes).update(from: vram + sourceStart + row * pitch, count: rowBytes)
+                        }
+                        for row in 0..<rows.count {
+                            (vram + targetStart + row * s.pitch).update(from: buffer.baseAddress! + row * rowBytes, count: rowBytes)
+                        }
+                    }
+                    return
+                }
+            }
             // Snapshot every participating source pixel before writing overlapping
             // destinations. System-memory sources retain their full read behavior.
             var source = [UInt32](repeating: 0, count: columns.count * rows.count)
-            let endian = [0, 1, 3, 2][Int(reg(0x15D4) & 3)]
             if src < Self.vramSize {
                 for row in rows {
                     for col in columns {

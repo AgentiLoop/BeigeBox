@@ -409,9 +409,10 @@ extension ATIRadeon7000 {
             (reg(0x1C60 + stage * 0x18), reg(0x1C64 + stage * 0x18), unpackARGB(reg(0x1C68 + stage * 0x18)))
         }
         let inverse = 1 / (area * sign)
-        if let gpu = metal3D, units.isEmpty, stages.isEmpty, t.format == 6,
-           (maxX - minX + 1) * (maxY - minY + 1) >= metal3DMinimumPixels,
-           !blend || [blendCntl >> 16 & 63, blendCntl >> 24 & 63].allSatisfy({ (32...42).contains($0) }) {
+        if let gpu = metal3D, t.format == 6,
+           (maxX - minX + 1) * (maxY - minY + 1) >= (units.isEmpty ? metal3DMinimumPixels : metal3DMinimumTexturedPixels),
+           !blend || [blendCntl >> 16 & 63, blendCntl >> 24 & 63].allSatisfy({ (32...42).contains($0) }),
+           let texturing = metalTexturing(units.map { ($0.slot, $0.texture, $0.a, $0.b, $0.c) }, stages, t, minY, maxY) {
             var e = MetalRadeon3D.Edges()
             e.ax = a.x; e.ay = a.y; e.bx = b.x; e.by = b.y; e.cx = c.x; e.cy = c.y
             e.center = center; e.sign = sign; e.inverse = inverse
@@ -425,7 +426,7 @@ extension ATIRadeon7000 {
             s.alphaTest = alphaTest ? 1 : 0; s.alphaOp = Int32(misc >> 8 & 7)
             s.ownA = ownA ? 1 : 0; s.ownB = ownB ? 1 : 0; s.ownC = ownC ? 1 : 0
             s.base = Int64(t.base); s.vramSize = Int64(Self.vramSize)
-            gpu.draw(e, s)
+            gpu.draw(e, s, texturing)
             drawCount &+= 1
             return
         }
@@ -449,6 +450,51 @@ extension ATIRadeon7000 {
             }
         }
         drawCount &+= 1
+    }
+
+    /// GPU setup for the enabled texture units and combiner stages, or nil when the CPU
+    /// must draw: a texture not wholly in VRAM (AGP/GART), a texture overlapping the
+    /// target rows being drawn (parallel reads would see partial writes), or a combiner
+    /// argument/operation the CPU path reports as a fault.
+    private func metalTexturing(_ units: [(Int, Texture, SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)],
+                                _ stages: [(UInt32, UInt32, SIMD4<Float>)], _ t: Target,
+                                _ minY: Int, _ maxY: Int) -> MetalRadeon3D.Texturing? {
+        var g = MetalRadeon3D.Texturing()
+        let rows = t.tiled ? (minY / 8 * 8, (maxY / 8 + 1) * 8) : (minY, maxY + 1)
+        let targetStart = t.base + rows.0 * t.pitch, targetEnd = t.base + rows.1 * t.pitch
+        var tex = [g.tex.0, g.tex.1, g.tex.2]
+        var ta = [g.ta.0, g.ta.1, g.ta.2], tb = ta, tc = ta
+        for (slot, x, a, b, c) in units {
+            guard x.base >= x.fbStart, x.pitch > 0 else { return nil }
+            let offset = Int(x.base - x.fbStart)
+            let last = (x.height - 1) * x.pitch + x.width * x.bytes
+            let bound = x.tiled && x.pitch % 256 == 0 ? ((last - 1) / x.pitch / 8 + 1) * 8 * x.pitch : last
+            guard offset + bound <= Self.vramSize, Int(x.base) + bound - 1 <= Int(x.fbTop),
+                  offset >= targetEnd || offset + bound <= targetStart else { return nil }
+            var d = MetalRadeon3D.Tex()
+            d.offset = Int64(offset)
+            d.width = Int32(x.width); d.height = Int32(x.height); d.pitch = Int32(x.pitch)
+            d.format = Int32(x.format); d.bytes = Int32(x.bytes); d.tiled = x.tiled ? 1 : 0
+            d.endian = Int32(x.endian); d.formatEndian = Int32(x.formatEndian)
+            d.clampS = Int32(x.clampS); d.clampT = Int32(x.clampT); d.linear = x.linear ? 1 : 0
+            d.nonParametric = x.nonParametric ? 1 : 0; d.perspective = x.perspective ? 1 : 0
+            d.alphaInMap = x.alphaInMap ? 1 : 0; d.border = x.border
+            tex[slot] = d
+            ta[slot] = SIMD4(a, 0); tb[slot] = SIMD4(b, 0); tc[slot] = SIMD4(c, 0)
+            g.enabled |= 1 << slot
+        }
+        let colorArgs: Set<UInt32> = [0, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15], alphaArgs: Set<UInt32> = [0, 1, 2, 4, 5, 6, 7]
+        var list = [g.stages.0, g.stages.1, g.stages.2]
+        for (k, (cb, ab, factor)) in stages.enumerated() {
+            guard cb >> 18 & 7 <= 3, ab >> 18 & 7 <= 3,
+                  [cb & 31, cb >> 5 & 31, cb >> 10 & 31].allSatisfy(colorArgs.contains),
+                  [ab & 15, ab >> 4 & 15, ab >> 8 & 15].allSatisfy(alphaArgs.contains) else { return nil }
+            list[k] = MetalRadeon3D.Stage(factor: factor, cb: cb, ab: ab)
+        }
+        g.stageCount = Int32(stages.count)
+        g.tex = (tex[0], tex[1], tex[2]); g.stages = (list[0], list[1], list[2])
+        g.ta = (ta[0], ta[1], ta[2]); g.tb = (tb[0], tb[1], tb[2]); g.tc = (tc[0], tc[1], tc[2])
+        return g
     }
 
     private func passes(_ a: Float, _ ref: Float, _ op: UInt32) -> Bool {

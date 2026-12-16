@@ -8,8 +8,10 @@ import Metal
 /// once per triangle, so pixels run in parallel. Commands are synchronous: the emulation
 /// thread owns VRAM until the GPU finishes.
 ///
-/// Scope today: untextured triangles with no combiner stages into a 32-bit target,
-/// untiled or macro-tiled, any COLORENDIAN. Everything else stays on the CPU path.
+/// Scope today: triangles into a 32-bit target (untiled or macro-tiled, any COLORENDIAN)
+/// with up to three texture units whose texels lie wholly in VRAM, every TXFORMAT the CPU
+/// path decodes, wrap/mirror/clamp/border, point and bilinear filtering, perspective
+/// division and the R100 combiner. AGP/GART textures and other targets stay on the CPU.
 final class MetalRadeon3D {
     struct Edges {
         var ax: Float = 0, ay: Float = 0, bx: Float = 0, by: Float = 0, cx: Float = 0, cy: Float = 0
@@ -25,11 +27,33 @@ final class MetalRadeon3D {
         var alphaTest: Int32 = 0, alphaOp: Int32 = 0, ownA: Int32 = 0, ownB: Int32 = 0, ownC: Int32 = 0, pad: Int32 = 0
         var base: Int64 = 0, vramSize: Int64 = 0
     }
+    /// One texture unit; `offset` is the texture base relative to VRAM start.
+    struct Tex {
+        var offset: Int64 = 0
+        var width: Int32 = 1, height: Int32 = 1, pitch: Int32 = 0, format: Int32 = 0, bytes: Int32 = 4
+        var tiled: Int32 = 0, endian: Int32 = 0, formatEndian: Int32 = 0, clampS: Int32 = 0, clampT: Int32 = 0
+        var linear: Int32 = 0, nonParametric: Int32 = 0, perspective: Int32 = 0, alphaInMap: Int32 = 0
+        var border: UInt32 = 0, pad: Int32 = 0
+    }
+    struct Stage {
+        var factor = SIMD4<Float>()
+        var cb: UInt32 = 0, ab: UInt32 = 0, pad0: UInt32 = 0, pad1: UInt32 = 0
+    }
+    /// Per-vertex texture coordinates (s, t, q, unused) and stage setup, indexed by unit.
+    struct Texturing {
+        var ta = (SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>())
+        var tb = (SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>())
+        var tc = (SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>())
+        var stages = (Stage(), Stage(), Stage())
+        var tex = (Tex(), Tex(), Tex())
+        var enabled: Int32 = 0, stageCount: Int32 = 0, pad0: Int32 = 0, pad1: Int32 = 0
+    }
 
     private let memory: MTLBuffer
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
     private(set) var triangles = 0
+    private(set) var texturedTriangles = 0
 
     static let source = """
     #include <metal_stdlib>
@@ -48,7 +72,8 @@ final class MetalRadeon3D {
     };
 
     static float4 unpackARGB(uint p) {
-        return float4(float((p >> 16) & 255), float((p >> 8) & 255), float(p & 255), float(p >> 24)) / 255.0f;
+        float4 c = float4(float((p >> 16) & 255), float((p >> 8) & 255), float(p & 255), float(p >> 24));
+        return float4(precise::divide(c.x, 255.0f), precise::divide(c.y, 255.0f), precise::divide(c.z, 255.0f), precise::divide(c.w, 255.0f));
     }
 
     static float4 factor(uint code, float4 src, float4 dst) {
@@ -88,8 +113,127 @@ final class MetalRadeon3D {
 
     static uint q8(float v) { return uint(round(v * 255.0f)); }
 
+    struct Tex {
+        long offset;
+        int width, height, pitch, format, bytes, tiled, endian, formatEndian, clampS, clampT;
+        int linear, nonParametric, perspective, alphaInMap;
+        uint border;
+        int pad;
+    };
+    struct Stage { float4 factor; uint cb, ab, pad0, pad1; };
+    struct Texturing {
+        float4 ta[3], tb[3], tc[3];
+        Stage stages[3];
+        Tex tex[3];
+        int enabled, stageCount, pad0, pad1;
+    };
+
+    static float unit(uint v, uint bits) { return precise::divide(float(v), float((1u << bits) - 1)); }
+
+    static bool wrapCoord(int c, int size, int mode, thread int &out) {
+        if (c >= 0 && c < size) { out = c; return true; }
+        switch (mode) {
+        case 0: { int r = c % size; out = r < 0 ? r + size : r; return true; }
+        case 1: { int period = 2 * size, r = c % period; int p = r < 0 ? r + period : r;
+                  out = p < size ? p : 2 * size - 1 - p; return true; }
+        case 4: case 5: return false;
+        default: out = min(max(c, 0), size - 1); return true;
+        }
+    }
+
+    static float4 texel(device const uchar *v, constant Tex &t, int x, int y) {
+        int tx, ty;
+        if (!wrapCoord(x, t.width, t.clampS, tx) || !wrapCoord(y, t.height, t.clampT, ty)) return unpackARGB(t.border);
+        long linear = long(ty) * t.pitch + long(tx) * t.bytes;
+        if (t.tiled != 0) linear = macroTiled(linear & ~3L, t.pitch) | (linear & 3);
+        long word = t.offset + (linear & ~3L);
+        uint raw = 0;
+        for (int k = 0; k < t.bytes; ++k) raw |= uint(v[word + (((linear + k) & 3) ^ t.formatEndian)]) << (8 * k);
+        if (t.endian == 1) raw = t.bytes == 4 ? (raw >> 24 | (raw >> 8 & 0xFF00) | (raw << 8 & 0xFF0000) | raw << 24)
+                               : t.bytes == 2 ? ((raw & 255) << 8 | (raw >> 8 & 255)) : raw;
+        else if (t.endian >= 2 && t.bytes == 4) raw = raw << 16 | raw >> 16;
+        float4 c;
+        switch (t.format) {
+        case 0: case 8: { float i = unit(raw & 255, 8); c = float4(i, i, i, t.format == 8 ? 1 : i); break; }
+        case 1: { float i = unit(raw & 255, 8); c = float4(i, i, i, unit(raw >> 8 & 255, 8)); break; }
+        case 2: c = float4(unit(raw >> 5 & 7, 3), unit(raw >> 2 & 7, 3), unit(raw & 3, 2), 1); break;
+        case 3: c = float4(unit(raw >> 10 & 31, 5), unit(raw >> 5 & 31, 5), unit(raw & 31, 5), (raw & 0x8000) != 0 ? 1 : 0); break;
+        case 4: c = float4(unit(raw >> 11 & 31, 5), unit(raw >> 5 & 63, 6), unit(raw & 31, 5), 1); break;
+        case 5: c = float4(unit(raw >> 8 & 15, 4), unit(raw >> 4 & 15, 4), unit(raw & 15, 4), unit(raw >> 12 & 15, 4)); break;
+        case 7: c = float4(unit(raw >> 24 & 255, 8), unit(raw >> 16 & 255, 8), unit(raw >> 8 & 255, 8), unit(raw & 255, 8)); break;
+        default: c = unpackARGB(raw);
+        }
+        if (t.alphaInMap == 0 && t.format != 0) c.w = 1;
+        return c;
+    }
+
+    static float4 sample(device const uchar *v, constant Tex &t, float4 c) {
+        float s = c.x, u = c.y;
+        if (t.perspective != 0 && c.z != 0) { s = precise::divide(s, c.z); u = precise::divide(u, c.z); }
+        if (t.nonParametric == 0) { s *= float(t.width); u *= float(t.height); }
+        if (t.linear != 0) {
+            float fx = s - 0.5f, fy = u - 0.5f;
+            int x0 = int(floor(fx)), y0 = int(floor(fy));
+            float ax = fx - float(x0), ay = fy - float(y0);
+            float4 a = texel(v, t, x0, y0), b = texel(v, t, x0 + 1, y0);
+            float4 cc = texel(v, t, x0, y0 + 1), d = texel(v, t, x0 + 1, y0 + 1);
+            return (a * (1 - ax) + b * ax) * (1 - ay) + (cc * (1 - ax) + d * ax) * ay;
+        }
+        return texel(v, t, int(floor(s)), int(floor(u)));
+    }
+
+    static float3 colorArg(uint sel, float4 cur, float4 dif, float4 fac, thread const float4 *tx) {
+        switch (sel) {
+        case 2: return cur.xyz;
+        case 3: return float3(cur.w);
+        case 4: return dif.xyz;
+        case 5: return float3(dif.w);
+        case 8: return fac.xyz;
+        case 9: return float3(fac.w);
+        case 10: case 12: case 14: return tx[(sel - 10) / 2].xyz;
+        case 11: case 13: case 15: return float3(tx[(sel - 11) / 2].w);
+        default: return float3(0);
+        }
+    }
+
+    static float alphaArg(uint sel, float4 cur, float4 dif, float4 fac, thread const float4 *tx) {
+        switch (sel) {
+        case 1: return cur.w;
+        case 2: return dif.w;
+        case 4: return fac.w;
+        case 5: case 6: case 7: return tx[sel - 5].w;
+        default: return 0;
+        }
+    }
+
+    template <typename T> static T combineOp(T a, T b, T c, uint word) {
+        T r;
+        switch (word >> 18 & 7) {
+        case 0: r = a * b + c; break;
+        case 1: r = a * b - c; break;
+        case 2: r = a * b + c - T(0.5f); break;
+        default: r = a * c + b * (T(1) - c); break;
+        }
+        r *= float(1 << (word >> 21 & 3));
+        return clamp(r, T(0), T(1));
+    }
+
+    template <typename T> static T complement(T v, int bit, uint word) { return (word >> bit & 1) != 0 ? T(1) - v : v; }
+
+    static float4 combine(constant Stage &s, float4 cur, float4 dif, thread const float4 *tx) {
+        uint cb = s.cb, ab = s.ab;
+        float3 ca = complement(colorArg(cb & 31, cur, dif, s.factor, tx), 15, cb);
+        float3 cbb = complement(colorArg(cb >> 5 & 31, cur, dif, s.factor, tx), 16, cb);
+        float3 cc = complement(colorArg(cb >> 10 & 31, cur, dif, s.factor, tx), 17, cb);
+        float aa = complement(alphaArg(ab & 15, cur, dif, s.factor, tx), 15, ab);
+        float abb = complement(alphaArg(ab >> 4 & 15, cur, dif, s.factor, tx), 16, ab);
+        float ac = complement(alphaArg(ab >> 8 & 15, cur, dif, s.factor, tx), 17, ab);
+        return float4(combineOp(ca, cbb, cc, cb), combineOp(aa, abb, ac, ab));
+    }
+
     kernel void radeonTriangle(device uchar *v [[buffer(0)]], constant Edges &f [[buffer(1)]],
-                               constant Setup &u [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+                               constant Setup &u [[buffer(2)]], constant Texturing &tx [[buffer(3)]],
+                               uint2 g [[thread_position_in_grid]]) {
         if (int(g.x) >= u.width || int(g.y) >= u.height) return;
         int x = u.minX + int(g.x), y = u.minY + int(g.y);
         float py = float(y) + f.center;
@@ -102,7 +246,12 @@ final class MetalRadeon3D {
         if (!(w1 > 0 || (w1 == 0 && u.ownB != 0))) return;
         if (!(w2 > 0 || (w2 == 0 && u.ownC != 0))) return;
         float l0 = w0 * f.inverse, l1 = w1 * f.inverse, l2 = 1 - l0 - l1;
-        float4 color = f.ca * l0 + f.cb * l1 + f.cc * l2;
+        float4 diffuse = f.ca * l0 + f.cb * l1 + f.cc * l2;
+        float4 texels[3] = { float4(0, 0, 0, 1), float4(0, 0, 0, 1), float4(0, 0, 0, 1) };
+        for (int k = 0; k < 3; ++k)
+            if ((tx.enabled >> k & 1) != 0) texels[k] = sample(v, tx.tex[k], tx.ta[k] * l0 + tx.tb[k] * l1 + tx.tc[k] * l2);
+        float4 color = diffuse;
+        for (int k = 0; k < tx.stageCount; ++k) color = combine(tx.stages[k], color, diffuse, texels);
         if (u.alphaTest != 0 && !passes(color.w, f.ref, u.alphaOp)) return;
         long relative = long(y) * u.pitch + long(x) * 4;
         if (u.tiled != 0) relative = macroTiled(relative & ~3L, u.pitch) | (relative & 3);
@@ -139,15 +288,16 @@ final class MetalRadeon3D {
         self.pipeline = pipeline
     }
 
-    func draw(_ edges: Edges, _ setup: Setup) {
+    func draw(_ edges: Edges, _ setup: Setup, _ texturing: Texturing = Texturing()) {
         guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
             preconditionFailure("Metal command allocation failed")
         }
-        var e = edges, s = setup
+        var e = edges, s = setup, t = texturing
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(memory, offset: 0, index: 0)
         encoder.setBytes(&e, length: MemoryLayout<Edges>.stride, index: 1)
         encoder.setBytes(&s, length: MemoryLayout<Setup>.stride, index: 2)
+        encoder.setBytes(&t, length: MemoryLayout<Texturing>.stride, index: 3)
         encoder.dispatchThreads(MTLSize(width: Int(setup.width), height: Int(setup.height), depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: pipeline.threadExecutionWidth, height: 4, depth: 1))
         encoder.endEncoding()
@@ -155,5 +305,6 @@ final class MetalRadeon3D {
         command.waitUntilCompleted()
         precondition(command.status == .completed, "Metal triangle failed: \(String(describing: command.error))")
         triangles += 1
+        if texturing.enabled != 0 { texturedTriangles += 1 }
     }
 }

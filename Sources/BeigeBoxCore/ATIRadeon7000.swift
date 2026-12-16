@@ -84,6 +84,9 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     /// Metal submit costs ~200 µs, which the CPU path matches at about 220×220 pixels
     /// (measured, release build, blended flat triangles).
     var metal3DMinimumPixels = 49152
+    /// Bilinear textured, blended triangles break even near a 96-pixel triangle (CPU 235 µs,
+    /// GPU 253 µs); at 512 pixels the GPU is 10x faster (6.6 ms vs 0.67 ms).
+    var metal3DMinimumTexturedPixels = 12288
     /// Triangles rasterized by the host GPU.
     public var gpuTriangleCount: Int { metal3D?.triangles ?? 0 }
     /// Enable host-GPU rasterization of supported 3D triangles.

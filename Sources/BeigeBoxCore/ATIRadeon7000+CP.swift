@@ -77,6 +77,12 @@ extension ATIRadeon7000 {
     /// CP_IB_BUFSZ written: fetch and run the indirect buffer at CP_IB_BASE.
     func runIndirectBuffer(base: UInt32, dwords: Int) throws {
         guard dwords <= 0x10_0000 else { throw cpFault("IB size \(dwords) dwords") }
+        // An indirect buffer fetched from VRAM waits only if queued GPU work touches it.
+        let fb = reg(0x148), fbStart = (fb & 0xFFFF) << 16, fbTop = (fb >> 16) << 16 | 0xFFFF
+        if base >= fbStart && base <= fbTop {
+            let offset = Int(base - fbStart)
+            syncMetal(offset, offset + dwords * 4, "indirect buffer in VRAM")
+        }
         let saved = parser
         parser = CommandParser()
         metalBatchDepth += 1
@@ -110,6 +116,7 @@ extension ATIRadeon7000 {
         if address >= fbStart && address <= fbTop {
             let offset = Int(address - fbStart)
             guard offset + 4 <= Self.vramSize else { throw cpFault(String(format: "VRAM read 0x%08X", address)) }
+            syncMetal(offset, offset + 4, "command fetch from VRAM")
             return (0..<4).reduce(0) { $0 << 8 | UInt32(vram[offset + $1]) }
         }
         // AGP aperture (MC_AGP_LOCATION, same 64 KiB start/top encoding), forwarded at
@@ -219,22 +226,17 @@ extension ATIRadeon7000 {
         if let operationError { throw operationError }
     }
 
-    /// Coordinate/surface aliases, rectangle launches and destination-cache requests.
-    static let queuedEngineWrites: Set<Int> = [0x1434, 0x1438, 0x1590, 0x1594, 0x143C, 0x1598,
-                                               0x1404, 0x1408, 0x15AC, 0x15B0, 0x342C, 0x325C]
     func writeCommandRegister(_ offset: Int, _ word: UInt32, request: String? = captureRequest) throws {
         // Rectangle launch aliases and host-data words can change VRAM without PACKET3.
         let draws = offset == 0x143C || offset == 0x1598 || (0x17C0...0x17E0).contains(offset)
         // 3D state latches (SE_/PP_/RB3D_/RE_ setup) leave queued GPU triangles queued;
         // any other register may launch 2D work, a fence or a nested buffer.
-        // 2D engine latches and launches are ordered too: drawRectangle queues GPU
-        // rectangles or flushes before its CPU paths. Host data writes VRAM on the CPU.
-        // WAIT_UNTIL (0x1720) needs no flush: queued GPU work runs in order and every
-        // CPU-side VRAM access flushes first, so "engine idle" already holds for the guest.
-        if request != nil || !((0x1C00..<0x1E00).contains(offset) || offset == 0x26C0 || offset == 0x1720
-            || Self.engineRegisters.contains(offset) || Self.queuedEngineWrites.contains(offset)) {
-            syncMetal(request != nil ? "capture" : String(format: "register 0x%04X", offset))
-        }
+        // Register writes never wait for the GPU: GPU work only touches VRAM, and every
+        // CPU-side VRAM access (aperture, command/IB fetch, scratch write-back, host data,
+        // CPU 2D/3D raster) waits on overlapping GPU work itself. That includes the driver's
+        // fences (SCRATCH_REG, WAIT_UNTIL): once the guest sees one, any pixel it reads is
+        // final. Only a diagnostic capture, which snapshots VRAM, needs the GPU idle.
+        if request != nil { syncMetal("capture") }
         try captureDraw(request: draws ? request : nil,
                         command: ["kind": "register", "offset": offset, "value": word]) {
             try writeRegister(offset, width: 4, value: word.byteSwapped)

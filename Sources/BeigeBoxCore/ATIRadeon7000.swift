@@ -110,13 +110,17 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     @inline(__always) public func syncMetal(_ reason: @autoclosure () -> String = "cpu access") {
         guard let gpu = metal3D, gpu.busy else { return }
         if gpu.hasPendingWork { metalFlushReasons[reason(), default: 0] += 1 }
+        let before = gpu.waits
         gpu.sync()
+        if gpu.waits != before { metalWaitReasons[reason(), default: 0] += 1 }
     }
     /// Waits only if [low, high) of VRAM may be read or written by queued GPU work.
     @inline(__always) func syncMetal(_ low: Int, _ high: Int, _ reason: @autoclosure () -> String) {
         guard let gpu = metal3D, gpu.busy, gpu.overlaps(low, high) else { return }
         syncMetal(reason())
     }
+    /// What made the emulation thread block on the GPU (diagnostic).
+    public internal(set) var metalWaitReasons: [String: Int] = [:]
     /// Times the emulation thread blocked on the GPU.
     public var gpuWaits: Int { metal3D?.waits ?? 0 }
     /// Why queued GPU work was flushed (diagnostic, only counted when work was pending).
@@ -243,7 +247,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let lanes = raw.bindMemory(to: Int.self)
             if metal3D?.busy == true {
                 let (low, high) = (0..<width).reduce((Int.max, Int.min)) { (min($0.0, lanes[$1]), max($0.1, lanes[$1] + 1)) }
-                syncMetal(low, high, "guest VRAM read")
+                syncMetal(low, high, String(format: "guest VRAM read 0x%07X", low & ~0xFFFF))
             }
             var value: UInt32 = 0
             for lane in 0..<width { value = value << 8 | UInt32(vram[lanes[lane]]) }
@@ -271,7 +275,7 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let lanes = raw.bindMemory(to: Int.self)
             if metal3D?.busy == true {
                 let (low, high) = (0..<width).reduce((Int.max, Int.min)) { (min($0.0, lanes[$1]), max($0.1, lanes[$1] + 1)) }
-                syncMetal(low, high, "guest VRAM write")
+                syncMetal(low, high, String(format: "guest VRAM write 0x%07X", low & ~0xFFFF))
             }
             for lane in 0..<width { vram[lanes[lane]] = UInt8(truncatingIfNeeded: value >> ((width - 1 - lane) * 8)) }
         }

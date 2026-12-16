@@ -984,7 +984,7 @@ struct BeigeBoxCommand {
                 print("SCC[\(cpu.retired)] sr=\(hex(cpu.gpr[26]))/\(hex(cpu.gpr[25])) \(line)")
             }
         }
-        let dumpDiag = {
+        let dumpDiag: () -> Void = {
             keepNVRAM(machine)
             flushATILog()
             // BEIGEBOX_SERIAL=PATH: everything the guest sent to the serial ports (the last

@@ -157,9 +157,22 @@ extension ATIRadeon7000 {
         .configuration("Radeon 7000 CP: \(what)")
     }
 
+    /// Opt-in, one-shot capture: create REQUEST to snapshot the next draw before it runs.
+    /// The adjacent .json and .vram files retain the packet, registers and backing stores.
+    private static let captureRequest = ProcessInfo.processInfo.environment["BEIGEBOX_RADEON_CAPTURE"]
+
     /// Capture bounded packet/state diagnostics before dispatch, including supported draws.
     func executePacket3(_ opcode: Int, _ body: [UInt32]) throws {
         if opcode == 0x10 { return } // NOP
+        if let request = Self.captureRequest, FileManager.default.fileExists(atPath: request) {
+            let state: [String: Any] = ["opcode": opcode, "body": body,
+                                       "registers": stride(from: 0, to: 0x10000, by: 4).map { reg($0) },
+                                       "primitives": primitives3D, "rectangles": rectangles]
+            try Data(bytes: vram, count: Self.vramSize).write(to: URL(fileURLWithPath: request + ".vram"), options: .atomic)
+            try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
+                .write(to: URL(fileURLWithPath: request + ".json"), options: .atomic)
+            try FileManager.default.removeItem(atPath: request)
+        }
         if let packetLog, packetsLogged < 4096 {
             packetsLogged += 1
             packetLog(String(format: "P3 %02X n=%d", opcode, body.count) + " body " + body.map { String(format: "%08X", $0) }.joined(separator: " ")

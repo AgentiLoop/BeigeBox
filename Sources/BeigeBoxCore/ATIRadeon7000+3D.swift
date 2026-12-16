@@ -412,17 +412,20 @@ extension ATIRadeon7000 {
         let linear = t.base + relative
         guard linear >= 0, linear + t.bytes <= Self.vramSize else { return }
         var old: UInt32 = 0
-        for k in 0..<t.bytes { old |= UInt32(vram[(linear + k) ^ t.endian]) << (8 * k) }
-        func f(_ v: UInt32, _ bits: UInt32) -> Float { Float(v) / Float((1 << bits) - 1) }
-        let dst: SIMD4<Float>
-        switch t.format {
-        case 3: dst = SIMD4(f(old >> 10 & 31, 5), f(old >> 5 & 31, 5), f(old & 31, 5), old & 0x8000 != 0 ? 1 : 0)
-        case 4: dst = SIMD4(f(old >> 11 & 31, 5), f(old >> 5 & 63, 6), f(old & 31, 5), 1)
-        case 15: dst = SIMD4(f(old >> 8 & 15, 4), f(old >> 4 & 15, 4), f(old & 15, 4), f(old >> 12 & 15, 4))
-        default: dst = unpackARGB(old)
+        let pixelMask: UInt32 = t.bytes == 4 ? .max : 0xFFFF
+        if blend || mask & pixelMask != pixelMask {
+            for k in 0..<t.bytes { old |= UInt32(vram[(linear + k) ^ t.endian]) << (8 * k) }
         }
         var out = src
         if blend {
+            func f(_ v: UInt32, _ bits: UInt32) -> Float { Float(v) / Float((1 << bits) - 1) }
+            let dst: SIMD4<Float>
+            switch t.format {
+            case 3: dst = SIMD4(f(old >> 10 & 31, 5), f(old >> 5 & 31, 5), f(old & 31, 5), old & 0x8000 != 0 ? 1 : 0)
+            case 4: dst = SIMD4(f(old >> 11 & 31, 5), f(old >> 5 & 63, 6), f(old & 31, 5), 1)
+            case 15: dst = SIMD4(f(old >> 8 & 15, 4), f(old >> 4 & 15, 4), f(old & 15, 4), f(old >> 12 & 15, 4))
+            default: dst = unpackARGB(old)
+            }
             func factor(_ code: UInt32) throws -> SIMD4<Float> {
                 switch code {
                 case 32: return .zero

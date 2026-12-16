@@ -176,9 +176,9 @@ final class RadeonCaptureReplayTests: XCTestCase {
         card.put(0x208, 0x0383_03AB)
         card.put(0x224, UInt32(destination))
         card.put(0x22C, 0xC8)
-        // Captured source bytes FF 42 6B AD became scanout AD 6B 42 FF.
-        // The source is uniform, so this case cannot validate tile geometry.
-        let sourcePixel: [UInt8] = [0xFF, 0x42, 0x6B, 0xAD]
+        // The back buffer holds AD 6B 42 FF; the copy to scanout does not swap it
+        // (DP_SRC_ENDIAN applies to bus sources only). Uniform source: no tile geometry.
+        let sourcePixel: [UInt8] = [0xAD, 0x6B, 0x42, 0xFF]
         let scanoutPixel: [UInt8] = [0xAD, 0x6B, 0x42, 0xFF]
         for i in 0..<(1600 * 904 * 4) { card.vram[source + i] = sourcePixel[i & 3] }
         card.vram[destination - 1] = 0x5A

@@ -67,9 +67,10 @@ final class Radeon3DTests: XCTestCase {
         } } }
     }
 
-    func testColorBufferEndianControlsEveryByteLane() throws {
-        let expected: [[UInt8]] = [[0x33, 0x22, 0x11, 0xFF], [0x22, 0x33, 0xFF, 0x11],
-                                  [0xFF, 0x11, 0x22, 0x33], [0x11, 0xFF, 0x33, 0x22]]
+    /// COLORENDIAN does not swap the 3D engine's own VRAM writes: Tiger renders with a
+    /// 32-bit swap and reads the result back by unswapped copy and texture.
+    func testColorBufferEndianDoesNotSwapEngineWrites() throws {
+        let expected = [[UInt8]](repeating: [0x33, 0x22, 0x11, 0xFF], count: 4)
         for endian in UInt32(0)...3 {
             for tiled in [false, true] {
                 let c = card(endian: endian, tiled: tiled)
@@ -152,14 +153,14 @@ final class Radeon3DTests: XCTestCase {
         } }
     }
 
-    func testBlendingReadsDestinationWithSameEndianAsWrites() throws {
+    func testBlendingReadsDestinationAsWritten() throws {
         let c = card()
         try quad(c, color: 0xFF20_4060)
         c.put(0x1C3C, 6 << 10 | 1)
         c.put(0x1C20, 0x2721_0000) // premultiplied source + destination * (1 - source alpha)
         try quad(c, color: 0x8000_0000)
-        XCTAssertEqual(pixelBytes(c, x: 1, y: 1), [255, 16, 32, 48])
-        XCTAssertEqual(pixelBytes(c, x: 2, y: 2), [255, 16, 32, 48]) // shared edge is drawn once
+        XCTAssertEqual(pixelBytes(c, x: 1, y: 1), [48, 32, 16, 255])
+        XCTAssertEqual(pixelBytes(c, x: 2, y: 2), [48, 32, 16, 255]) // shared edge is drawn once
     }
 
     func testSeparatePitchPreservesNinetySixByteRows() throws {
@@ -234,7 +235,7 @@ final class Radeon3DTests: XCTestCase {
             for (k, byte) in [UInt8(0x33), 0x22, 0x11, 0xFF].enumerated() { c.vram[p + k] = byte }
         } }
         try quad(c, color: 0xFFFF_FFFF, textured: true)
-        XCTAssertEqual(pixelBytes(c, x: 1, y: 1), [0xFF, 0x11, 0x22, 0x33])
+        XCTAssertEqual(pixelBytes(c, x: 1, y: 1), [0x33, 0x22, 0x11, 0xFF])
     }
 
     func testBlitSourceEndianDoesNotSwapDestinationLanes() throws {
@@ -253,7 +254,8 @@ final class Radeon3DTests: XCTestCase {
             c.put(0x140C, 1); c.put(0x1410, 1)
             try c.drawRectangle()
             for k in 0..<4 {
-                XCTAssertEqual(c.vram[k], UInt8(((k ^ lanes[srcEndian]) + 1) * 0x11))
+                // DP_SRC_ENDIAN swaps bus (AGP) sources only, never VRAM-to-VRAM copies.
+                XCTAssertEqual(c.vram[k], UInt8(((k ^ (system ? lanes[srcEndian] : 0)) + 1) * 0x11))
             }
         } } }
     }
@@ -286,7 +288,8 @@ final class Radeon3DTests: XCTestCase {
         c.put(0x15D4, 2)
         for y in 0..<4 { for x in 0..<4 {
             let p = 0x20000 + y * 96 + x * 4
-            for (k, byte) in [UInt8(255), UInt8(32 + x * 16), UInt8(64 + y * 16), UInt8(96)].enumerated() {
+            // Already in card byte order: VRAM-to-VRAM copies ignore DP_SRC_ENDIAN.
+            for (k, byte) in [UInt8(96), UInt8(64 + y * 16), UInt8(32 + x * 16), UInt8(255)].enumerated() {
                 c.vram[p + k] = byte
             }
         } }
@@ -342,7 +345,7 @@ final class Radeon3DTests: XCTestCase {
             } }
             try quad(c, color: 0xFFFF_FFFF, textured: true)
             for y in 0..<4 { for x in 0..<4 {
-                XCTAssertEqual(pixelBytes(c, x: x, y: y), [255, 32, 64, 96], "endian \(endian), pixel \(x),\(y)")
+                XCTAssertEqual(pixelBytes(c, x: x, y: y), [96, 64, 32, 255], "endian \(endian), pixel \(x),\(y)")
             } }
         }
     }
@@ -358,7 +361,7 @@ final class Radeon3DTests: XCTestCase {
             c.put(0x15D4, 2)
             for y in 0..<4 { for x in 0..<4 {
                 let p = 0x20000 + y * 64 + x * 4
-                for (k, byte) in [UInt8(x * 64), 0x10, 0x20, 0x30].enumerated() {
+                for (k, byte) in [UInt8(0x30), 0x20, 0x10, UInt8(x * 64)].enumerated() {
                     c.vram[p + k] = byte
                 }
             } }
@@ -401,7 +404,7 @@ final class Radeon3DTests: XCTestCase {
                         let bgra: [UInt8] = unit == 0 ? [128, 255, 255, 255]
                             : unit == 1 ? [255, 128, 255, 255]
                             : [UInt8(32 + x * 16), UInt8(64 + y * 16), 96, UInt8(128 + x * 16)]
-                        for k in 0..<4 { c.vram[0x40000 + y * 256 + x * 4 + (k ^ 3)] = bgra[k] }
+                        for k in 0..<4 { c.vram[0x40000 + y * 256 + x * 4 + k] = bgra[k] }
                     } }
                     c.put(0x140C, 4); c.put(0x1410, 4)
                     try c.drawRectangle()
@@ -552,7 +555,7 @@ final class Radeon3DTests: XCTestCase {
             }
             for endian in UInt32(0)...3 { for tiled in [false, true] {
                 let c = card(endian: endian, tiled: tiled)
-                let base = 1024, pitch = 64 * bytes, lane = [0, 1, 3, 2][Int(endian)]
+                let base = 1024, pitch = 64 * bytes, lane = 0 // COLORENDIAN does not swap 3D engine writes
                 c.put(0x1C40, UInt32(base))
                 let initial = (0..<8192).map { UInt8(truncatingIfNeeded: $0 * 37 + 19) }
                 for mask: UInt32 in [.max, fullMask, 0x5AC3, 0] {
@@ -587,7 +590,7 @@ final class Radeon3DTests: XCTestCase {
         let initial = (0..<32).map { UInt8($0 * 7 + 3) }
         for endian: UInt32 in 0...3 {
             let c = card(endian: endian)
-            let lane = [0, 1, 3, 2][Int(endian)]
+            let lane = 0 // COLORENDIAN does not swap 3D engine writes
             for base in [end - 16, end - 15] {
                 c.put(0x1C40, UInt32(base))
                 for mask: UInt32 in [.max, 0x5AC3_96E1, 0] {
@@ -622,7 +625,7 @@ final class Radeon3DTests: XCTestCase {
         let source: [UInt8] = [0xA0, 0x20, 0x40, 0x80] // B, G, R, A
         for endian: UInt32 in 0...3 {
             let c = card(endian: endian)
-            let lane = [0, 1, 3, 2][Int(endian)]
+            let lane = 0 // COLORENDIAN does not swap 3D engine writes
             c.put(0x1C3C, 6 << 10 | 1)
             c.put(0x1C20, 0x2121_0000) // ONE source + ONE destination
             c.put(0x1C40, UInt32(end - 16))
@@ -853,8 +856,8 @@ final class Radeon3DTests: XCTestCase {
                     let texel: [UInt8] = bytes == 1 ? [intensity]
                         : bytes == 2 ? [intensity, alpha]
                         : [intensity, intensity + 16, intensity + 32, alpha]
-                    expected.append(bytes == 4 ? [alpha, intensity + 32, intensity + 16, intensity]
-                                    : [alpha, intensity, intensity, intensity])
+                    expected.append(bytes == 4 ? [intensity, intensity + 16, intensity + 32, alpha]
+                                    : [intensity, intensity, intensity, alpha])
                     for k in 0..<bytes {
                         let offset = 0xFE0 + ((y * 96 + x * bytes + k) ^ [0, 1, 3, 2][endian])
                         let physical = UInt32(offset < 4096 ? 0x9000 : 0x3000) + UInt32(offset & 0xFFF)

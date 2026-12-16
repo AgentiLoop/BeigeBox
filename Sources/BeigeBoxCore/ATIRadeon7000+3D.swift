@@ -367,7 +367,9 @@ extension ATIRadeon7000 {
         t.pitch = Int(pitch & 0x1FF8) * t.bytes
         t.tiled = pitch & 0x1_0000 != 0
         // COLORENDIAN swaps byte lanes on both destination reads and writes.
-        t.endian = [0, 1, 3, 2][Int(pitch >> 18 & 3)]
+        // COLORENDIAN is not applied to the 3D engine's own VRAM writes: Tiger renders with
+        // a 32-bit swap and reads the result back by VRAM copy and texture with no swap.
+        t.endian = 0
         let tl = reg(0x26C0), wh = reg(0x1C44)
         t.clip = (Int(tl & 0x7FF), Int(tl >> 16 & 0x7FF), Int(wh & 0x7FF), Int(wh >> 16 & 0x7FF))
         return t

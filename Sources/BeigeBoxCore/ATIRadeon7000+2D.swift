@@ -258,7 +258,10 @@ extension ATIRadeon7000 {
                 columns = (left - x0)..<(right - x0)
                 rows = (top - y0)..<(bottom - y0)
             }
-            let endian = [0, 1, 3, 2][Int(reg(0x15D4) & 3)]
+            // DP_SRC_ENDIAN swaps data arriving over the bus (AGP / GART system memory);
+            // engine copies within VRAM are not swapped. Tiger leaves the register stale
+            // (0 after an 8 bpp icon upload) before back-buffer-to-screen copies.
+            let endian = src < Self.vramSize ? 0 : [0, 1, 3, 2][Int(reg(0x15D4) & 3)]
             if s.rop == 0xCC && s.mask == .max && endian == 0 && !tiled && !s.tiled {
                 let rowBytes = columns.count * s.bpp
                 let sourceStart = src + (sy + rows.lowerBound) * pitch + (sx + columns.lowerBound) * s.bpp
@@ -368,7 +371,7 @@ extension ATIRadeon7000 {
                   let (src, pitch, tiled) = try? selectedSurface(0x1428, enabled: m & 1 != 0),
                   (src < Self.vramSize) != systemSource, !tiled || pitch > 0 else { return nil }
             r.src = Int64(src); r.srcPitch = Int32(pitch); r.srcTiled = tiled ? 1 : 0
-            r.srcEndian = Int32([0, 1, 3, 2][Int(reg(0x15D4) & 3)])
+            r.srcEndian = systemSource ? Int32([0, 1, 3, 2][Int(reg(0x15D4) & 3)]) : 0
             r.sx = Int32(reg(0x1414)); r.sy = Int32(reg(0x1418))
         }
         let left = max(x0, s.clip.left), right = min(x0 + w, s.clip.right)

@@ -331,7 +331,7 @@ final class Radeon2DTests: XCTestCase {
                     try c.writeCommandRegister(0x1590, 0, request: nil)
                     try c.writeCommandRegister(0x1594, 0, request: nil)
                     try c.writeCommandRegister(0x1598, 3 << 16 | 1, request: nil)
-                    let lane = [0, 1, 3, 2][Int(endian)]
+                    let lane = 0 // VRAM-to-VRAM copies ignore DP_SRC_ENDIAN
                     var expected = before
                     for col in 0..<3 { for k in 0..<bpp {
                         let at = (base + col * bpp + k) ^ lane
@@ -449,7 +449,7 @@ final class Radeon2DTests: XCTestCase {
                 let surface = UInt32(pitch / 64) << 22 | UInt32(base >> 10) | (tiled ? 0x4000_0000 : 0)
                 try w(m, 0x1428, surface); try w(m, 0x142C, surface)
                 for endian in 0..<4 {
-                    let lane = [0, 1, 3, 2][endian]
+                    let lane = 0 // VRAM-to-VRAM copies ignore DP_SRC_ENDIAN
                     try w(m, 0x15D4, UInt32(endian))
                     for mask: UInt32 in [0xFFFF_FFFF, 0x005A_C3F0, 0] {
                         for rop: UInt32 in [0xCC, 0xF0, 0x66] {
@@ -678,7 +678,7 @@ final class Radeon2DTests: XCTestCase {
                 for reverse in [false, true] { for endian in 0..<4 {
                     let sx = reverse ? 5 : 3, sy = reverse ? 4 : 2
                     let dx = reverse ? 3 : 5, dy = reverse ? 2 : 4
-                    let lane = [0, 1, 3, 2][endian]
+                    let lane = 0 // VRAM-to-VRAM copies ignore DP_SRC_ENDIAN
                     try w(m, 0x15D4, UInt32(endian))
                     for clip in [(0, 0, 64, 16), (7, 5, 16, 8), (30, 12, 40, 14)] {
                         for mask: UInt32 in [.max, 0x005A_C3F0] { for rop: UInt32 in [0xCC, 0x66] {

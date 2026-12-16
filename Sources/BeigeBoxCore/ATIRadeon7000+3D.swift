@@ -370,6 +370,7 @@ extension ATIRadeon7000 {
         let ref = Float(misc & 255) / 255
         let stages = (0..<3).filter { pp >> (12 + $0) & 1 != 0 }
         let inverse = 1 / (area * sign)
+        var texels = [SIMD4<Float>](repeating: SIMD4(0, 0, 0, 1), count: 3)
         for y in minY...maxY {
             let py = Float(y) + center
             for x in minX...maxX {
@@ -378,7 +379,6 @@ extension ATIRadeon7000 {
                 guard w0 > 0 || (w0 == 0 && ownA), w1 > 0 || (w1 == 0 && ownB), w2 > 0 || (w2 == 0 && ownC) else { continue }
                 let l0 = w0 * inverse, l1 = w1 * inverse, l2 = 1 - l0 - l1
                 let diffuse = a.color * l0 + b.color * l1 + c.color * l2
-                var texels = [SIMD4<Float>](repeating: SIMD4(0, 0, 0, 1), count: 3)
                 for u in 0..<3 {
                     if let tex = units[u] {
                         texels[u] = try sample(tex, a.tex[u] * l0 + b.tex[u] * l1 + c.tex[u] * l2, cache: &cache)

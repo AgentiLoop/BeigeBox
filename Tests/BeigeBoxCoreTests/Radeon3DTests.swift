@@ -409,6 +409,43 @@ final class Radeon3DTests: XCTestCase {
         }
     }
 
+    func testEnabledTextureUnitsKeepIndependentCoordinates() throws {
+        let c = card(endian: 0)
+        c.put(0x1C50, 7 << 8)
+        for unit in 0..<3 {
+            c.put(0x1C58 + unit * 0x18, 0xC6)
+            c.put(0x1C5C + unit * 0x18, UInt32((unit + 1) * 0x10000))
+            c.put(0x1D04 + unit * 8, 3 << 16 | 3)
+            c.put(0x1D08 + unit * 8, 0)
+            for y in 0..<4 { for x in 0..<4 {
+                let address = (unit + 1) * 0x10000 + y * 32 + x * 4
+                for (k, byte) in [UInt8(x * 32), UInt8(y * 32), UInt8(64 + unit * 32), UInt8(255)].enumerated() {
+                    c.vram[address + k] = byte
+                }
+            } }
+        }
+        var body: [UInt32] = [0x588, 4 << 16 | 0x35]
+        for (x, y) in [(Float(0), Float(0)), (4, 0), (4, 4), (0, 4)] {
+            body += [x.bitPattern, y.bitPattern, 0xFFFF_FFFF,
+                     x.bitPattern, y.bitPattern, y.bitPattern, x.bitPattern,
+                     (4 - x).bitPattern, (4 - y).bitPattern]
+        }
+        for enabled in 0..<8 { for selected in 0..<3 {
+            c.put(0x1C38, UInt32(enabled) << 4 | 1 << 12)
+            c.put(0x1C60, UInt32(10 + selected * 2) << 10)
+            c.put(0x1C64, UInt32(5 + selected) << 8)
+            try c.drawImmediate(body)
+            for y in 0..<4 { for x in 0..<4 {
+                let tx = selected == 0 ? x : selected == 1 ? y : 3 - x
+                let ty = selected == 0 ? y : selected == 1 ? x : 3 - y
+                let expected: [UInt8] = enabled & (1 << selected) == 0 ? [0, 0, 0, 255]
+                    : [UInt8(tx * 32), UInt8(ty * 32), UInt8(64 + selected * 32), 255]
+                XCTAssertEqual(pixelBytes(c, x: x, y: y), expected,
+                               "enabled=\(enabled) selected=\(selected) pixel=\(x),\(y)")
+            } }
+        } }
+    }
+
     func testCombinerSetupTracksStageMasksAndRegisterChanges() throws {
         let c = card(endian: 0)
         for pass in 0..<2 {

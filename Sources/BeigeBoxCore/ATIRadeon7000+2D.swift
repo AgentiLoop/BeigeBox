@@ -119,6 +119,15 @@ extension ATIRadeon7000 {
 
     /// Bitwise ROP3: bit (P<<2 | S<<1 | D) of `rop` gives the result.
     static func rop3(_ rop: UInt32, _ p: UInt32, _ s: UInt32, _ d: UInt32) -> UInt32 {
+        switch rop {
+        case 0x00: return 0
+        case 0xFF: return .max
+        case 0xCC: return s
+        case 0xF0: return p
+        case 0xAA: return d
+        case 0x66: return s ^ d
+        default: break
+        }
         var r: UInt32 = 0
         for i in 0..<8 where rop >> i & 1 != 0 {
             r |= (i & 4 != 0 ? p : ~p) & (i & 2 != 0 ? s : ~s) & (i & 1 != 0 ? d : ~d)
@@ -130,7 +139,7 @@ extension ATIRadeon7000 {
         var dst = 0, pitch = 0, bpp = 0, rop: UInt32 = 0, tiled = false
         var clip = (left: 0, top: 0, right: 0, bottom: 0)
         var mask: UInt32 = 0xFFFF_FFFF
-        var needsS = false, needsP = false
+        var needsS = false, needsP = false, needsD = true
     }
 
     private func setup() throws -> Setup {
@@ -149,6 +158,7 @@ extension ATIRadeon7000 {
                       min(s.clip.right, Int(br & 0x3FFF)), min(s.clip.bottom, Int(br >> 16 & 0x3FFF)))
         }
         if m & 0x4000_0000 == 0 { s.mask = reg(0x16CC) }
+        s.needsD = (s.rop >> 1 ^ s.rop) & 0x55 != 0 || s.mask != .max
         if m & 0x1000_0000 == 0, reg(0x15C0) & 7 != 0 { throw engineFault("colour compare") }
         if m & 0x0800_0000 != 0 { throw engineFault("3D function") }
         return s
@@ -168,7 +178,7 @@ extension ATIRadeon7000 {
     private func store(_ s: Setup, x: Int, y: Int, p: UInt32, src: UInt32) {
         guard x >= s.clip.left, x < s.clip.right, y >= s.clip.top, y < s.clip.bottom else { return }
         let address = self.address(s.dst, s.pitch, s.tiled, x: x, y: y, bpp: s.bpp)
-        let d = readPixel(address, s.bpp)
+        let d = s.needsD ? readPixel(address, s.bpp) : 0
         let r = Self.rop3(s.rop, p, src, d)
         writePixel(address, s.bpp, (r & s.mask) | (d & ~s.mask))
     }

@@ -240,9 +240,13 @@ extension ATIRadeon7000 {
             }
         } else if wordAddress < t.fbStart || wordAddress > t.fbTop {
             let word = try systemWord(wordAddress, cache: &cache)
-            for k in 0..<t.bytes {
-                let lane = ((linear + k) & 3) ^ t.formatEndian
-                raw |= (word >> ((3 - lane) * 8) & 255) << (8 * k)
+            if t.bytes == 4 && t.formatEndian == 0 {
+                raw = word.byteSwapped
+            } else {
+                for k in 0..<t.bytes {
+                    let lane = ((linear + k) & 3) ^ t.formatEndian
+                    raw |= (word >> ((3 - lane) * 8) & 255) << (8 * k)
+                }
             }
         } else {
             for k in 0..<t.bytes {

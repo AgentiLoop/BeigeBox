@@ -356,10 +356,10 @@ public final class OpenFirmwareClient {
             if agpRadeon { parents[6] = Self.agpBridgePackage }
             let slot = UInt32((agpRadeon ? Machine.agpSlot : Machine.radeon7000Slot) << 11)
             properties[6]?["reg"] = cell(slot) + cell(0) + cell(0) + cell(0) + cell(0)
-            properties[6]?["assigned-addresses"] = cell(0xC200_0010 | slot) + cell(0)
-                + cell(radeonBase) + cell(0) + cell(ATIRadeon7000.apertureSize)
-                + cell(0x8200_0018 | slot) + cell(0) + cell(radeonRegisterBase)
-                + cell(0) + cell(ATIRadeon7000.registerApertureSize)
+            let radeonAssigned: [[UInt8]] = [
+                cell(0xC200_0010 | slot), cell(0), cell(radeonBase), cell(0), cell(ATIRadeon7000.apertureSize),
+                cell(0x8200_0018 | slot), cell(0), cell(radeonRegisterBase), cell(0), cell(ATIRadeon7000.registerApertureSize)]
+            properties[6]?["assigned-addresses"] = Array(radeonAssigned.joined())
             properties[6]?["address"] = cell(radeonFramebufferBase)
             properties[6]?["AAPL,address"] = cell(radeonFramebufferBase)
             // @F = third slot, C1; 0x19 follows @D 0x17 and @E 0x18 in a real Beige G3
@@ -383,10 +383,10 @@ public final class OpenFirmwareClient {
             properties[6]?["revision-id"] = cell(0)
             let slot = UInt32(Machine.rage128ProSlot << 11)
             properties[6]?["reg"] = cell(slot) + cell(0) + cell(0) + cell(0) + cell(0)
-            properties[6]?["assigned-addresses"] = cell(0x8200_0010 | slot) + cell(0)
-                + cell(Self.rage128Base) + cell(0) + cell(ATIRage128Pro.apertureSize)
-                + cell(0x8200_0018 | slot) + cell(0) + cell(Self.rage128RegisterBase)
-                + cell(0) + cell(ATIRage128Pro.registerApertureSize)
+            let rage128Assigned: [[UInt8]] = [
+                cell(0x8200_0010 | slot), cell(0), cell(Self.rage128Base), cell(0), cell(ATIRage128Pro.apertureSize),
+                cell(0x8200_0018 | slot), cell(0), cell(Self.rage128RegisterBase), cell(0), cell(ATIRage128Pro.registerApertureSize)]
+            properties[6]?["assigned-addresses"] = Array(rage128Assigned.joined())
             properties[6]?["address"] = cell(Self.rage128FramebufferBase)
             properties[6]?["AAPL,address"] = cell(Self.rage128FramebufferBase)
             properties[6]?["AAPL,slot-name"] = text("B1")

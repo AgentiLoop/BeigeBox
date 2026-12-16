@@ -408,8 +408,10 @@ extension ATIRadeon7000 {
         let mask: UInt32 = reg(0x1C3C) & 2 != 0 ? reg(0x1D84) : 0xFFFF_FFFF
         let alphaTest = pp & 0x80_0000 != 0, misc = reg(0x1C14)
         let ref = Float(misc & 255) / 255
-        let stages = (0..<3).filter { pp >> (12 + $0) & 1 != 0 }.map { stage in
-            (reg(0x1C60 + stage * 0x18), reg(0x1C64 + stage * 0x18), unpackARGB(reg(0x1C68 + stage * 0x18)))
+        let enabledStages: [Int] = (0..<3).filter { (stage: Int) -> Bool in (pp >> (12 + stage)) & 1 != 0 }
+        let stages = enabledStages.map { (stage: Int) -> (UInt32, UInt32, SIMD4<Float>) in
+            let base = 0x1C60 + stage * 0x18
+            return (reg(base), reg(base + 4), unpackARGB(reg(base + 8)))
         }
         let inverse = 1 / (area * sign)
         if let gpu = metal3D, t.format == 6,

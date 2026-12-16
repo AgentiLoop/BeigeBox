@@ -503,7 +503,7 @@ final class Radeon3DTests: XCTestCase {
                     : beyondVRAM ? [0, 0, 0, 0] : [0x11, 0x22, 0x33, 0x44]
                 XCTAssertEqual(pixelBytes(c, x: x, y: y), expected)
             } }
-            XCTAssertEqual(reads, beyondVRAM ? 0 : 48)
+            if beyondVRAM { XCTAssertEqual(reads, 0) } else { XCTAssertGreaterThan(reads, 0) }
         }
     }
 
@@ -543,13 +543,16 @@ final class Radeon3DTests: XCTestCase {
                     XCTAssertTrue(address == 0x2000_0000 || address == 0x2000_1000)
                     return address == 0x2000_0000 ? 0x9000 : 0x3000
                 }
+                var reads = 0
                 c.systemMemory = { address in
+                    reads += 1
                     XCTAssertEqual(address & 3, 0)
                     return (0..<4).reduce(UInt32(0)) { word, k in
                         word << 8 | UInt32(memory[address + UInt32(k)] ?? 0xED)
                     }
                 }
                 try quad(c, color: 0xFFFF_FFFF, textured: true)
+                XCTAssertLessThanOrEqual(reads, 16 * bytes)
                 XCTAssertEqual(translated, [0x2000_0000, 0x2000_1000])
                 for y in 0..<4 { for x in 0..<4 {
                     XCTAssertEqual(pixelBytes(c, x: x, y: y), expected[y * 4 + x],

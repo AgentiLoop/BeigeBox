@@ -51,7 +51,10 @@ public final class PowerPC750 {
     public var fpscr: UInt32 = 0
     public var msr: UInt32 = 0x40 {
         didSet {
-            if (oldValue ^ msr) & (Self.msrPR | Self.msrIR | Self.msrDR) != 0 { flushTLB() }
+            // TLB entries are tagged with PR and only consulted while translation is on, so a
+            // mode switch (every exception entry and rfi) keeps them; only the fetch page,
+            // which caches the effective-to-host mapping of the current mode, is dropped.
+            if (oldValue ^ msr) & (Self.msrPR | Self.msrIR | Self.msrDR) != 0 { fetchPage = 1; fetchBase = nil }
             if msr & Self.msrPOW != 0 && oldValue & Self.msrPOW == 0 { dozeCount &+= 1 }
         }
     }
@@ -320,7 +323,8 @@ public final class PowerPC750 {
         let phase = UInt64(tbPhase) + UInt64(count), divider = UInt64(timeBaseDivider)
         // Compiled blocks call this after every few instructions: most calls owe no tick.
         if phase < divider { tbPhase = UInt32(phase); return }
-        let ticks = phase / divider
+        // Usually exactly one tick is owed; a 64-bit divide costs more than the rest.
+        let ticks = phase < divider &<< 1 ? 1 : phase / divider
         tbPhase = UInt32(phase &- ticks &* divider)
         timeBase &+= ticks
         let before = decrementer, after = before &- UInt32(truncatingIfNeeded: ticks)
@@ -587,8 +591,10 @@ public final class PowerPC750 {
                 setField(field, (s >> (28 - field * 4)) & 15)
             }
         case 146: try supervisor(); msr = s
-        case 210: try supervisor(); segments[a & 15] = s
-        case 242: try supervisor(); segments[Int(y >> 28)] = s
+        // Rewriting a segment register with the value it holds (every kernel entry/exit)
+        // keeps the TLB.
+        case 210: try supervisor(); if segments[a & 15] != s { segments[a & 15] = s }
+        case 242: try supervisor(); if segments[Int(y >> 28)] != s { segments[Int(y >> 28)] = s }
         case 595: try supervisor(); gpr[d] = segments[a & 15]
         case 659: try supervisor(); gpr[d] = segments[Int(y >> 28)]
         case 339, 371:
@@ -645,7 +651,7 @@ public final class PowerPC750 {
             // data cache modeled, materialize RAM zeros only; sending them to MMIO
             // injects an extra payload into ATI HOST_DATA before the driver's stores.
             if UInt64(start) + 32 <= UInt64(bus.ramSize) {
-                for offset in stride(from: UInt32(0), to: 32, by: 4) { try bus.write(start + offset, value: 0) }
+                bus.zeroLine(start)
             }
         default: throw PPCInterrupt.program(0x80000)
         }
@@ -721,15 +727,15 @@ public final class PowerPC750 {
         case 22:
             if decrementer & 0x8000_0000 == 0 && value & 0x8000_0000 != 0 { decrementerPending = true }
             decrementer = value
-        case 25: sdr1 = value
+        case 25: if sdr1 != value { sdr1 = value }
         case 26: srr0 = value
         case 27: srr1 = value
         case 272...275: sprg[number - 272] = value
         case 282: ear = value
         case 284: timeBase = (timeBase & 0xFFFF_FFFF_0000_0000) | UInt64(value)
         case 285: timeBase = (timeBase & 0xFFFF_FFFF) | UInt64(value) << 32
-        case 528...535: ibat[number - 528] = value
-        case 536...543: dbat[number - 536] = value
+        case 528...535: if ibat[number - 528] != value { ibat[number - 528] = value }
+        case 536...543: if dbat[number - 536] != value { dbat[number - 536] = value }
         case 952: performance[0] = value
         case 956: performance[1] = value
         case 953: performance[2] = value

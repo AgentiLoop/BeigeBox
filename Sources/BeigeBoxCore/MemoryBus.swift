@@ -296,6 +296,16 @@ public final class MemoryBus {
         try slowWrite(address, width: width, value: value)
     }
 
+    /// dcbz on RAM: the 32-byte line at `address` (aligned, wholly in RAM) becomes zero,
+    /// with the same bookkeeping as the eight word stores it stands for.
+    func zeroLine(_ address: UInt32) {
+        (ramPointer + Int(address)).update(repeating: 0, count: 32)
+        pageVersions[Int(address) >> 12] &+= 1
+        invalidateReservation(address, count: 32)
+        writeGeneration &+= 8
+        writtenPages |= 1 << UInt64((address >> 12) & 63)
+    }
+
     func slowWrite(_ address: UInt32, width: Int, value: UInt32) throws {
         accessHook?(address, width, true, value)
         writtenPages |= 1 << UInt64((address >> 12) & 63)

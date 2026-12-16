@@ -587,6 +587,50 @@ final class Radeon3DTests: XCTestCase {
         } }
     }
 
+    func testTextureAddressModesMatchCoordinateReference() throws {
+        let c = card(endian: 0)
+        c.put(0x1C38, 1 << 4 | 1 << 12); c.put(0x1C50, 1 << 8)
+        c.put(0x1C58, 0xC6); c.put(0x1C5C, 0x10000)
+        c.put(0x1D40, 0xFF11_2233)
+        c.put(0x1C60, 10 << 10); c.put(0x1C64, 5 << 8)
+        func coordinate(_ value: Int, _ size: Int, _ mode: Int) -> Int? {
+            switch mode {
+            case 0: return ((value % size) + size) % size
+            case 1:
+                let p = ((value % (size * 2)) + size * 2) % (size * 2)
+                return p < size ? p : size * 2 - 1 - p
+            case 4, 5: return value < 0 || value >= size ? nil : value
+            default: return min(max(value, 0), size - 1)
+            }
+        }
+        for size in [1, 3, 4] {
+            c.put(0x1D04, UInt32((size - 1) << 16 | (size - 1))); c.put(0x1D08, 0)
+            for y in 0..<size { for x in 0..<size {
+                let address = 0x10000 + y * 32 + x * 4
+                for (k, byte) in [UInt8(32 + x * 16), UInt8(64 + y * 16), UInt8(128), UInt8(255)].enumerated() {
+                    c.vram[address + k] = byte
+                }
+            } }
+            for modeS in 0..<8 { for modeT in 0..<8 {
+                c.put(0x1C54, UInt32(modeS << 23 | modeT << 27))
+                for (s, t) in [(-9, 9), (-1, 0), (0, -1), (0, 0), (size - 1, size - 1), (size, size), (9, -9)] {
+                    var body: [UInt32] = [0x88, 4 << 16 | 0x35]
+                    for (x, y) in [(Float(0), Float(0)), (4, 0), (4, 4), (0, 4)] {
+                        body += [x.bitPattern, y.bitPattern, 0xFFFF_FFFF,
+                                 (Float(s) + 0.25).bitPattern, (Float(t) + 0.25).bitPattern]
+                    }
+                    try c.drawImmediate(body)
+                    var expected: [UInt8] = [0x33, 0x22, 0x11, 255]
+                    if let tx = coordinate(s, size, modeS), let ty = coordinate(t, size, modeT) {
+                        expected = [UInt8(32 + tx * 16), UInt8(64 + ty * 16), 128, 255]
+                    }
+                    XCTAssertEqual(pixelBytes(c, x: 1, y: 1), expected,
+                                   "size=\(size) modes=\(modeS),\(modeT) coordinates=\(s),\(t)")
+                }
+            } }
+        }
+    }
+
     func testTextureFetchCrossesFramebufferAndVRAMEnds() throws {
         for beyondVRAM in [false, true] {
             let c = card(endian: 0)

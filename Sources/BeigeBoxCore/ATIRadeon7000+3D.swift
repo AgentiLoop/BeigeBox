@@ -6,7 +6,7 @@ import Foundation
 /// AGP accelerator caps 1) sends: PACKET3 0x25 immediate primitives whose body is
 /// SE_VTX_FMT, SE_VF_CNTL, then vertex data (same layout as 3D_DRAW_IMMD in Linux
 /// radeon_state.c; captured from the guest, e.g. fmt 0x80004087, VF 0x00040135 = a
-/// 4-vertex fan of X Y Z W R G B A S T Q floats), one or two texture stages with the
+/// 4-vertex fan of X Y Z W R G B A S T Q floats), up to three texture stages with the
 /// R100 combiner, alpha test, alpha blending and plane mask into an untiled or
 /// macro-tiled colour buffer. Field names and encodings: Mesa
 /// src/mesa/drivers/dri/radeon/server/radeon_reg.h (11.0).
@@ -342,9 +342,9 @@ extension ATIRadeon7000 {
     private func triangle(_ a: Vertex, _ b: Vertex, _ c: Vertex) throws {
         let t = try target()
         let pp = reg(0x1C38)
-        guard pp & 0x0000_00C0 == 0 else { throw fault3D(String(format: "texture unit 2/3 (PP_CNTL 0x%08X)", pp)) }
+        guard pp & 0x0000_8080 == 0 else { throw fault3D(String(format: "texture unit/stage 3 (PP_CNTL 0x%08X)", pp)) }
         var units: [Texture?] = [nil, nil, nil]
-        for u in 0..<2 where pp >> (4 + u) & 1 != 0 { units[u] = try texture(u) }
+        for u in 0..<3 where pp >> (4 + u) & 1 != 0 { units[u] = try texture(u) }
         let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
         guard area != 0, area.isFinite else { return }
         let center: Float = reg(0x1C4C) & 0x0800_0000 != 0 ? 0.5 : 0
@@ -379,7 +379,7 @@ extension ATIRadeon7000 {
                 let l0 = w0 * inverse, l1 = w1 * inverse, l2 = 1 - l0 - l1
                 let diffuse = a.color * l0 + b.color * l1 + c.color * l2
                 var texels = [SIMD4<Float>](repeating: SIMD4(0, 0, 0, 1), count: 3)
-                for u in 0..<2 {
+                for u in 0..<3 {
                     if let tex = units[u] {
                         texels[u] = try sample(tex, a.tex[u] * l0 + b.tex[u] * l1 + c.tex[u] * l2, cache: &cache)
                     }

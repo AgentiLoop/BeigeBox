@@ -613,7 +613,9 @@ final class Radeon3DTests: XCTestCase {
             } }
             for modeS in 0..<8 { for modeT in 0..<8 {
                 c.put(0x1C54, UInt32(modeS << 23 | modeT << 27))
-                for (s, t) in [(-9, 9), (-1, 0), (0, -1), (0, 0), (size - 1, size - 1), (size, size), (9, -9)] {
+                for (s, t) in [(-9, 9), (-1, 0), (0, -1), (0, 0), (size - 1, size - 1), (size, size), (9, -9),
+                               (-2 * size - 1, 2 * size + 1), (-2 * size, 2 * size), (-size, size),
+                               (2 * size - 1, -2 * size + 1), (-1025, 1025)] {
                     var body: [UInt32] = [0x88, 4 << 16 | 0x35]
                     for (x, y) in [(Float(0), Float(0)), (4, 0), (4, 4), (0, 4)] {
                         body += [x.bitPattern, y.bitPattern, 0xFFFF_FFFF,

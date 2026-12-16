@@ -375,6 +375,40 @@ final class Radeon2DTests: XCTestCase {
         }
     }
 
+    func testLinearSolidFillsWithUnalignedAndOverlappingRows() throws {
+        let (m, c) = try card()
+        let pattern: UInt32 = 0xA15C_37E9
+        for (datatype, bpp) in [(2, 1), (4, 2), (6, 4)] {
+            for pitch in [0, 3, 13 * bpp, 13 * bpp + 1, 128] {
+                for base in [1025, ATIRadeon7000.vramSize - 257] {
+                    let start = base - 32, end = min(base + 1024, ATIRadeon7000.vramSize)
+                    let initial = (start..<end).map { UInt8(truncatingIfNeeded: $0 * 37) }
+                    for clip in [(0, 0, 64, 16), (7, 3, 16, 5), (30, 8, 40, 10)] {
+                        for i in start..<end { c.vram[i] = initial[i - start] }
+                        var expected = initial
+                        for y in 2..<6 { for x in 5..<18 {
+                            guard x >= clip.0, x < clip.2, y >= clip.1, y < clip.3 else { continue }
+                            let address = base + y * pitch + x * bpp
+                            guard address + bpp <= ATIRadeon7000.vramSize else { continue }
+                            for k in 0..<bpp {
+                                expected[address + k - start] = UInt8(truncatingIfNeeded: pattern >> (8 * k))
+                            }
+                        } }
+                        try w(m, 0x142C, 0)
+                        try w(m, 0x1404, UInt32(base)); try w(m, 0x1408, UInt32(pitch))
+                        try w(m, 0x146C, 0x52F0_30DA | UInt32(datatype) << 8)
+                        try w(m, 0x147C, pattern)
+                        try w(m, 0x16EC, UInt32(clip.1 << 16 | clip.0))
+                        try w(m, 0x16F0, UInt32(clip.3 << 16 | clip.2))
+                        try w(m, 0x1594, 5 << 16 | 2); try w(m, 0x1598, 13 << 16 | 4)
+                        XCTAssertEqual((start..<end).map { c.vram[$0] }, expected,
+                                       "bpp=\(bpp) pitch=\(pitch) base=\(base) clip=\(clip)")
+                    }
+                }
+            }
+        }
+    }
+
     func testClippedVRAMCopiesMatchSnapshotReference() throws {
         let (m, c) = try card()
         let pitch = 256

@@ -107,14 +107,22 @@ extension ATIRadeon7000 {
 
     private func readPixel(_ address: Int, _ bpp: Int) -> UInt32 {
         guard address >= 0, address + bpp <= Self.vramSize else { return 0 }
-        var v: UInt32 = 0
-        for i in 0..<bpp { v |= UInt32(vram[address + i]) << (8 * i) }
-        return v
+        let p = UnsafeRawPointer(vram + address)
+        switch bpp {
+        case 4: return UInt32(littleEndian: p.loadUnaligned(as: UInt32.self))
+        case 2: return UInt32(UInt16(littleEndian: p.loadUnaligned(as: UInt16.self)))
+        default: return UInt32(vram[address])
+        }
     }
 
     private func writePixel(_ address: Int, _ bpp: Int, _ value: UInt32) {
         guard address >= 0, address + bpp <= Self.vramSize else { return }
-        for i in 0..<bpp { vram[address + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+        let p = UnsafeMutableRawPointer(vram + address)
+        switch bpp {
+        case 4: p.storeBytes(of: value.littleEndian, as: UInt32.self)
+        case 2: p.storeBytes(of: UInt16(truncatingIfNeeded: value).littleEndian, as: UInt16.self)
+        default: vram[address] = UInt8(truncatingIfNeeded: value)
+        }
     }
 
     /// Bitwise ROP3: bit (P<<2 | S<<1 | D) of `rop` gives the result.

@@ -501,7 +501,10 @@ public final class Machine {
     public func updateInterrupts() {
         heathrow.setInterrupt(Self.viaInterrupt, heathrow.via.irq)
         heathrow.setInterrupt(Self.videoInterrupt, video.interruptAsserted)
-        if let card = radeon7000, !card.agp { heathrow.setInterrupt(Self.radeon7000Interrupt, card.interruptAsserted) }
+        // The device tree gives the card interrupt 0x19 in the PCI and the AGP slot alike.
+        // Without it Tiger's vblank-paced gamma fades never finish: the CLUT stays a solid
+        // fade colour and the driver gamma-corrects the colour cursor into that colour.
+        if let card = radeon7000 { heathrow.setInterrupt(Self.radeon7000Interrupt, card.interruptAsserted) }
         cpu.externalInterrupt = heathrow.interruptPending
     }
 }

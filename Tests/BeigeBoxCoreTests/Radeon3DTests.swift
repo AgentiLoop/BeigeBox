@@ -633,6 +633,38 @@ final class Radeon3DTests: XCTestCase {
         }
     }
 
+    func testTextureFetchTracksFramebufferRelocationBetweenDraws() throws {
+        let c = card(endian: 0)
+        c.put(0x1C38, 1 << 4 | 1 << 12); c.put(0x1C50, 1 << 8)
+        c.put(0x1C58, 0xC6); c.put(0x1C5C, 0x8001_0000)
+        c.put(0x1D04, 3 << 16 | 3); c.put(0x1D08, 0)
+        c.put(0x1C60, 10 << 10); c.put(0x1C64, 5 << 8)
+        c.put(0x14C, 0x8001_8001)
+        c.agpTranslate = { _ in 0x3000 }
+        var reads = 0
+        c.systemMemory = { _ in reads += 1; return 0x1122_3344 }
+        for y in 0..<4 { for x in 0..<4 {
+            for (k, byte) in [UInt8(0x55), 0x66, 0x77, 0x88].enumerated() {
+                c.vram[0x10000 + y * 32 + x * 4 + k] = byte
+            }
+        } }
+        for linear in [false, true] {
+            c.put(0x1C54, linear ? 1 : 0)
+            for local in [true, false, true] {
+                c.put(0x148, local ? 0x81FF_8000 : 0x01FF_0000)
+                c.put(0x1C40, local ? 0x8000_0000 : 0)
+                reads = 0
+                try quad(c, color: .max, textured: true)
+                for y in 0..<4 { for x in 0..<4 {
+                    XCTAssertEqual(pixelBytes(c, x: x, y: y),
+                                   local ? [0x55, 0x66, 0x77, 0x88] : [0x11, 0x22, 0x33, 0x44],
+                                   "local=\(local) linear=\(linear) pixel=\(x),\(y)")
+                } }
+                XCTAssertEqual(reads, local ? 0 : linear ? 64 : 16)
+            }
+        }
+    }
+
     func testTextureFetchCrossesFramebufferAndVRAMEnds() throws {
         for beyondVRAM in [false, true] {
             let c = card(endian: 0)

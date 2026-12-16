@@ -379,6 +379,31 @@ final class Radeon3DTests: XCTestCase {
         }
     }
 
+    func testCombinerSetupTracksStageMasksAndRegisterChanges() throws {
+        let c = card(endian: 0)
+        for pass in 0..<2 {
+            for enabled in 0..<8 {
+                var expected: UInt32 = 0xA123_4567
+                for stage in 0..<3 {
+                    let factor = UInt32(0x8040_2010) + UInt32(stage * 0x10101010 + pass * 0x08080808)
+                    c.put(0x1C68 + stage * 0x18, factor)
+                    // First pass selects the factor; second selects its complement.
+                    c.put(0x1C60 + stage * 0x18, 8 << 10 | UInt32(pass) << 17)
+                    c.put(0x1C64 + stage * 0x18, 4 << 8 | UInt32(pass) << 17)
+                    if enabled & (1 << stage) != 0 { expected = pass == 0 ? factor : ~factor }
+                }
+                c.put(0x1C38, UInt32(enabled) << 12)
+                try quad(c, color: 0xA123_4567)
+                let bytes = (0..<4).map { UInt8(truncatingIfNeeded: expected >> (8 * $0)) }
+                for y in 0..<4 { for x in 0..<4 {
+                    XCTAssertEqual(pixelBytes(c, x: x, y: y), bytes,
+                                   "pass \(pass), stages \(enabled), pixel \(x),\(y)")
+                } }
+                XCTAssertEqual(pixelBytes(c, x: 4, y: 0), [0, 0, 0, 0])
+            }
+        }
+    }
+
     func testRenderTargetFormatsPreserveMaskedAndBlendedPixels() throws {
         for format: UInt32 in [3, 4, 6, 15] {
             let bytes = format == 6 ? 4 : 2

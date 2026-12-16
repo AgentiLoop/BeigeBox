@@ -409,6 +409,26 @@ extension ATIRadeon7000 {
             (reg(0x1C60 + stage * 0x18), reg(0x1C64 + stage * 0x18), unpackARGB(reg(0x1C68 + stage * 0x18)))
         }
         let inverse = 1 / (area * sign)
+        if let gpu = metal3D, units.isEmpty, stages.isEmpty, t.format == 6,
+           (maxX - minX + 1) * (maxY - minY + 1) >= metal3DMinimumPixels,
+           !blend || [blendCntl >> 16 & 63, blendCntl >> 24 & 63].allSatisfy({ (32...42).contains($0) }) {
+            var e = MetalRadeon3D.Edges()
+            e.ax = a.x; e.ay = a.y; e.bx = b.x; e.by = b.y; e.cx = c.x; e.cy = c.y
+            e.center = center; e.sign = sign; e.inverse = inverse
+            e.dAx = deltaA.x; e.dAy = deltaA.y; e.dBx = deltaB.x; e.dBy = deltaB.y; e.dCx = deltaC.x; e.dCy = deltaC.y
+            e.ref = ref; e.ca = a.color; e.cb = b.color; e.cc = c.color
+            var s = MetalRadeon3D.Setup()
+            s.minX = Int32(minX); s.minY = Int32(minY)
+            s.width = Int32(maxX - minX + 1); s.height = Int32(maxY - minY + 1)
+            s.pitch = Int32(t.pitch); s.tiled = t.tiled ? 1 : 0; s.endian = Int32(t.endian)
+            s.blend = blend ? 1 : 0; s.blendCntl = blendCntl; s.mask = mask
+            s.alphaTest = alphaTest ? 1 : 0; s.alphaOp = Int32(misc >> 8 & 7)
+            s.ownA = ownA ? 1 : 0; s.ownB = ownB ? 1 : 0; s.ownC = ownC ? 1 : 0
+            s.base = Int64(t.base); s.vramSize = Int64(Self.vramSize)
+            gpu.draw(e, s)
+            drawCount &+= 1
+            return
+        }
         var texels = [SIMD4<Float>](repeating: SIMD4(0, 0, 0, 1), count: 3)
         for y in minY...maxY {
             let py = Float(y) + center

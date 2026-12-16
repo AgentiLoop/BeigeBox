@@ -78,6 +78,19 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     public internal(set) var scratchWritebacks: UInt64 = 0
     /// 3D primitives (immediate packets) rasterized.
     public internal(set) var primitives3D: UInt64 = 0
+    /// Host-GPU (Metal) triangle rasterizer over VRAM; nil keeps every triangle on the CPU.
+    var metal3D: MetalRadeon3D?
+    /// Triangles whose bounding box is smaller than this stay on the CPU: a synchronous
+    /// Metal submit costs ~200 µs, which the CPU path matches at about 220×220 pixels
+    /// (measured, release build, blended flat triangles).
+    var metal3DMinimumPixels = 49152
+    /// Triangles rasterized by the host GPU.
+    public var gpuTriangleCount: Int { metal3D?.triangles ?? 0 }
+    /// Enable host-GPU rasterization of supported 3D triangles.
+    @discardableResult public func enableMetalDrawing() -> Bool {
+        if metal3D == nil { metal3D = MetalRadeon3D(pointer: vram, size: Self.vramSize) }
+        return metal3D != nil
+    }
     /// Called for every register write (offset, register-order value) when set; for
     /// bring-up traces (BEIGEBOX_RADEON_TRACE).
     public var writeTrace: ((Int, UInt32) -> Void)?

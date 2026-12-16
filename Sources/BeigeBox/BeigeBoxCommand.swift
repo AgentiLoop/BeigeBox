@@ -459,6 +459,9 @@ struct BeigeBoxCommand {
             if graphics == "mach", videoCard == .mach64 {
                 print(machine.video.enableMetalDrawing() ? "GPU drawing: Metal fills and copies enabled" : "GPU drawing: unavailable; CPU fallback")
             }
+            if let card = machine.radeon7000 {
+                print(card.enableMetalDrawing() ? "GPU drawing: Radeon 3D triangles on Metal" : "GPU drawing: unavailable; Radeon 3D on CPU")
+            }
             let shared = GuestFrame()
             let box = MachineBox(machine)
             let budget = steps
@@ -802,7 +805,7 @@ struct BeigeBoxCommand {
                         let reason = ticks != 0 && ticks == lastTicks ? "guest Ticks stopped" : pages.count == 1 ? "PC never left one page" : ""
                         let hostSeconds = max(0.001, ProcessInfo.processInfo.systemUptime - pacingFrom)
                         let ratio = Double(guestCycles) / rate / hostSeconds
-                        log("DRAW ENGINE: \(m.video.rectangleCount) commands, \(m.video.gpuRectangleCount) completed on GPU")
+                        log("DRAW ENGINE: \(m.video.rectangleCount) commands, \(m.video.gpuRectangleCount) completed on GPU" + (m.radeon7000.map { ", Radeon 3D primitives \($0.primitives3D), GPU triangles \($0.gpuTriangleCount)" } ?? ""))
                         log("HEALTH \(done / 1_000_000)M guest/wall \(String(format: "%.3f", ratio)) pc \(hex(c.pc)) 68k \(hex(c.gpr[24])) ticks \(ticks) (+\(ticks &- lastTicks)) ide0 [\(ide)] cdbs \(m.heathrow.mesh.cdbCount) cuda \(m.cuda.packetCount) rest 1/\(share) idle \(idleFrames) spread \(spread) paths \(repeats) woke \(wokeWorking)/\(wokeInput)/\(wokeSpread) pages \(pages.count) top \(top)" + (reason.isEmpty ? "" : " LOOP? \(reason)"))
                         if !reason.isEmpty && !flagged { log("LOOP? diagnostics:\n\(m.diagnostics())\nDIAG \(c.m68kState)") }
                         flagged = !reason.isEmpty

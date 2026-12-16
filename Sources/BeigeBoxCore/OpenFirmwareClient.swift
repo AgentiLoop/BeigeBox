@@ -92,11 +92,12 @@ public final class OpenFirmwareClient {
                                                   "/mac-io": 13, "/packages": 14,
                                                   "/packages/obp-tftp": 15, "/packages/mac-parts": 16,
                                                   "/options": 17, "/mmu": 18, "/aliases": 19, "/mac-io/nvram": 20, "/pci": 21,
-                                                  "/PowerPC,750": 22, "/mac-io/ata-4": 23, "/mac-io/ata-3": 24]
+                                                  "/PowerPC,750": 22, "/mac-io/ata-4": 23, "/mac-io/ata-3": 24,
+                                                  "/mac-io/bmac": 26]
     /// The mac-io controller is PCI device 16; its on-chip devices remain its children.
     private var parents: [UInt32: UInt32] = [2: 1, 3: 1, 4: 1, 5: 1, 6: 21,
                                              7: 13, 8: 13, 9: 13, 10: 13, 11: 13, 12: 13, 13: 21, 14: 1,
-                                             15: 14, 16: 14, 17: 1, 18: 1, 19: 1, 20: 13, 21: 1, 22: 1, 23: 13, 24: 13]
+                                             15: 14, 16: 14, 17: 1, 18: 1, 19: 1, 20: 13, 21: 1, 22: 1, 23: 13, 24: 13, 26: 13]
     /// Where this firmware puts the mac-io controller. A firmware assignment, not a
     /// measured board reset: `boot` programs the same value into Heathrow's BAR, and
     /// the /mac-io node publishes it as AAPL,address.
@@ -296,7 +297,18 @@ public final class OpenFirmwareClient {
             // Server 1.2's get_nvram_addr_offset reads reg[0]; ReadNVRAM uses
             // that offset with the same 16-byte stride HeathrowIO implements.
             20: ["name": text("nvram"), "device_type": text("nvram"),
-                 "reg": cell(0x6_0000) + cell(0x2_0000)]
+                 "reg": cell(0x6_0000) + cell(0x2_0000)],
+            // The BMAC Ethernet (BMAC.swift). Tiger's AppleBMacEthernet name-matches
+            // "bmac", maps reg entries 0-2 as controller, transmit DMA and receive DMA,
+            // and registers interrupts 0-2 as device, transmit DMA and receive DMA
+            // (BMacEnet.cpp start). Sources are this machine's wiring (Machine.swift).
+            26: ["name": text("bmac"), "device_type": text("network"), "compatible": text("bmac"),
+                 "reg": cell(BMAC.base) + cell(0x1000) + cell(0x8200) + cell(0x100) + cell(0x8300) + cell(0x100),
+                 "interrupts": cell(42) + cell(32) + cell(33),
+                 "AAPL,interrupts": cell(42) + cell(32) + cell(33),
+                 "built-in": [],
+                 "AAPL,address": cell(Self.platformIOBase + BMAC.base)
+                    + cell(Self.platformIOBase + 0x8200) + cell(Self.platformIOBase + 0x8300)]
         ]
         // The card's FCode publishes the attached display's EDID as "EDID" (ATIRage
         // makeExpansionROM); direct boot never runs that FCode. Tiger's ATI NDRV carries

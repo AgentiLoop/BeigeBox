@@ -1094,7 +1094,7 @@ final class DirectBootTests: XCTestCase {
         XCTAssertEqual(try service("child", [1], machine: machine, client: client), 2)
         // Check every root, PCI, mac-io and support-package sibling chain to its end.
         let children: [UInt32: [UInt32]] = [1: [2, 3, 4, 5, 14, 17, 18, 19, 21, 22],
-                                           21: [6, 13], 13: [7, 8, 9, 10, 11, 12, 20, 23, 24], 14: [15, 16]]
+                                           21: [6, 13], 13: [7, 8, 9, 10, 11, 12, 20, 23, 24, 26], 14: [15, 16]]
         for (parent, siblings) in children {
             for (index, handle) in siblings.enumerated() {
                 XCTAssertEqual(try service("parent", [handle], machine: machine, client: client), parent)

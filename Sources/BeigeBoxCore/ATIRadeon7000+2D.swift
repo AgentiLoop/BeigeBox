@@ -228,6 +228,12 @@ extension ATIRadeon7000 {
                 let sourceEnd = sourceStart + (rows.count - 1) * pitch + rowBytes
                 let targetEnd = targetStart + (rows.count - 1) * s.pitch + rowBytes
                 if sourceStart >= 0 && sourceEnd <= Self.vramSize && targetStart >= 0 && targetEnd <= Self.vramSize {
+                    if sourceEnd <= targetStart || targetEnd <= sourceStart {
+                        for row in 0..<rows.count {
+                            (vram + targetStart + row * s.pitch).update(from: vram + sourceStart + row * pitch, count: rowBytes)
+                        }
+                        return
+                    }
                     var bytes = [UInt8](repeating: 0, count: rowBytes * rows.count)
                     bytes.withUnsafeMutableBufferPointer { buffer in
                         for row in 0..<rows.count {

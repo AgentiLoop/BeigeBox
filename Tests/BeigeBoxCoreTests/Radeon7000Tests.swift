@@ -313,6 +313,41 @@ final class Radeon2DTests: XCTestCase {
         }
     }
 
+    func testDestinationReadingRopsMatchByteReferenceAtVRAMEnd() throws {
+        let size = ATIRadeon7000.vramSize
+        for (datatype, bpp) in [(UInt32(2), 1), (4, 2), (6, 4)] {
+            for slack in [0, 1] {
+                for masked in [false, true] {
+                    let c = ATIRadeon7000(agp: true)
+                    let base = size - 256 - 3 * bpp - slack
+                    for i in 0..<64 { c.vram[i] = UInt8(truncatingIfNeeded: i &* 37 &+ 11) }
+                    for i in 0..<64 { c.vram[256 + i] = UInt8(truncatingIfNeeded: i &* 53 &+ 7) }
+                    for i in (size - 1024)..<size { c.vram[i] = UInt8(truncatingIfNeeded: i &* 29 &+ 3) }
+                    let before = (0..<1024).map { c.vram[size - 1024 + $0] }
+                    let mask: UInt32 = 0x00FF_0F3C
+                    c.put(0x16E8, 0x1FFF_1FFF)
+                    c.put(0x16CC, mask)
+                    c.put(0x1404, UInt32(base)); c.put(0x1408, 256)
+                    c.put(0x15AC, 0); c.put(0x15B0, 256)
+                    c.put(0x146C, (masked ? 0x1266_30F3 : 0x5266_30F3) | datatype << 8)   // S xor D
+                    try c.writeCommandRegister(0x1590, 1 << 16 | 0, request: nil)
+                    try c.writeCommandRegister(0x1594, 0, request: nil)
+                    try c.writeCommandRegister(0x1598, 3 << 16 | 2, request: nil)
+                    var expected = before
+                    for row in 0..<2 { for col in 0..<3 { for k in 0..<bpp {
+                        let i = (1 + col) * bpp + k
+                        let src = UInt8(truncatingIfNeeded: row == 0 ? i &* 37 &+ 11 : i &* 53 &+ 7)
+                        let at = base + row * 256 + col * bpp + k - (size - 1024)
+                        let m = masked ? UInt8(truncatingIfNeeded: mask >> (8 * k)) : 0xFF
+                        expected[at] = ((src ^ before[at]) & m) | (before[at] & ~m)
+                    } } }
+                    XCTAssertEqual((0..<1024).map { c.vram[size - 1024 + $0] }, expected,
+                                   "bpp=\(bpp) slack=\(slack) masked=\(masked)")
+                }
+            }
+        }
+    }
+
     func testMonoHostDataExpansion() throws {
         let (m, c) = try card()
         // Host source (3), mono FG/BG (0), SRCCOPY, no brush, LSB-first bytes.

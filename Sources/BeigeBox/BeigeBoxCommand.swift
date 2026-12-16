@@ -1222,6 +1222,7 @@ struct BeigeBoxCommand {
     /// The line says which drew it, because the two are separate implementations of one
     /// picture (`Tests/BeigeBoxCoreTests/MetalScanoutTests.swift` checks that they agree).
     static func screenshot(_ machine: Machine, _ path: String) {
+        machine.radeon7000?.syncMetal("screenshot")
         guard let state = machine.displayState() else { print("Screenshot: CRTC disabled, nothing written"); return }
         print("Video: \(machine.displayCard.rawValue) \(state.width)x\(state.height) depth code \(state.depth)")
         if scanout == nil, let device = MTLCreateSystemDefaultDevice() {
@@ -1251,7 +1252,7 @@ struct BeigeBoxCommand {
         let cpu = machine.cpu
         print("Graphics: software INIT patches \(machine.softwareDrawingPatches), host QuickDraw spans \(machine.acceleratedSpans), Mach64 rectangles \(machine.video.rectangleCount)")
         if let card = machine.radeon7000 {
-            print("Radeon drawing: \(card.rectangles) 2D rectangles (\(card.gpuRectangleCount) on GPU), \(card.primitives3D) 3D primitives, \(card.gpuTriangleCount) GPU triangles (\(card.gpuTexturedTriangleCount) textured), \(card.gpuSubmissions) Metal submissions")
+            print("Radeon drawing: \(card.rectangles) 2D rectangles (\(card.gpuRectangleCount) on GPU), \(card.primitives3D) 3D primitives, \(card.gpuTriangleCount) GPU triangles (\(card.gpuTexturedTriangleCount) textured), \(card.gpuSubmissions) Metal submissions, emulator waited on the GPU \(card.gpuWaits) times")
             let reasons = card.metalFlushReasons.sorted { $0.value > $1.value }.prefix(8).map { "\($0.key) \($0.value)" }
             if !reasons.isEmpty { print("Radeon Metal flushes: " + reasons.joined(separator: ", ")) }
         }

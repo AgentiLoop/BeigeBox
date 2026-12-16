@@ -422,13 +422,40 @@ final class MetalRadeon3D {
         if texturing.enabled != 0 { texturedTriangles += 1 }
     }
     /// Runs every encoded triangle and waits, handing VRAM back to the emulation thread.
+    /// Commits the queued work without waiting: the GPU draws while the emulated CPU keeps
+    /// running. One queue executes command buffers in order, so later work sees earlier pixels.
     func flush() {
         guard let (command, encoder) = pending else { return }
         pending = nil
         encoder.endEncoding()
         command.commit()
-        command.waitUntilCompleted()
-        precondition(command.status == .completed, "Metal triangle failed: \(String(describing: command.error))")
+        inFlight = command
         submissions += 1
     }
+    /// Commits queued work and waits for everything committed: VRAM is then the CPU's.
+    func sync() {
+        flush()
+        guard let command = inFlight else { return }
+        inFlight = nil
+        touched = (Int.max, Int.min)
+        if command.status != .completed { command.waitUntilCompleted(); waits += 1 }
+        precondition(command.status == .completed, "Metal drawing failed: \(String(describing: command.error))")
+    }
+    /// Last committed command buffer (the queue is serial, so it completes last).
+    private var inFlight: MTLCommandBuffer?
+    /// True while any GPU work is queued or still running on VRAM.
+    var busy: Bool { pending != nil || inFlight != nil }
+    /// VRAM byte range [low, high) that queued or running work may read or write.
+    private var touched = (low: Int.max, high: Int.min)
+    func touch(_ low: Int, _ high: Int) { touched = (min(touched.low, low), max(touched.high, high)) }
+    /// Whether CPU access to [low, high) must wait for the GPU.
+    func overlaps(_ low: Int, _ high: Int) -> Bool {
+        if pending == nil, let command = inFlight, command.status == .completed {
+            inFlight = nil
+            touched = (Int.max, Int.min)
+        }
+        return busy && low < touched.high && high > touched.low
+    }
+    /// Times the emulation thread actually had to block on the GPU.
+    private(set) var waits = 0
 }

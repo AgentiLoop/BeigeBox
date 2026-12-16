@@ -83,28 +83,42 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     /// Triangles whose bounding box is smaller than this stay on the CPU: a synchronous
     /// Metal submit costs ~200 µs, which the CPU path matches at about 220×220 pixels
     /// (measured, release build, blended flat triangles).
-    var metal3DMinimumPixels = 49152
+    var metal3DMinimumPixels = 0
     /// Bilinear textured, blended triangles break even near a 96-pixel triangle (CPU 235 µs,
     /// GPU 253 µs); at 512 pixels the GPU is 10x faster (6.6 ms vs 0.67 ms).
-    var metal3DMinimumTexturedPixels = 12288
+    var metal3DMinimumTexturedPixels = 0
     /// Standalone 2D rectangles (nothing queued) go to the GPU from this many pixels: a
     /// 256x256 32-bit copy costs the CPU 289 µs and the GPU 314 µs, 512x512 1155 vs 638 µs.
     /// Inside a batch with queued GPU work every eligible rectangle is queued, which saves
     /// a ~200 µs flush.
-    var metal2DMinimumPixels = 98304
+    var metal2DMinimumPixels = 0
     /// Plain fills (no source or destination reads) never win standalone (512x512: CPU
     /// 329 µs, GPU 416 µs), so they only join an existing batch.
-    var metal2DMinimumFillPixels = Int.max
+    var metal2DMinimumFillPixels = 0
     /// Indirect buffers being run; while positive, GPU triangles accumulate in one
     /// Metal command buffer that is flushed before anything else can touch VRAM.
     var metalBatchDepth = 0
     /// Waits for queued GPU triangles. Every CPU-side VRAM access inside command
     /// processing calls this first; outside it nothing is ever left queued.
+    /// Hands queued GPU work to the GPU without waiting (end of a batch).
     func flushMetal3D(_ reason: @autoclosure () -> String = "other") {
         guard let gpu = metal3D, gpu.hasPendingWork else { return }
         metalFlushReasons[reason(), default: 0] += 1
         gpu.flush()
     }
+    /// Waits until the GPU is done with VRAM. Every CPU-side VRAM access calls this first.
+    @inline(__always) public func syncMetal(_ reason: @autoclosure () -> String = "cpu access") {
+        guard let gpu = metal3D, gpu.busy else { return }
+        if gpu.hasPendingWork { metalFlushReasons[reason(), default: 0] += 1 }
+        gpu.sync()
+    }
+    /// Waits only if [low, high) of VRAM may be read or written by queued GPU work.
+    @inline(__always) func syncMetal(_ low: Int, _ high: Int, _ reason: @autoclosure () -> String) {
+        guard let gpu = metal3D, gpu.busy, gpu.overlaps(low, high) else { return }
+        syncMetal(reason())
+    }
+    /// Times the emulation thread blocked on the GPU.
+    public var gpuWaits: Int { metal3D?.waits ?? 0 }
     /// Why queued GPU work was flushed (diagnostic, only counted when work was pending).
     public internal(set) var metalFlushReasons: [String: Int] = [:]
     /// Triangles rasterized by the host GPU.
@@ -221,9 +235,20 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         }
         let offset = address - memoryBase
         try validate(offset, width: width, limit: Self.apertureSize, write: false, register: false)
-        var value: UInt32 = 0
-        for lane in 0..<width { value = value << 8 | UInt32(vram[try pixelAddress(offset + UInt32(lane))]) }
-        return value
+        var addresses: (Int, Int, Int, Int) = (0, 0, 0, 0)
+        addresses.0 = try pixelAddress(offset)
+        if width > 1 { addresses.1 = try pixelAddress(offset + 1) }
+        if width > 2 { addresses.2 = try pixelAddress(offset + 2); addresses.3 = try pixelAddress(offset + 3) }
+        return withUnsafeBytes(of: addresses) { raw in
+            let lanes = raw.bindMemory(to: Int.self)
+            if metal3D?.busy == true {
+                let (low, high) = (0..<width).reduce((Int.max, Int.min)) { (min($0.0, lanes[$1]), max($0.1, lanes[$1] + 1)) }
+                syncMetal(low, high, "guest VRAM read")
+            }
+            var value: UInt32 = 0
+            for lane in 0..<width { value = value << 8 | UInt32(vram[lanes[lane]]) }
+            return value
+        }
     }
 
     public func memoryWrite(_ address: UInt32, width: Int, value: UInt32) throws {
@@ -236,9 +261,19 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         }
         let offset = address - memoryBase
         try validate(offset, width: width, limit: Self.apertureSize, write: true, register: false)
-        let addresses = try (0..<width).map { try pixelAddress(offset + UInt32($0)) }
-        for (lane, destination) in addresses.enumerated() {
-            vram[destination] = UInt8(truncatingIfNeeded: value >> ((width - 1 - lane) * 8))
+        // Resolve every lane before storing any (a faulting lane writes nothing), without
+        // allocating: this runs for every guest store into the frame buffer.
+        var addresses: (Int, Int, Int, Int) = (0, 0, 0, 0)
+        addresses.0 = try pixelAddress(offset)
+        if width > 1 { addresses.1 = try pixelAddress(offset + 1) }
+        if width > 2 { addresses.2 = try pixelAddress(offset + 2); addresses.3 = try pixelAddress(offset + 3) }
+        withUnsafeBytes(of: addresses) { raw in
+            let lanes = raw.bindMemory(to: Int.self)
+            if metal3D?.busy == true {
+                let (low, high) = (0..<width).reduce((Int.max, Int.min)) { (min($0.0, lanes[$1]), max($0.1, lanes[$1] + 1)) }
+                syncMetal(low, high, "guest VRAM write")
+            }
+            for lane in 0..<width { vram[lanes[lane]] = UInt8(truncatingIfNeeded: value >> ((width - 1 - lane) * 8)) }
         }
         drawCount &+= 1
     }

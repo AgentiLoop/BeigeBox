@@ -432,7 +432,7 @@ extension ATIRadeon7000 {
             drawCount &+= 1
             return
         }
-        flushMetal3D("triangle on CPU")   // the CPU raster reads and writes VRAM
+        syncMetal("triangle on CPU")   // the CPU raster reads and writes VRAM
         var texels = [SIMD4<Float>](repeating: SIMD4(0, 0, 0, 1), count: 3)
         for y in minY...maxY {
             let py = Float(y) + center
@@ -497,6 +497,12 @@ extension ATIRadeon7000 {
         g.stageCount = Int32(stages.count)
         g.tex = (tex[0], tex[1], tex[2]); g.stages = (list[0], list[1], list[2])
         g.ta = (ta[0], ta[1], ta[2]); g.tb = (tb[0], tb[1], tb[2]); g.tc = (tc[0], tc[1], tc[2])
+        // A non-nil result is always drawn: record what the GPU will read and write.
+        metal3D?.touch(max(0, targetStart), targetEnd + t.pitch)
+        for (_, x, _, _, _) in units {
+            let offset = Int(x.base - x.fbStart)
+            metal3D?.touch(offset, offset + x.height * x.pitch + 8 * x.pitch + x.width * x.bytes)
+        }
         return g
     }
 

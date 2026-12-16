@@ -138,6 +138,7 @@ extension ATIRadeon7000 {
         if address >= fbStart && address <= fbTop {
             let offset = Int(address - fbStart)
             guard offset + 4 <= Self.vramSize else { throw cpFault(String(format: "scratch write 0x%08X", address)) }
+            syncMetal(offset, offset + 4, "scratch write to VRAM")
             for i in 0..<4 { vram[offset + i] = UInt8(truncatingIfNeeded: word >> (8 * i)) }
         } else {
             let agpLoc = reg(0x14C), agpStart = (agpLoc & 0xFFFF) << 16, agpTop = (agpLoc >> 16) << 16 | 0xFFFF
@@ -232,7 +233,7 @@ extension ATIRadeon7000 {
         // CPU-side VRAM access flushes first, so "engine idle" already holds for the guest.
         if request != nil || !((0x1C00..<0x1E00).contains(offset) || offset == 0x26C0 || offset == 0x1720
             || Self.engineRegisters.contains(offset) || Self.queuedEngineWrites.contains(offset)) {
-            flushMetal3D(request != nil ? "capture" : String(format: "register 0x%04X", offset))
+            syncMetal(request != nil ? "capture" : String(format: "register 0x%04X", offset))
         }
         try captureDraw(request: draws ? request : nil,
                         command: ["kind": "register", "offset": offset, "value": word]) {
@@ -244,7 +245,7 @@ extension ATIRadeon7000 {
     func executePacket3(_ opcode: Int, _ body: [UInt32], request: String? = captureRequest) throws {
         if opcode == 0x10 { return } // NOP
         if request != nil || ![0x25, 0x29, 0x9A, 0x9B].contains(opcode) {
-            flushMetal3D(request != nil ? "capture" : String(format: "PACKET3 0x%02X", opcode))
+            syncMetal(request != nil ? "capture" : String(format: "PACKET3 0x%02X", opcode))
         }
         if let packetLog, packetsLogged < 4096 {
             packetsLogged += 1

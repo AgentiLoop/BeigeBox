@@ -52,6 +52,7 @@ final class RadeonMetal3DTests: XCTestCase {
             }
             drawnOnGPU = gpu.gpuTriangleCount
             XCTAssertEqual(cpu.gpuTriangleCount, 0)
+            gpu.syncMetal()
             for i in 0..<65536 where cpu.vram[i] != gpu.vram[i] {
                 XCTFail(String(format: "round %d endian %d tiled %d: byte 0x%X cpu %02X gpu %02X",
                                round, endian, tiled ? 1 : 0, i, cpu.vram[i], gpu.vram[i]))
@@ -109,6 +110,7 @@ final class RadeonMetal3DTests: XCTestCase {
                 try gpu.drawImmediate(body)
             }
             textured = gpu.metal3D?.texturedTriangles ?? 0
+            gpu.syncMetal()
             for i in 0..<0x80000 where cpu.vram[i] != gpu.vram[i] {
                 XCTFail(String(format: "round %d: byte 0x%X cpu %02X gpu %02X", round, i, cpu.vram[i], gpu.vram[i]))
                 break
@@ -173,6 +175,31 @@ final class RadeonMetal3DTests: XCTestCase {
         XCTAssertEqual(metal.triangles, 8)
         XCTAssertEqual(metal.submissions, 1)
         XCTAssertFalse(metal.hasPendingWork)
+        gpu.syncMetal()
         XCTAssertEqual((0..<0x10000).filter { cpu.vram[$0] != gpu.vram[$0] }.count, 0)
+    }
+
+    /// GPU work is committed without waiting; a guest frame-buffer store into pixels the
+    /// queued triangle draws must wait for it, so the guest's value wins exactly as on the
+    /// CPU, while a store elsewhere in VRAM does not wait.
+    func testGuestStoresWaitOnlyForOverlappingGPUWork() throws {
+        func run(_ gpu: Bool) throws -> ATIRadeon7000 {
+            let c = try card(endian: 0, tiled: false, gpu: gpu)
+            try c.write(offset: 0x10, width: 4, value: UInt32(0x9000_0000).byteSwapped)
+            try c.write(offset: 4, width: 4, value: UInt32(2).byteSwapped)
+            c.put(0x1C3C, 6 << 10 | 1); c.put(0x1C20, 0x2721_0000)
+            var body: [UInt32] = [6, 3 << 16 | 0x34]
+            for (x, y) in [(Float(0), Float(0)), (60, 0), (0, 60)] { body += [x, y, 0.2, 0.4, 0.6, 0.5].map(\.bitPattern) }
+            try c.drawImmediate(body)
+            try c.memoryWrite(0x9100_0000, width: 4, value: 0x0102_0304)        // far away: no wait
+            if gpu { XCTAssertEqual(c.gpuWaits, 0) }
+            try c.memoryWrite(0x9000_0000 + 10 * 256 + 40, width: 4, value: 0xCAFE_F00D)   // inside the triangle
+            _ = try c.memoryRead(0x9000_0000 + 20 * 256 + 20, width: 4)
+            c.syncMetal()
+            return c
+        }
+        let cpu = try run(false), gpu = try run(true)
+        XCTAssertEqual(gpu.gpuTriangleCount, 1)
+        XCTAssertEqual(memcmp(cpu.vram, gpu.vram, 0x20_0000), 0)
     }
 }

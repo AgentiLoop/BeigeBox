@@ -54,6 +54,7 @@ final class RadeonTigerReplayTests: XCTestCase {
                      list.count, cpuTime * 1000, gpuTime * 1000, gpu.gpuTriangleCount, gpu.metal3D?.submissions ?? 0))
         XCTAssertGreaterThan(gpu.gpuTriangleCount, 0)
         XCTAssertNotEqual(memcmp(cpu.vram, untouched.vram, ATIRadeon7000.vramSize), 0, "replay drew nothing")
+        gpu.syncMetal()
         XCTAssertEqual(memcmp(cpu.vram, gpu.vram, ATIRadeon7000.vramSize), 0)
     }
 }

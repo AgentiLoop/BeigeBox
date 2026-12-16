@@ -46,6 +46,7 @@ final class RadeonMetal2DTests: XCTestCase {
             let cpuError = Result { try cpu.drawRectangle() }, gpuError = Result { try gpu.drawRectangle() }
             XCTAssertEqual(String(describing: cpuError), String(describing: gpuError), "round \(round)")
             XCTAssertFalse(gpu.metal3D?.hasPendingWork ?? true)
+            gpu.syncMetal()
             for i in 0..<0x10_0000 where cpu.vram[i] != gpu.vram[i] {
                 XCTFail(String(format: "round %d master %08X: byte 0x%X cpu %02X gpu %02X", round, master, i, cpu.vram[i], gpu.vram[i]))
                 return
@@ -85,6 +86,7 @@ final class RadeonMetal2DTests: XCTestCase {
         XCTAssertEqual(metal.rectangles, 1)
         XCTAssertEqual(metal.triangles, 4)
         XCTAssertEqual(metal.submissions, 1)
+        gpu.syncMetal()
         XCTAssertEqual((0..<0x10000).filter { cpu.vram[$0] != gpu.vram[$0] }.count, 0)
     }
 
@@ -107,6 +109,7 @@ final class RadeonMetal2DTests: XCTestCase {
             return c
         }
         let a = try run(false), b = try run(true)
+        b.syncMetal()
         XCTAssertEqual((0..<0x9000).filter { a.vram[$0] != b.vram[$0] }.count, 0)
     }
 
@@ -141,6 +144,7 @@ final class RadeonMetal2DTests: XCTestCase {
             for c in [cpu, gpu] { for (r, v) in registers { c.put(r, v) } }
             let a = Result { try cpu.drawRectangle() }, b = Result { try gpu.drawRectangle() }
             XCTAssertEqual(String(describing: a), String(describing: b), "round \(round)")
+            gpu.syncMetal()
             for i in 0..<0x10_0000 where cpu.vram[i] != gpu.vram[i] {
                 XCTFail(String(format: "round %d master %08X: byte 0x%X cpu %02X gpu %02X", round, master, i, cpu.vram[i], gpu.vram[i]))
                 return
@@ -181,6 +185,7 @@ final class RadeonMetal2DTests: XCTestCase {
         XCTAssertEqual(metal.uploadedRectangles, 1)
         XCTAssertEqual(metal.triangles, 4)
         XCTAssertEqual(metal.submissions, 1)
+        gpu.syncMetal()
         XCTAssertEqual((0..<0x10000).filter { cpu.vram[$0] != gpu.vram[$0] }.count, 0)
     }
 }

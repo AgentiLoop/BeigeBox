@@ -207,16 +207,18 @@ extension ATIRadeon7000 {
         if let gpu = metal3D, let rect = metalRectangle(s, x0: x0, y0: y0, w: w, h: h),
            gpu.hasPendingWork || Int(rect.cols) * Int(rect.rows)
                >= (s.needsS || s.needsD ? metal2DMinimumPixels : metal2DMinimumFillPixels) {
+            touch(rect, source: rect.needsS != 0)
             gpu.rectangle(rect)
             return
         }
         if let gpu = metal3D, s.needsS, let rect = metalRectangle(s, x0: x0, y0: y0, w: w, h: h, systemSource: true),
            gpu.hasPendingWork || Int(rect.cols) * Int(rect.rows) >= metal2DMinimumPixels,
            let source = try systemSource(s, rect, w: w, h: h) {
+            touch(rect, source: false)
             gpu.rectangle(rect, source: source)
             return
         }
-        flushMetal3D("2D on CPU")   // the CPU paths below read and write VRAM
+        syncMetal("2D on CPU")   // the CPU paths below read and write VRAM
         if !s.needsS && !s.needsD && (!s.needsP || m >> 4 & 0xF == 13) {
             let left = max(x0, s.clip.left), right = min(x0 + w, s.clip.right)
             let top = max(y0, s.clip.top), bottom = min(y0 + h, s.clip.bottom)
@@ -421,7 +423,18 @@ extension ATIRadeon7000 {
     }
     /// HOST_DATA0–7 and HOST_DATA_LAST (0x17C0–0x17E0): source pixels for the pending
     /// host blit, rows padded to whole dwords.
+    /// Records the VRAM rows a GPU rectangle reads and writes (whole 8-row blocks when tiled).
+    private func touch(_ r: MetalRadeon3D.Rect2D, source: Bool) {
+        func span(_ base: Int64, _ pitch: Int32, _ tiled: Int32, _ y: Int32, _ x: Int32) {
+            let p = Int(pitch), top = Int(y + r.row0), bottom = top + Int(r.rows)
+            let first = tiled != 0 ? top / 8 * 8 : top, last = tiled != 0 ? (bottom / 8 + 1) * 8 : bottom + 1
+            metal3D?.touch(max(0, Int(base) + first * p), Int(base) + last * p + Int(x + r.col0 + r.cols) * Int(r.bpp))
+        }
+        span(r.dst, r.pitch, r.tiled, r.y0, r.x0)
+        if source { span(r.src, r.srcPitch, r.srcTiled, r.sy, r.sx) }
+    }
     func hostData(_ word: UInt32) throws {
+        syncMetal("host data")
         guard var h = host else { throw engineFault(String(format: "host data 0x%08X with no host blit", word)) }
         let s = try setup()
         let mono = master >> 12 & 3 != 3

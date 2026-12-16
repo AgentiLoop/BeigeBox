@@ -285,6 +285,62 @@ final class Radeon2DTests: XCTestCase {
         try pio(0x52CC_36F1); try pio(16 << 22); try pio(0); try pio(0 << 16 | 6); try pio(1 << 16 | 1)
         XCTAssertEqual(px(c, 0, 6) & 0xFF, 1)
     }
+    func testCopyAndFillPixelEquivalence() throws {
+        let (m, c) = try card()
+        let base = 1024, pitch = 256, size = 32768
+        let initial = (0..<size).map { UInt8(truncatingIfNeeded: ($0 * 37) ^ ($0 >> 5)) }
+        let pattern: UInt32 = 0xA15C_37E9
+        for (datatype, bpp) in [(2, 1), (4, 2), (6, 4)] {
+            for tiled in [false, true] {
+                func address(_ x: Int, _ y: Int) -> Int {
+                    let relative = y * pitch + x * bpp
+                    return base + (tiled ? ATIRadeon7000.macroTiled(relative, pitch: pitch) : relative)
+                }
+                let surface = UInt32(pitch / 64) << 22 | UInt32(base >> 10) | (tiled ? 0x4000_0000 : 0)
+                try w(m, 0x1428, surface); try w(m, 0x142C, surface)
+                for endian in 0..<4 {
+                    let lane = [0, 1, 3, 2][endian]
+                    try w(m, 0x15D4, UInt32(endian))
+                    for mask: UInt32 in [0xFFFF_FFFF, 0x005A_C3F0, 0] {
+                        for rop: UInt32 in [0xCC, 0xF0, 0x66] {
+                            for i in 0..<size { c.vram[i] = initial[i] }
+                            var expected = initial
+                            // Overlap in both axes; scissors leave untouched edges.
+                            for row in 0..<3 { for col in 0..<13 {
+                                let x = 5 + col, y = 2 + row
+                                guard x >= 7, x < 16, y >= 3, y < 5 else { continue }
+                                let src = address(3 + col, 1 + row), dst = address(x, y)
+                                for k in 0..<bpp {
+                                    let source = initial[(src + k) ^ lane], old = initial[dst + k]
+                                    let result = rop == 0xCC ? source : rop == 0xF0
+                                        ? UInt8(truncatingIfNeeded: pattern >> (8 * k)) : source ^ old
+                                    let bits = UInt8(truncatingIfNeeded: mask >> (8 * k))
+                                    expected[dst + k] = result & bits | old & ~bits
+                                }
+                            } }
+                            let master = UInt32(0x1200_30DB) | UInt32(datatype) << 8 | rop << 16
+                            try w(m, 0x146C, master)
+                            try w(m, 0x16CC, mask); try w(m, 0x147C, pattern)
+                            try w(m, 0x16EC, 3 << 16 | 7); try w(m, 0x16F0, 5 << 16 | 16)
+                            try w(m, 0x1590, 3 << 16 | 1); try w(m, 0x1594, 5 << 16 | 2)
+                            try w(m, 0x1598, 13 << 16 | 3)
+                            XCTAssertEqual((0..<size).map { c.vram[$0] }, expected,
+                                           "bpp=\(bpp) tiled=\(tiled) endian=\(endian) mask=\(mask) rop=\(rop)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testEveryRopTruthTable() {
+        let p: UInt32 = 0xF0F0_F0F0, s: UInt32 = 0xCCCC_CCCC, d: UInt32 = 0xAAAA_AAAA
+        for rop in UInt32(0)...255 {
+            XCTAssertEqual(ATIRadeon7000.rop3(rop, p, s, d), rop * 0x0101_0101)
+        }
+    }
+
+
 
     func testRop3Formula() {
         XCTAssertEqual(ATIRadeon7000.rop3(0xCC, 0, 0x1234, 0xFFFF), 0x1234)

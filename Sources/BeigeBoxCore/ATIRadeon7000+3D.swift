@@ -231,8 +231,12 @@ extension ATIRadeon7000 {
         if wordAddress >= t.fbStart, wordAddress <= t.fbTop - 3,
            Int(wordAddress - t.fbStart) <= Self.vramSize - 4 {
             let offset = Int(wordAddress - t.fbStart)
-            for k in 0..<t.bytes {
-                raw |= UInt32(vram[offset + (((linear + k) & 3) ^ t.formatEndian)]) << (8 * k)
+            if t.bytes == 4 && t.formatEndian == 0 {
+                raw = UInt32(littleEndian: UnsafeRawPointer(vram + offset).loadUnaligned(as: UInt32.self))
+            } else {
+                for k in 0..<t.bytes {
+                    raw |= UInt32(vram[offset + (((linear + k) & 3) ^ t.formatEndian)]) << (8 * k)
+                }
             }
         } else if wordAddress < t.fbStart || wordAddress > t.fbTop {
             let word = try systemWord(wordAddress, cache: &cache)

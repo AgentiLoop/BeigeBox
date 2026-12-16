@@ -425,6 +425,25 @@ final class Radeon2DTests: XCTestCase {
         }
     }
 
+    func testLargeVRAMCopyWithTinyOrEmptyClip() throws {
+        let (m, c) = try card()
+        let initial = (0..<16384).map { UInt8(truncatingIfNeeded: $0 * 37 + ($0 >> 5)) }
+        for i in initial.indices { c.vram[i] = initial[i] }
+        try w(m, 0x146C, 0x52CC_36FB)
+        try w(m, 0x1590, 3 << 16 | 2); try w(m, 0x1594, 5 << 16 | 4)
+        try w(m, 0x16EC, 5 << 16 | 7); try w(m, 0x16F0, 7 << 16 | 9)
+        try w(m, 0x1598, 4096 << 16 | 4096)
+        var expected = initial
+        for y in 5..<7 { for x in 7..<9 { for k in 0..<4 {
+            expected[y * 1024 + x * 4 + k] = initial[(y - 2) * 1024 + (x - 2) * 4 + k]
+        } } }
+        XCTAssertEqual((0..<initial.count).map { c.vram[$0] }, expected)
+        try w(m, 0x16EC, 0); try w(m, 0x16F0, 1 << 16 | 1)
+        try w(m, 0x1598, 4096 << 16 | 4096)
+        XCTAssertEqual((0..<initial.count).map { c.vram[$0] }, expected)
+        XCTAssertEqual(c.rectangles, 2)
+    }
+
     func testEveryRopTruthTable() {
         let p: UInt32 = 0xF0F0_F0F0, s: UInt32 = 0xCCCC_CCCC, d: UInt32 = 0xAAAA_AAAA
         for rop in UInt32(0)...255 {

@@ -586,6 +586,27 @@ final class Radeon3DTests: XCTestCase {
         }
     }
 
+    func testBlended32BitTargetReadsDestinationAtVRAMEnd() throws {
+        let end = ATIRadeon7000.vramSize
+        let initial = (0..<32).map { UInt8($0 * 5 + 17) }
+        let source: [UInt8] = [0xA0, 0x20, 0x40, 0x80] // B, G, R, A
+        for endian: UInt32 in 0...3 {
+            let c = card(endian: endian)
+            let lane = [0, 1, 3, 2][Int(endian)]
+            c.put(0x1C3C, 6 << 10 | 1)
+            c.put(0x1C20, 0x2121_0000) // ONE source + ONE destination
+            c.put(0x1C40, UInt32(end - 16))
+            for i in initial.indices { c.vram[end - 32 + i] = initial[i] }
+            try quad(c, color: 0x8040_20A0)
+            var expected = initial
+            for x in 0..<4 { for k in 0..<4 {
+                let at = 16 + x * 4 + (k ^ lane)
+                expected[at] = UInt8(min(255, Int(source[k]) + Int(initial[at])))
+            } }
+            XCTAssertEqual((0..<32).map { c.vram[end - 32 + $0] }, expected, "endian=\(endian)")
+        }
+    }
+
     func testVRAMTextureMatchesAGPForEverySupportedFormatAndByteOrder() throws {
         let local = card(endian: 0), remote = card(endian: 0)
         let data = (0..<2048).map { UInt8(truncatingIfNeeded: $0 * 37 + ($0 >> 3)) }

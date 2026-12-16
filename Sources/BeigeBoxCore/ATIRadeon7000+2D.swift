@@ -200,6 +200,20 @@ extension ATIRadeon7000 {
             let top = max(y0, s.clip.top), bottom = min(y0 + h, s.clip.bottom)
             guard left < right, top < bottom else { return }
             let color = Self.rop3(s.rop, s.needsP ? reg(0x147C) : 0, 0, 0)
+            if !s.tiled {
+                let rowBytes = (right - left) * s.bpp
+                let start = s.dst + top * s.pitch + left * s.bpp
+                let end = start + (bottom - top - 1) * s.pitch + rowBytes
+                if s.pitch >= rowBytes && start >= 0 && end <= Self.vramSize {
+                    for x in 0..<(right - left) {
+                        writePixel(start + x * s.bpp, s.bpp, color)
+                    }
+                    for row in 1..<(bottom - top) {
+                        (vram + start + row * s.pitch).update(from: vram + start, count: rowBytes)
+                    }
+                    return
+                }
+            }
             for y in top..<bottom {
                 for x in left..<right {
                     writePixel(address(s.dst, s.pitch, s.tiled, x: x, y: y, bpp: s.bpp), s.bpp, color)

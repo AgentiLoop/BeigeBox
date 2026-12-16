@@ -333,6 +333,48 @@ final class Radeon2DTests: XCTestCase {
         }
     }
 
+    func testDestinationIndependentFillsMatchByteReference() throws {
+        let (m, c) = try card()
+        let pitch = 256, pattern: UInt32 = 0xA15C_37E9
+        for base in [1024, ATIRadeon7000.vramSize - 1024] {
+            let start = base - 32, end = min(base + 4096, ATIRadeon7000.vramSize)
+            let initial = (start..<end).map { UInt8(truncatingIfNeeded: ($0 * 37) ^ ($0 >> 5)) }
+            for (datatype, bpp) in [(2, 1), (4, 2), (6, 4)] {
+                for tiled in [false, true] {
+                    let surface = UInt32(pitch / 64) << 22 | UInt32(base >> 10) | (tiled ? 0x4000_0000 : 0)
+                    try w(m, 0x142C, surface)
+                    for clip in [(0, 0, 64, 16), (7, 3, 16, 5), (30, 8, 40, 10)] {
+                        for mask: UInt32 in [.max, 0x005A_C3F0] {
+                            for rop: UInt32 in [0x00, 0x0F, 0xF0, 0xFF] {
+                                for i in start..<end { c.vram[i] = initial[i - start] }
+                                var expected = initial
+                                let result: UInt32 = rop == 0 ? 0 : rop == 0x0F ? ~pattern : rop == 0xF0 ? pattern : .max
+                                for y in 2..<6 { for x in 5..<18 {
+                                    guard x >= clip.0, x < clip.2, y >= clip.1, y < clip.3 else { continue }
+                                    let relative = y * pitch + x * bpp
+                                    let address = base + (tiled ? ATIRadeon7000.macroTiled(relative, pitch: pitch) : relative)
+                                    guard address + bpp <= ATIRadeon7000.vramSize else { continue }
+                                    for k in 0..<bpp {
+                                        let index = address + k - start
+                                        let bits = UInt8(truncatingIfNeeded: mask >> (8 * k))
+                                        expected[index] = UInt8(truncatingIfNeeded: result >> (8 * k)) & bits | expected[index] & ~bits
+                                    }
+                                } }
+                                try w(m, 0x146C, 0x1200_30DA | UInt32(datatype) << 8 | rop << 16)
+                                try w(m, 0x16CC, mask); try w(m, 0x147C, pattern)
+                                try w(m, 0x16EC, UInt32(clip.1 << 16 | clip.0))
+                                try w(m, 0x16F0, UInt32(clip.3 << 16 | clip.2))
+                                try w(m, 0x1594, 5 << 16 | 2); try w(m, 0x1598, 13 << 16 | 4)
+                                XCTAssertEqual((start..<end).map { c.vram[$0] }, expected,
+                                               "base=\(base) bpp=\(bpp) tiled=\(tiled) clip=\(clip) mask=\(mask) rop=\(rop)")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testEveryRopTruthTable() {
         let p: UInt32 = 0xF0F0_F0F0, s: UInt32 = 0xCCCC_CCCC, d: UInt32 = 0xAAAA_AAAA
         for rop in UInt32(0)...255 {

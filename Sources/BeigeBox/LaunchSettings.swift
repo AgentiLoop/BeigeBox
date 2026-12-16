@@ -85,6 +85,65 @@ struct LaunchSettings: Codable, Equatable {
         }
     }
 
+    /// A documented way to run one system (README "Running each system", Docs/Radeon7000.md).
+    /// Paths are relative to the repository; a disk, CD or NVRAM file that is not there
+    /// leaves the current choice alone, and nil keeps whatever disk or CD is chosen.
+    struct Preset {
+        let title: String
+        let rom: String
+        var ramMiB = 256
+        var cpuSpeed = "1"
+        var videoCard = "mach64"
+        var display = ""
+        var network = true
+        var disk: String?
+        var cdrom: String?
+        var nvram: String?
+        /// `--direct-boot flat` with these `--boot-args`.
+        var directBootArgs: String?
+    }
+
+    private static let romV3 = "roms/1997-11 - 78F57389 - Power Mac G3 (v3).ROM"
+    private static let tigerArgs = "/boot-disk:3,\\mach_kernel -v -f rd=disk0s3"
+    static let presets = [
+        Preset(title: "Mac OS 8.1 – 9.2.2", rom: romV3, display: "xhd"),
+        Preset(title: "Rhapsody DR2", rom: "roms/1997-11 - 79D68D63 - Power Mac G3 desktop.ROM", cpuSpeed: "4.5",
+               network: false, disk: "disks/RhapsodyDR2-macside-1GiB.img",
+               cdrom: "cds/rhapsody_dr2_ppc-desktop-fixed.iso", nvram: "disks/RhapsodyDR2-macside-1GiB.nvram"),
+        Preset(title: "Mac OS X Server 1.2v3", rom: romV3, cpuSpeed: "4.5",
+               disk: "disks/MacOSXServer12-installed.img", nvram: "disks/MacOSXServer12-installed.nvram"),
+        Preset(title: "Mac OS X 10.4 Tiger", rom: romV3, ramMiB: 512, cpuSpeed: "4.5", directBootArgs: tigerArgs),
+        Preset(title: "Mac OS X 10.4.11 Tiger (Radeon 7000)", rom: romV3, ramMiB: 512, cpuSpeed: "4.5",
+               videoCard: "radeon7000", directBootArgs: tigerArgs)]
+
+    /// Set everything a preset decides for the next Start; boot options it does not use are cleared.
+    mutating func apply(_ preset: Preset) {
+        func existing(_ path: String?) -> String? {
+            path.map(Self.absolutePath).flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
+        }
+        rom = existing(preset.rom) ?? rom
+        ramMiB = preset.ramMiB
+        cpuSpeed = preset.cpuSpeed
+        jit = true
+        hostRoutines = false
+        graphics = "mach"
+        display = preset.display
+        network = preset.network
+        if let disk = existing(preset.disk) { self.disk = disk }
+        if let cd = existing(preset.cdrom) { cdrom = cd; physicalCD = nil; scsiCD = nil }
+        if preset.nvram != nil { nvram = existing(preset.nvram) ?? nvram }
+        survey = nil
+        for key in ["--direct-boot", "--boot-args", "--boot-device", "--boot-file", "--boot-command",
+                    "--verbose-boot", "--disk-unit", "--cdrom-channel", "--new-disk-mib", "--ethernet"] {
+            other[key] = nil
+        }
+        other["--video-card"] = preset.videoCard == "mach64" ? nil : preset.videoCard
+        if let args = preset.directBootArgs {
+            other["--direct-boot"] = "flat"
+            other["--boot-args"] = args
+        }
+    }
+
     /// The command line of a live run with these settings.
     var arguments: [String] {
         var args: [String] = []

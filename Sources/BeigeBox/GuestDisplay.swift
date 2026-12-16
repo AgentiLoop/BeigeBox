@@ -601,6 +601,9 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             item("Reset", #selector(reset)),
             .separator(),
             item(Self.nextStart, nil),
+            submenu("Presets", LaunchSettings.presets.indices.map {
+                item(LaunchSettings.presets[$0].title, #selector(applyPreset(_:)), tag: $0)
+            }),
             item("ROM…", #selector(chooseROM)),
             submenu("Memory", LaunchSettings.memorySizes.map { item("\($0) MB", #selector(setMemory(_:)), tag: $0) }),
             speedMenu(),
@@ -803,6 +806,12 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     @objc private func setVideoCard(_ sender: NSMenuItem) {
         guard let value = sender.representedObject as? String else { return }
         change { $0.other["--video-card"] = value }
+    }
+
+    /// Machine ▸ Presets: one documented set-up per system, for the next Start.
+    @objc private func applyPreset(_ sender: NSMenuItem) {
+        guard LaunchSettings.presets.indices.contains(sender.tag) else { return }
+        change { $0.apply(LaunchSettings.presets[sender.tag]) }
     }
 
     private func change(_ edit: (inout LaunchSettings) -> Void) {

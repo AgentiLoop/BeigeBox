@@ -229,6 +229,46 @@ final class Radeon2DTests: XCTestCase {
         XCTAssertEqual((0..<4).map { px(c, $0, 0) & 0xFF }, [1, 1, 2, 3])
     }
 
+    func testSystemMemoryBlitSourceMatchesByteReference() throws {
+        func memory(_ address: UInt32) -> UInt32 { address &* 0x9E37_79B9 ^ 0x5A5A_0F0F }
+        for endian: UInt32 in 0...3 {
+            for source: UInt32 in [0x2000_0FE0, 0x2000_0FE2] {    // aligned, then unaligned
+                let c = ATIRadeon7000(agp: true)
+                var reads = 0
+                c.put(0x148, 0x01FF_0000)
+                c.put(0x14C, 0x2FFF_2000)
+                c.agpTranslate = { $0 &+ 0x10_0000 }
+                c.systemMemory = { reads += 1; return memory($0) }
+                c.put(0x16E8, 0x1FFF_1FFF)
+                c.put(0x16CC, 0xFFFF_FFFF)
+                c.put(0x142C, 4 << 22)                    // dst pitch 256 bytes, offset 0
+                c.put(0x1428, 4 << 22)
+                c.put(0x15AC, source)
+                c.put(0x15B0, 64)
+                c.put(0x146C, 0x52CC_36F3)                // memory source, SRCCOPY, 32bpp
+                c.put(0x15D4, endian)
+                try c.writeCommandRegister(0x1590, 1 << 16 | 2, request: nil)
+                try c.writeCommandRegister(0x1594, 2 << 16 | 1, request: nil)
+                try c.writeCommandRegister(0x1598, 3 << 16 | 2, request: nil)
+                let lane = [0, 1, 3, 2][Int(endian)]
+                for row in 0..<2 { for col in 0..<3 {
+                    let a = source &+ UInt32((2 + row) * 64 + (1 + col) * 4)
+                    var expected: UInt32 = 0
+                    for k in 0..<4 {
+                        let address = (a &+ UInt32(k)) ^ UInt32(lane)
+                        let physical = (address & ~0xFFF) - 0x2000_0000 + 0x10_0000
+                        let word = memory(physical | address & 0xFFC)
+                        expected |= (word >> ((3 - (address & 3)) * 8) & 255) << (8 * UInt32(k))
+                    }
+                    let at = (1 + row) * 256 + (2 + col) * 4
+                    let actual = (0..<4).reduce(UInt32(0)) { $0 | UInt32(c.vram[at + $1]) << (8 * $1) }
+                    XCTAssertEqual(actual, expected, "endian=\(endian) source=\(source) row=\(row) col=\(col)")
+                } }
+                if endian == 0 && source & 3 == 0 { XCTAssertEqual(reads, 6, "one read per aligned pixel") }
+            }
+        }
+    }
+
     func testMonoHostDataExpansion() throws {
         let (m, c) = try card()
         // Host source (3), mono FG/BG (0), SRCCOPY, no brush, LSB-first bytes.

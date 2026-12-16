@@ -604,6 +604,10 @@ final class Radeon3DTests: XCTestCase {
                 expected[at] = UInt8(min(255, Int(source[k]) + Int(initial[at])))
             } }
             XCTAssertEqual((0..<32).map { c.vram[end - 32 + $0] }, expected, "endian=\(endian)")
+            // ZERO source + ONE destination: every covered pixel is unchanged.
+            c.put(0x1C20, 0x2120_0000)
+            try quad(c, color: 0)
+            XCTAssertEqual((0..<32).map { c.vram[end - 32 + $0] }, expected, "no-op blend, endian=\(endian)")
         }
     }
 

@@ -452,7 +452,11 @@ extension ATIRadeon7000 {
         var old: UInt32 = 0
         let pixelMask: UInt32 = t.bytes == 4 ? .max : 0xFFFF
         if blend || mask & pixelMask != pixelMask {
-            for k in 0..<t.bytes { old |= UInt32(vram[(linear + k) ^ t.endian]) << (8 * k) }
+            if t.bytes == 4 && t.endian == 0 && linear & 3 == 0 {
+                old = UInt32(littleEndian: UnsafeRawPointer(vram + linear).loadUnaligned(as: UInt32.self))
+            } else {
+                for k in 0..<t.bytes { old |= UInt32(vram[(linear + k) ^ t.endian]) << (8 * k) }
+            }
         }
         var out = src
         if blend {

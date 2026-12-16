@@ -285,9 +285,18 @@ extension ATIRadeon7000 {
                     for col in columns {
                         let a = UInt32(truncatingIfNeeded: src + (sy + row) * pitch + (sx + col) * s.bpp)
                         var v: UInt32 = 0
-                        // An aligned, unswapped 32-bit pixel is one big-endian system word.
-                        if s.bpp == 4 && endian == 0 && a & 3 == 0 && (a < fbStart || a > fbTop) {
-                            v = try systemWord(a, cache: &cache).byteSwapped
+                        // A pixel inside one system dword is read once; the 2-bit lane swap
+                        // keeps every byte in that dword. The frame-buffer range is 64 KB aligned.
+                        if Int(a & 3) + s.bpp <= 4 && (a < fbStart || a > fbTop) {
+                            let word = try systemWord(a, cache: &cache)
+                            if s.bpp == 4 && endian == 0 {
+                                v = word.byteSwapped
+                            } else {
+                                for k in 0..<s.bpp {
+                                    let lane = (Int(a & 3) + k) ^ endian
+                                    v |= (word >> ((3 - lane) * 8) & 255) << (8 * k)
+                                }
+                            }
                         } else {
                             for k in 0..<s.bpp { v |= UInt32(try cardByte((a &+ UInt32(k)) ^ UInt32(endian), cache: &cache)) << (8 * k) }
                         }

@@ -444,6 +444,42 @@ final class Radeon2DTests: XCTestCase {
         XCTAssertEqual(c.rectangles, 2)
     }
 
+    func testLinearCopiesWithUnalignedOffsetsAndOverlappingRows() throws {
+        let (m, c) = try card()
+        for nearEnd in [false, true] {
+            let base = nearEnd ? ATIRadeon7000.vramSize - 128 : 1024
+            let start = base - 32, end = min(base + 2048, ATIRadeon7000.vramSize)
+            let initial = (start..<end).map { UInt8(truncatingIfNeeded: $0 * 29 + ($0 >> 4)) }
+            for (datatype, bpp) in [(2, 1), (4, 2), (6, 4)] {
+                for (srcPitch, dstPitch) in [(0, 0), (7, 11), (67, 79)] {
+                    for reverse in [false, true] {
+                        let src = base + (reverse ? 9 : 1), dst = base + (reverse ? 1 : 9)
+                        for i in start..<end { c.vram[i] = initial[i - start] }
+                        var expected = initial
+                        for row in 1..<4 { for col in 2..<9 {
+                            let source = src + (row + 1) * srcPitch + (col + 1) * bpp
+                            let target = dst + (row + 2) * dstPitch + (col + 3) * bpp
+                            guard target + bpp <= ATIRadeon7000.vramSize else { continue }
+                            for k in 0..<bpp {
+                                expected[target + k - start] = source + k < ATIRadeon7000.vramSize
+                                    ? initial[source + k - start] : 0
+                            }
+                        } }
+                        try w(m, 0x146C, 0x52CC_30FB | UInt32(datatype) << 8)
+                        try w(m, 0x15D4, 0)
+                        try w(m, 0x15AC, UInt32(src)); try w(m, 0x15B0, UInt32(srcPitch))
+                        try w(m, 0x1404, UInt32(dst)); try w(m, 0x1408, UInt32(dstPitch))
+                        try w(m, 0x16EC, 3 << 16 | 5); try w(m, 0x16F0, 6 << 16 | 12)
+                        try w(m, 0x1590, 1 << 16 | 1); try w(m, 0x1594, 3 << 16 | 2)
+                        try w(m, 0x1598, 11 << 16 | 5)
+                        XCTAssertEqual((start..<end).map { c.vram[$0] }, expected,
+                                       "nearEnd=\(nearEnd) bpp=\(bpp) pitches=\(srcPitch),\(dstPitch) reverse=\(reverse)")
+                    }
+                }
+            }
+        }
+    }
+
     func testEveryRopTruthTable() {
         let p: UInt32 = 0xF0F0_F0F0, s: UInt32 = 0xCCCC_CCCC, d: UInt32 = 0xAAAA_AAAA
         for rop in UInt32(0)...255 {

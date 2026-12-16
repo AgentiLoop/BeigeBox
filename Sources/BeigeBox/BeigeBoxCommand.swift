@@ -375,6 +375,17 @@ struct BeigeBoxCommand {
                     if lines == ofLogLines { print("OF: further client interface calls not printed") }
                 }
             firmware = client
+            // A guest restart runs the real ROM, which cannot boot this medium (it plays the
+            // death chime): load it again the same way instead.
+            let bootURL = URL(fileURLWithPath: (medium as NSString).expandingTildeInPath), bootArguments = options["--boot-args"] ?? ""
+            machine.afterReset = { m in
+                print(directBootAgain?(m) == true ? "RESET: direct boot loaded again" : "RESET: direct boot failed; the ROM runs instead")
+            }
+            directBootAgain = { m in
+                guard let (again, _) = try? OpenFirmwareClient.boot(machine: m, image: bootURL, mode: kind, arguments: bootArguments) else { return false }
+                firmware = again
+                return true
+            }
             print("Direct boot: \(loaded.partition.description)")
             print("Direct boot: \(loaded.mode.rawValue), \(loaded.bytes) bytes read, entry \(hex(loaded.entry)), "
                   + "client interface at \(hex(client.handlerAddress)), stack \(hex(client.stackPointer))")
@@ -649,6 +660,7 @@ struct BeigeBoxCommand {
                                     drawn = m.displayDrawCount
                                     shared.publish(m.displayState(), drew: true)
                                     log("RESET: guest restarted the machine (CUDA reset command), \(resets) so far")
+
                                     keepNVRAM(m)
                                     continue
                                 }
@@ -1221,6 +1233,7 @@ struct BeigeBoxCommand {
     /// The host's Open Firmware client interface while --direct-boot is in use, so that the
     /// run's summary can report what the loaded program asked of it.
     static var firmware: OpenFirmwareClient?
+    nonisolated(unsafe) static var directBootAgain: ((Machine) -> Bool)?
 
     /// Write the guest's screen to a PNG. The GPU draws it with the same pipeline and the
     /// same shader the live window uses (`MetalScanout.render`, no window needed); the

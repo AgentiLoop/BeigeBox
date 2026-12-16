@@ -296,7 +296,10 @@ public final class Machine {
         resetCount += 1
         cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset(); usb?.reset(); rage128Pro?.reset(); radeon7000?.reset(); uniNorth?.reset()
         viaPhase = 0; ethernetPhase = 0; videoBlank = false
+        afterReset?(self)
     }
+    /// Called after every reset (the guest restarting the machine), e.g. to redo a direct boot.
+    public var afterReset: ((Machine) -> Void)?
 
     public private(set) var serialOutput: [UInt8] = []
 
@@ -341,7 +344,11 @@ public final class Machine {
         // While CUDA is mid-transfer, slices stay at 64: its byte handshake with the guest's
         // driver stalls (and ADB input dies) when it is serviced only every 256 instructions.
         while remaining > 0 && !poweredOff {
-            let slice = min(remaining, compiled && !cuda.busy ? jitSliceLength : 64)
+            // Long slices only outside ROM code: the ROM's power-on self test fails into the
+            // death chime (as after a guest restart) when devices are serviced every 256
+            // instructions. Mac OS X runs from RAM, so it keeps the faster slices.
+            let inROM = cpu.pc >= 0xFF80_0000
+            let slice = min(remaining, compiled && !inROM && !cuda.busy ? jitSliceLength : 64)
             let startCycles = cpu.elapsedCycles
             var executed = 0
             while executed < slice {

@@ -157,8 +157,10 @@ extension ATIRadeon7000 {
         .configuration("Radeon 7000 CP: \(what)")
     }
 
-    /// Create REQUEST to capture the next CP draw. Existing .json/.vram files are
-    /// the pre-draw state; .after.json/.after.vram retain its result (including errors).
+    /// Create REQUEST to capture the next CP draw. An empty request captures any draw;
+    /// JSON {"watchStart": byteOffset, "watchLength": byteCount} waits for a change
+    /// in that VRAM range. Off-target commands execute normally and leave it armed.
+    /// .json/.vram hold pre-draw state; .after.json/.after.vram hold its result.
     static let captureRequest = ProcessInfo.processInfo.environment["BEIGEBOX_RADEON_CAPTURE"]
 
     func captureDraw(request: String?, command: [String: Any], operation: () throws -> Void) throws {
@@ -166,26 +168,49 @@ extension ATIRadeon7000 {
             try operation()
             return
         }
-        func snapshot(_ suffix: String, error: Error? = nil) throws {
+        struct Watch: Decodable {
+            let watchStart: Int
+            let watchLength: Int
+        }
+        let requestData = try Data(contentsOf: URL(fileURLWithPath: request))
+        let watch = requestData.isEmpty ? nil : try JSONDecoder().decode(Watch.self, from: requestData)
+        if let watch {
+            guard watch.watchStart >= 0, watch.watchStart < Self.vramSize,
+                  watch.watchLength > 0, watch.watchLength <= Self.vramSize - watch.watchStart else {
+                throw cpFault("capture watch range outside VRAM")
+            }
+        }
+        func state(error: Error? = nil) -> [String: Any] {
             var state = command
             state["registers"] = stride(from: 0, to: 0x10000, by: 4).map { reg($0) }
             state["primitives"] = primitives3D
             state["rectangles"] = rectangles
+            if let watch {
+                state["watchStart"] = watch.watchStart
+                state["watchLength"] = watch.watchLength
+            }
             if let error { state["error"] = String(describing: error) }
-            try Data(bytes: vram, count: Self.vramSize)
-                .write(to: URL(fileURLWithPath: request + suffix + ".vram"), options: .atomic)
+            return state
+        }
+        // Retain pre-state in memory until we know whether this command matches.
+        // This full VRAM copy is deliberately limited to an armed diagnostic request.
+        let before = Data(bytes: vram, count: Self.vramSize)
+        let beforeState = state()
+        var operationError: Error?
+        do { try operation() } catch { operationError = error }
+        if let watch, operationError == nil {
+            let end = watch.watchStart + watch.watchLength
+            guard (watch.watchStart..<end).contains(where: { before[$0] != vram[$0] }) else { return }
+        }
+        func snapshot(_ suffix: String, bytes: Data, state: [String: Any]) throws {
+            try bytes.write(to: URL(fileURLWithPath: request + suffix + ".vram"), options: .atomic)
             try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
                 .write(to: URL(fileURLWithPath: request + suffix + ".json"), options: .atomic)
         }
-        try snapshot("")
+        try snapshot("", bytes: before, state: beforeState)
+        try snapshot(".after", bytes: Data(bytes: vram, count: Self.vramSize), state: state(error: operationError))
         try FileManager.default.removeItem(atPath: request)
-        do {
-            try operation()
-        } catch {
-            try snapshot(".after", error: error)
-            throw error
-        }
-        try snapshot(".after")
+        if let operationError { throw operationError }
     }
 
     func writeCommandRegister(_ offset: Int, _ word: UInt32, request: String? = captureRequest) throws {

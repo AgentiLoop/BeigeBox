@@ -37,6 +37,8 @@ public final class Heathrow: MemoryMappedDevice {
         var image = Array(nvram[0x1800..<0x2000])
         func word(_ offset: Int) -> Int { Int(image[offset]) << 8 | Int(image[offset + 1]) }
         guard word(0) == 0x1275, image[2] == 5 else {
+            // Blank NVRAM has no loader arguments, so there is no -v to remove.
+            if !enabled { return }
             throw EmulationError.configuration("Verbose boot requires initialized Open Firmware NVRAM; boot once with Verbose Boot set to Default")
         }
         var strings: [[UInt8]] = []

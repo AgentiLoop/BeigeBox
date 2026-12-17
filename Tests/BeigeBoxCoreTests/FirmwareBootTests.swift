@@ -76,6 +76,9 @@ final class FirmwareBootTests: XCTestCase {
     func testVerboseBootFileArgumentsAndInvalidNVRAM() throws {
         let heathrow = Heathrow()
         XCTAssertThrowsError(try heathrow.configureVerboseBoot(true))
+        let blank = heathrow.nvram
+        try heathrow.configureVerboseBoot(false)
+        XCTAssertEqual(heathrow.nvram, blank)
         try heathrow.configureFirmwareBoot(device: "ide1/@0:9", file: "kernel -v -s rd=sd0")
         try heathrow.configureVerboseBoot(false)
         XCTAssertEqual(string(heathrow.nvram, 1), "kernel -s rd=sd0")

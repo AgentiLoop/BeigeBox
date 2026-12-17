@@ -209,6 +209,7 @@ public final class Machine {
         guard let multiprocessor else { return nil }
         let cores = secondaryCores.enumerated().map { k, core in
             "cpu\(k + 1) \(multiprocessor.running[k + 1] ? "running" : "stopped") retired \(core.retired) PC=\(String(format: "%08X", core.pc))"
+                + (core.jit == nil ? "" : " JIT \(core.jitCounts.compiled) blocks, \(core.jitCounts.instructions) instructions (\(String(format: "%.1f", Double(core.jitCounts.instructions) * 100 / Double(max(1, core.retired))))%)")
         }
         let hooks = multiprocessor.taken.sorted { $0.key < $1.key }.map { String(format: "%X", $0.key) + "×\($0.value)" }
         return "Processors: \(secondaryCores.count + 1); " + cores.joined(separator: "; ")

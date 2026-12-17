@@ -394,6 +394,8 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         0x188,  // memory-controller latch Tiger's ATIRadeon driver writes (0x007C0000) after
                 // ~30 min of a live session; stored and read back, no timing model.
         0x154,  // MEM_INIT_LAT_TIMER: per-client memory latency timers (Tiger writes 0x77777777); stored only.
+        0x18C,  // memory-controller register next to 0x188; Tiger's driver writes 0x66000000 in a
+                // live session (stopped one 2026-12-17); stored and read back, no timing model.
         0x140, 0x144, 0x158, // MEM_CNTL, MEM_TIMING_CNTL, MEM_SDRAM_MODE_REG (read as programmed; 0 at reset)
         0x210, 0x300, // CRTC_VLINE_CRNT_VLINE, CRTC2_* (read by the NDRV; stored)
         // Command processor configuration. Stored only: the CP does not execute, so a

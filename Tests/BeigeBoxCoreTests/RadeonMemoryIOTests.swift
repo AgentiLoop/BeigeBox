@@ -32,6 +32,12 @@ final class RadeonMemoryIOTests: XCTestCase {
         try card.memoryWrite(base + 0x154, width: 4, value: 0x7777_7777)
         XCTAssertEqual(try card.memoryRead(base + 0x154, width: 4), 0x7777_7777)
     }
+    /// A live Tiger session stopped here: the driver writes 0x66000000 to 0x18C.
+    func testMemoryController0x18CIsStored() throws {
+        let card = try mapped()
+        try card.memoryWrite(base + 0x18C, width: 4, value: 0x6600_0000)
+        XCTAssertEqual(try card.memoryRead(base + 0x18C, width: 4), 0x6600_0000)
+    }
     func testMemoryDriveStrengthPreservesByteLanesAndIndirectAccess() throws {
         let card = try mapped()
         try card.memoryWrite(base + 0x17C, width: 4, value: 0x1234_5678)

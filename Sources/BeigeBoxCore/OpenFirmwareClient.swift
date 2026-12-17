@@ -506,16 +506,23 @@ public final class OpenFirmwareClient {
             }
             self.log?("Forth output: " + String(asciiOf: bytes))
         }
+        // The console frame buffer is the selected card's (above), not always the Mach64's.
+        // It is reached physically: the client's own MMU setup need not map it.
+        let framebufferEnd = UInt64(framebuffer) + UInt64(Self.displayWidth * Self.displayHeight * Self.displayDepth / 8)
         forth.read = { [unowned machine] address, width in
-            guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize)
-                || (address >= Self.displayFramebufferBase && UInt64(address) + UInt64(width) <= UInt64(Self.displayFramebufferBase) + UInt64(Self.displayWidth * Self.displayHeight * Self.displayDepth / 8)) else {
+            if address >= framebuffer && UInt64(address) + UInt64(width) <= framebufferEnd {
+                return try machine.bus.read(address, width: width)
+            }
+            guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize) else {
                 throw Forth.Fault(code: -9, description: "Forth read outside RAM")
             }
             return try machine.cpu.load(address, width)
         }
         forth.write = { [unowned machine] address, width, value in
-            guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize)
-                || (address >= Self.displayFramebufferBase && UInt64(address) + UInt64(width) <= UInt64(Self.displayFramebufferBase) + UInt64(Self.displayWidth * Self.displayHeight * Self.displayDepth / 8)) else {
+            if address >= framebuffer && UInt64(address) + UInt64(width) <= framebufferEnd {
+                return try machine.bus.write(address, width: width, value: value)
+            }
+            guard UInt64(address) + UInt64(width) <= UInt64(machine.bus.ramSize) else {
                 throw Forth.Fault(code: -9, description: "Forth write outside RAM")
             }
             try machine.cpu.store(address, width, value)
@@ -559,7 +566,8 @@ public final class OpenFirmwareClient {
                             log: ((String) -> Void)? = nil) throws -> (OpenFirmwareClient, Loaded) {
         let medium = try BlockImage(url: url, readOnly: true)
         let map = try ApplePartitionMap(image: medium)
-        guard let partition = map.first(type: "Apple_Rhapsody_Loader") else {
+        // An installed Mac OS X Server 1.2 disk carries the same SecondaryLoader typed Apple_Loader.
+        guard let partition = map.first(type: "Apple_Rhapsody_Loader") ?? map.first(type: "Apple_Loader") else {
             throw EmulationError.configuration("\(url.lastPathComponent) has no Apple_Rhapsody_Loader partition: "
                 + map.entries.map(\.type).joined(separator: ", "))
         }
@@ -950,6 +958,7 @@ public final class OpenFirmwareClient {
                 log?("call-method \(method) failed: \(fault.description)")
             } catch {
                 results = [UInt32(bitPattern: -9)]
+                log?("call-method \(method) failed: \(error)")
             }
         case "instance-to-package":
             guard args.count == 1, returns == 1 else { cpu.gpr[3] = .max; return }

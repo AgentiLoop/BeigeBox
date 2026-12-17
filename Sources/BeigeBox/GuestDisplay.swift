@@ -141,6 +141,9 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private var shownSize = CGSize.zero
     private var title = ""
     private var diagnostic: NSTextField?
+    /// The guest has shown a picture this run: losing it later is the guest turning its
+    /// display off (Energy Saver display sleep), which guest mouse or key input wakes.
+    private var hadVideo = false
     /// Receives host keyboard and mouse input (the machine's CUDA/ADB controller).
     var input: Cuda?
     /// The options this run started with, and the ones the menus and toolbar have chosen
@@ -216,7 +219,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         view.delegate = self
         view.autoresizingMask = [.width, .height]
         window.contentView = view
-        let diagnostic = NSTextField(wrappingLabelWithString: "")
+        let diagnostic = PassThroughLabel(wrappingLabelWithString: "")
         diagnostic.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
         diagnostic.textColor = .white
         diagnostic.backgroundColor = NSColor(white: 0.12, alpha: 1)
@@ -302,12 +305,18 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
             let status = shared.status
             let stopped = status.hasPrefix("STOP:")
             let hasVideo = shared.hasVideo
+            if hasVideo { hadVideo = true }
             diagnostic?.isHidden = hasVideo && !stopped
+            // Only a stop report is selectable (to copy it); otherwise a click anywhere,
+            // including on this text, reaches the view and captures the mouse.
+            diagnostic?.isSelectable = stopped
             if !hasVideo || stopped {
+                let asleep = hadVideo && !stopped
                 diagnostic?.stringValue = "BeigeBox — host diagnostics (not guest video)\n\n"
-                    + (hasVideo ? "Emulation halted.\n\n" : "Guest video is unavailable.\n\n")
+                    + (hasVideo ? "Emulation halted.\n\n" : asleep ? "The guest has turned its display off (display sleep).\n\n" : "Guest video is unavailable.\n\n")
                     + status
                     + (stopped ? "\n\nEmulation has stopped; this is not a successful reboot."
+                       : asleep ? "\n\nClick here to capture the mouse, then move it or press a key to wake the display."
                                : "\n\nWaiting for the guest to enable its display.")
                 if stopped, view?.captured == true { view?.releaseInput() }
             }
@@ -1183,4 +1192,11 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         let hint = view?.captured == true ? "(esc)ape key exits mouse" : ""
         if hintLabel?.stringValue != hint { hintLabel?.stringValue = hint }
     }
+}
+
+/// The window's diagnostic text. Unless it is selectable (a stop report to copy), clicks on
+/// it go to the guest view beneath, which captures the mouse: a centred text field that
+/// took the click left a guest whose display had gone to sleep unreachable.
+final class PassThroughLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { isSelectable ? super.hitTest(point) : nil }
 }

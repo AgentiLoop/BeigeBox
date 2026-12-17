@@ -138,6 +138,9 @@ public final class PowerPC750 {
     public var hostCallAddress: UInt32 = 1
     public var hostCall: ((PowerPC750) -> Void)?
     public var softwareDrawing = false
+    /// Called after this processor's tlbie or tlbia: the bus broadcasts them, so the other
+    /// processors of a multiprocessor machine drop their translations too.
+    var onTLBInvalidate: (() -> Void)?
     public internal(set) var softwareDrawingPatches = 0
 
     var reservation: UInt32? = nil
@@ -330,6 +333,15 @@ public final class PowerPC750 {
         let before = decrementer, after = before &- UInt32(truncatingIfNeeded: ticks)
         if before & 0x8000_0000 == 0 && (ticks > UInt64(before) || after & 0x8000_0000 != 0) { decrementerPending = true }
         decrementer = after
+    }
+
+    /// Take `other`'s clock: elapsed cycles, the time base and the phase towards its next
+    /// tick. For a processor starting beside one that is running.
+    func alignTime(with other: PowerPC750) {
+        elapsedCycles = other.elapsedCycles
+        cyclePhase = other.cyclePhase
+        tbPhase = other.tbPhase
+        timeBase = other.timeBase
     }
 
     private func advanceTimers(_ ticks: UInt64) {
@@ -637,7 +649,7 @@ public final class PowerPC750 {
         case 54, 86, 246, 278, 982: // dcbst, dcbf, dcbtst, dcbt, icbi: no caches modeled
             if xo == 54 || xo == 86 || xo == 982 { _ = try? translate(ea, kind: .read) }
         case 470: try supervisor() // dcbi
-        case 306, 370: try supervisor(); flushTLB() // tlbie, tlbia
+        case 306, 370: try supervisor(); flushTLB(); onTLBInvalidate?() // tlbie, tlbia
         case 310, 438: // eciwx, ecowx
             guard ear & 0x8000_0000 != 0 else { throw PPCInterrupt.dsi(dar: ea, dsisr: 0x0010_0000) }
             throw stop(i, "External control (eciwx/ecowx) not implemented")

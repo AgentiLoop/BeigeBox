@@ -7,6 +7,10 @@ import Foundation
 public final class Machine {
     public let bus: MemoryBus
     public let cpu: PowerPC750
+    /// Processors beyond `cpu`, which a Beige G3 never had (`addProcessors`, Multiprocessor.swift).
+    public private(set) var secondaryCores: [PowerPC750] = []
+    /// Starts the extra processors and carries interrupts between them; nil with one processor.
+    private(set) var multiprocessor: Multiprocessor?
     public let grackle = Grackle()
     public let heathrow = Heathrow()
     public let pciMemory = PCIMemorySpace()
@@ -142,6 +146,73 @@ public final class Machine {
             self.serialOutput.append(byte)
             if self.serialOutput.count > 65536 { self.serialOutput.removeFirst(32768) }
         }
+    }
+
+    /// Give the board `total` processors, 1 to 4, before it starts. The extra ones share the
+    /// bus and memory and stay stopped until the guest starts them; only Mac OS X 10.4.11's
+    /// kernel knows how (Multiprocessor.swift), so any other system runs on the first alone.
+    public func addProcessors(_ total: Int) throws {
+        guard (1...4).contains(total) else { throw EmulationError.configuration("--cpus requires 1, 2, 3 or 4") }
+        guard total > 1, secondaryCores.isEmpty else { return }
+        secondaryCores = (1..<total).map { _ in
+            let core = PowerPC750(bus: bus, usesCoreClock: cpu.usesCoreClock)
+            core.timeBaseDivider = cpu.timeBaseDivider
+            core.pllConfiguration = cpu.pllConfiguration
+            if cpu.jit != nil { core.enableJIT() }
+            return core
+        }
+        let multiprocessor = Multiprocessor(cores: [cpu] + secondaryCores)
+        multiprocessor.interruptChanged = { [unowned self] index in
+            let pending = self.multiprocessor?.pending[index] == true
+            if index == 0 { cpu.externalInterrupt = heathrow.interruptPending || pending } else { secondaryCores[index - 1].externalInterrupt = pending }
+        }
+        self.multiprocessor = multiprocessor
+        // A tlbie on the bus reaches every processor's translation buffer.
+        for core in [cpu] + secondaryCores {
+            core.onTLBInvalidate = { [unowned self, unowned core] in
+                if cpu !== core { cpu.flushTLB() }
+                for other in secondaryCores where other !== core { other.flushTLB() }
+            }
+        }
+    }
+
+    /// Run extra processor `index` until its clock reaches the first processor's: the same
+    /// guest time each, so their time bases stay level (Multiprocessor.swift).
+    private func runSecondary(_ core: PowerPC750, index: Int, compiled: Bool, multiprocessor: Multiprocessor) throws {
+        let end = cpu.elapsedCycles
+        while core.elapsedCycles < end {
+            let budget = Int(clamping: end - core.elapsedCycles)
+            let enabled = core.msr & PowerPC750.msrEE != 0
+            if core.msr & PowerPC750.msrPOW != 0 && core.hid0 & 0x00C0_0000 != 0,
+               !(enabled && (core.externalInterrupt || core.decrementerPending)) {
+                let divider = core.usesCoreClock ? PowerPC750.cyclesPerTimeBaseTick : UInt64(core.timeBaseDivider)
+                let untilTimer = enabled ? max(1, UInt64(core.decrementer) * divider) : UInt64(budget)
+                core.skipTime(min(budget, Int(clamping: untilTimer)))
+                continue
+            }
+            if Multiprocessor.watches(core.pc), multiprocessor.take(core, index: index) { continue }
+            #if arch(arm64)
+            if compiled, let jit = core.jitReference, let host = core.codeAtPC() {
+                let count = jit._withUnsafeGuaranteedRef { $0.run(core, host: host, pc: core.pc, limit: budget) }
+                if let fault = core.jitFault { core.jitFault = nil; throw fault }
+                if count > 0 { continue }
+            }
+            #endif
+            try core.step()
+        }
+        path |= 1 << UInt64((core.pc >> 4) & 63)
+    }
+
+    /// One line on the extra processors for a run's summary: which the guest started, what
+    /// each retired and the kernel entry points the host took part in. Nil with one processor.
+    public var processorReport: String? {
+        guard let multiprocessor else { return nil }
+        let cores = secondaryCores.enumerated().map { k, core in
+            "cpu\(k + 1) \(multiprocessor.running[k + 1] ? "running" : "stopped") retired \(core.retired) PC=\(String(format: "%08X", core.pc))"
+        }
+        let hooks = multiprocessor.taken.sorted { $0.key < $1.key }.map { String(format: "%X", $0.key) + "×\($0.value)" }
+        return "Processors: \(secondaryCores.count + 1); " + cores.joined(separator: "; ")
+            + "; IOCPUs \(multiprocessor.processors.count); kernel hooks " + (hooks.isEmpty ? "none" : hooks.joined(separator: " "))
     }
 
     /// Attach a disk or CD image to IDE `channel` (0 or 1), unit 0 (master) or 1 (slave).
@@ -295,6 +366,8 @@ public final class Machine {
         resetRequested = false
         resetCount += 1
         cpu.reset(); grackle.reset(); heathrow.reset(); video.reset(); cuda.reset(); usb?.reset(); rage128Pro?.reset(); radeon7000?.reset(); uniNorth?.reset()
+        for core in secondaryCores { core.reset() }
+        multiprocessor?.reset()
         viaPhase = 0; ethernetPhase = 0; videoBlank = false
         afterReset?(self)
     }
@@ -323,7 +396,11 @@ public final class Machine {
     /// interpreting it. Setting it has no effect on a host that cannot do that.
     public var compilesBlocks: Bool {
         get { cpu.jit != nil }
-        set { if newValue { cpu.enableJIT() } else { cpu.disableJIT() } }
+        set {
+            for core in [cpu] + secondaryCores {
+                if newValue { core.enableJIT() } else { core.disableJIT() }
+            }
+        }
     }
     public var acceleratedSpans: UInt64 { guestRoutines.runs[QuickDrawAcceleration.routine.name] ?? 0 }
 
@@ -366,6 +443,10 @@ public final class Machine {
                     executed += waiting
                     continue
                 }
+                if let multiprocessor, Multiprocessor.watches(cpu.pc), multiprocessor.take(cpu, index: 0) {
+                    executed += 1
+                    continue
+                }
                 if (routines || compiled), (cpu.hostCall == nil || cpu.pc != cpu.hostCallAddress),
                    let host = cpu.codeAtPC() {
                     if routines, cpu.hostCall == nil,
@@ -388,6 +469,11 @@ public final class Machine {
                 executed += 1
             }
 
+            if let multiprocessor {
+                for (k, core) in secondaryCores.enumerated() where multiprocessor.running[k + 1] {
+                    try runSecondary(core, index: k + 1, compiled: compiled, multiprocessor: multiprocessor)
+                }
+            }
             remaining -= slice
             path |= 1 << UInt64((cpu.pc >> 4) & 63)
             let cycles = cpu.elapsedCycles - startCycles
@@ -445,6 +531,9 @@ public final class Machine {
         let wasBlank = video.inVerticalBlank
         let startCycles = cpu.elapsedCycles
         cpu.skipTime(count)
+        if let multiprocessor {
+            for (k, core) in secondaryCores.enumerated() where multiprocessor.running[k + 1] { core.skipTime(count) }
+        }
         let cycles = cpu.elapsedCycles - startCycles
         advanceVIA(cycles)
         cuda.tick(Int(clamping: cycles))
@@ -517,6 +606,6 @@ public final class Machine {
         // Without it Tiger's vblank-paced gamma fades never finish: the CLUT stays a solid
         // fade colour and the driver gamma-corrects the colour cursor into that colour.
         if let card = radeon7000 { heathrow.setInterrupt(Self.radeon7000Interrupt, card.interruptAsserted) }
-        cpu.externalInterrupt = heathrow.interruptPending
+        cpu.externalInterrupt = heathrow.interruptPending || multiprocessor?.pending[0] == true
     }
 }

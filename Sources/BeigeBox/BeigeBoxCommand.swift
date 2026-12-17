@@ -46,7 +46,7 @@ struct BeigeBoxCommand {
     }
 
     /// Every option that takes a value (`--survey` and `--display` take none).
-    nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--disk-mode", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--video-card", "--cpu-speed", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--verbose-boot", "--nvram", "--usb-storage"]
+    nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--disk-mode", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--video-card", "--cpu-speed", "--cpus", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--verbose-boot", "--nvram", "--usb-storage"]
 
     static func run() throws {
         if CommandLine.arguments.count == 1, Bundle.main.bundleURL.pathExtension == "app" {
@@ -123,6 +123,10 @@ struct BeigeBoxCommand {
                            leaves the guest as the interpreter would. Names: \(GuestRoutines.catalogue.map(\.name).joined(separator: ", "))
               --jit on|off  compile guest code to host code instead of interpreting it,
                            default off. Same guest behaviour, instruction for instruction.
+              --cpus 1|2|3|4  processors on the board, default 1. Like the AGP slot, this is a
+                           convenience the real Beige G3 lacks: the others are started by Mac
+                           OS X 10.4.11 (direct boot) only, and take turns with the first on
+                           one host thread (Docs/Multiprocessor.md).
               --cpu-speed 1|1.5|2|4.5|8  guest processor speed, default 1: 33.41 million instructions
                            a guest second; 2 is 66.82 million. The guest's clock, sound and
                            devices keep real time; the host does the extra work. 4.5 (150.35
@@ -261,6 +265,11 @@ struct BeigeBoxCommand {
         let machine = try Machine(rom: Array(data), ramSize: ramMiB * 1024 * 1024, instructionsPerTimeBaseTick: perTick)
         try machine.selectDisplay(videoCard)
         print("Video card: \(videoCard.rawValue)")
+        if let cpus = options["--cpus"] {
+            guard let total = Int(cpus) else { throw EmulationError.configuration("--cpus requires 1, 2, 3 or 4") }
+            try machine.addProcessors(total)
+            print("Processors: \(total)")
+        }
         // Keep firmware settings beside the hard disk by default, so an installer's
         // boot-device and nvramrc survive GUI relaunches and removal of the install CD.
         // An explicit file still overrides the disk-associated NVRAM.
@@ -1216,11 +1225,13 @@ struct BeigeBoxCommand {
                 print("  \(hex(pc)): \(hex(instruction))")
             }
             dump(cpu)
+            if let processors = machine.processorReport { print(processors) }
             summary(machine, started); dumpDiag()
             report(bus)
             exit(2)
         }
         dump(cpu)
+        if let processors = machine.processorReport { print(processors) }
         summary(machine, started); dumpDiag()
         report(bus)
         if let path = options["--screenshot"] { screenshot(machine, path) }

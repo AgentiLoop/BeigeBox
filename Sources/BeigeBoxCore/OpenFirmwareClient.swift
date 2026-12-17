@@ -393,6 +393,16 @@ public final class OpenFirmwareClient {
             properties[6]?.removeValue(forKey: "interrupts")
             properties[6]?.removeValue(forKey: "AAPL,interrupts")
         }
+        // The extra processors of `Machine.addProcessors`, beside the first: each a cpu node
+        // whose reg is its number, which is what gives the kernel one IOCPU each.
+        for number in 1..<(machine.secondaryCores.count + 1) {
+            let package = UInt32(40 + number)
+            properties[package] = properties[22]
+            properties[package]?["reg"] = cell(UInt32(number))
+            properties[package]?["state"] = text("stopped")
+            packagePaths["/PowerPC,750@\(number)"] = package
+            parents[package] = 1
+        }
         chosenMemory = openDevice("/memory")
         properties[2]?["memory"] = cell(chosenMemory)
         // IEEE 1275-1994 3.5: /chosen's stdout is the console's open instance. It is how

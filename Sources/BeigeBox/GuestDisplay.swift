@@ -622,6 +622,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             item("ROM…", #selector(chooseROM)),
             submenu("Memory", LaunchSettings.memorySizes.map { item("\($0) MB", #selector(setMemory(_:)), tag: $0) }),
             speedMenu(),
+            submenu("Processors", (1...4).map { item($0 == 1 ? "1 (Beige G3)" : "\($0)", #selector(setProcessors(_:)), tag: $0) }),
             submenu("Turbo (Next Start)", LaunchSettings.turboModes.map {
                 item("\($0.1) (\($0.0))", #selector(setTurbo(_:)), tag: $0.0)
             }),
@@ -740,6 +741,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         case #selector(start): return !starting && !changingCD
         case #selector(setMemory(_:)): check(menuItem.tag == settings.ramMiB)
         case #selector(setTurbo(_:)): check(menuItem.tag == settings.turboLevel)
+        case #selector(setProcessors(_:)): check(menuItem.tag == Int(settings.other["--cpus"] ?? "1"))
         case #selector(setSpeed(_:)): check(value == settings.cpuSpeed)
         case #selector(setVideoCard(_:)): check(value == (settings.other["--video-card"] ?? "mach64"))
         case #selector(setGraphics(_:)): check(value == settings.graphics)
@@ -989,6 +991,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     }
 
     @objc private func setTurbo(_ sender: NSMenuItem) { change { $0.turbo = sender.tag } }
+    @objc private func setProcessors(_ sender: NSMenuItem) { change { $0.other["--cpus"] = sender.tag == 1 ? nil : String(sender.tag) } }
     @objc private func setMemory(_ sender: NSMenuItem) { change { $0.ramMiB = sender.tag } }
     @objc private func setSpeed(_ sender: NSMenuItem) { change { $0.cpuSpeed = sender.representedObject as? String ?? "1" } }
     @objc private func setGraphics(_ sender: NSMenuItem) { change { $0.graphics = sender.representedObject as? String ?? "mach" } }

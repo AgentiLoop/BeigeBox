@@ -208,7 +208,13 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         window.contentAspectRatio = NSSize(width: 4, height: 3)
         let view = GuestView(frame: window.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 640, height: 480), device: device)
         view.onKey = { [weak self] code, down in self?.shared.noteInput(); self?.input?.key(code, down: down) }
-        view.onMouse = { [weak self] dx, dy, buttons in self?.shared.noteInput(); self?.input?.mouse(dx: dx, dy: dy, buttons: buttons) }
+        view.onMouse = { [weak self] dx, dy, buttons in
+            guard let self else { return }
+            shared.noteInput()
+            input?.mouse(dx: dx, dy: dy, buttons: buttons)
+            // A display the guest put to sleep wakes only for a brisk movement (Cuda.nudge).
+            if hadVideo, !shared.hasVideo, dx != 0 || dy != 0 { input?.nudge() }
+        }
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         // Not animated: the emulation asks for a redraw when the guest's picture has moved,

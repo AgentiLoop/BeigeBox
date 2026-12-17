@@ -61,7 +61,7 @@ public final class Cuda {
         autopoll = false; oneSecondMode = 0; secondTimer = 0; pollTimer = 0; settle = nil
         adb = ADBBus()
         inputLock.lock()
-        hostKeys = []; heldKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; mouseButtons = 0
+        hostKeys = []; heldKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; mouseButtons = 0; nudges = []
         inputLock.unlock()
         via.inputB = 0xFF
     }
@@ -148,6 +148,8 @@ public final class Cuda {
     private var heldKeys: Set<UInt8> = []
     private var hostButtons: [UInt8] = []
     private var hostDX = 0, hostDY = 0
+    /// Horizontal moves each sent in an autopoll packet of their own (`nudge`).
+    private var nudges: [Int] = []
     private var mouseButtons: UInt8 = 0
     /// Guest cycles accumulated since the last autopoll deadline (visible for tests).
     var pollTimer = 0
@@ -181,6 +183,16 @@ public final class Cuda {
         inputLock.unlock()
     }
 
+    /// Move the pointer 40 counts right and back, in two packets (thread-safe). With its display
+    /// asleep, Mac OS X 10.4 wakes it only for pointer motion of 20 counts within 50 ms
+    /// (IOHIDFamily-172.8 IOHIDSystem::relativePointerEventGated, kIOHIDRelativeTickleThresholdPixel),
+    /// which ordinary host mouse movement spread over 11 ms polls does not reach.
+    public func nudge() {
+        inputLock.lock()
+        if nudges.isEmpty { nudges = [40, -40] }
+        inputLock.unlock()
+    }
+
     private func autopollInput() {
         inputLock.lock(); defer { inputLock.unlock() }
         if !hostKeys.isEmpty {
@@ -188,6 +200,9 @@ public final class Cuda {
             let first = hostKeys.removeFirst()
             let second = hostKeys.isEmpty ? 0xFF : hostKeys.removeFirst()
             queue.append([0, 0x40, adb.devices[0].address << 4 | 0x0C, first, second])
+        } else if !nudges.isEmpty {
+            queue.append([0, 0x40, adb.devices[1].address << 4 | 0x0C]
+                         + adb.mouseReport(dx: nudges.removeFirst(), dy: 0, buttons: mouseButtons))
         } else if hostDX != 0 || hostDY != 0 || !hostButtons.isEmpty {
             if !hostButtons.isEmpty { mouseButtons = hostButtons.removeFirst() }
             let dx = max(-63, min(63, hostDX)), dy = max(-63, min(63, hostDY))

@@ -142,7 +142,22 @@ func testHeldKeyAndItsReleaseNeedPacingUntilDelivered() throws {
         XCTAssertFalse(cuda.inputNeedsPacing)
     }
 
-    
+    /// Mac OS X 10.4 wakes a sleeping display only for 20 counts of motion within 50 ms:
+    /// a nudge is 40 counts out and 40 back, each in a packet of its own.
+    func testNudgeSendsOutAndBackInSeparatePackets() throws {
+        try send([1, 0x01, 1])
+        _ = try receive(); _ = try readShiftRegister()
+        cuda.nudge()
+        cuda.nudge()
+        XCTAssertEqual(try receive(), [0, 0x40, 0x3C, 0x80, 0x80 | 40])
+        _ = try readShiftRegister()
+        try waitFor("return offered") { treq }
+        XCTAssertEqual(try receive(), [0, 0x40, 0x3C, 0x80, 0x80 | UInt8(truncatingIfNeeded: -40) & 0x7F])
+        _ = try readShiftRegister()
+        run(cuda.instructionsPerSecond / 30)
+        XCTAssertFalse(treq, "a second nudge while one is pending adds nothing")
+    }
+
 
     private func seconds(_ packet: [UInt8]) -> UInt32 { packet.dropFirst(3).reduce(0) { $0 << 8 | UInt32($1) } }
 

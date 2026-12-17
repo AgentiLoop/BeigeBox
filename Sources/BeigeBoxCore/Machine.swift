@@ -347,7 +347,10 @@ public final class Machine {
             // Long slices only outside ROM code: the ROM's power-on self test fails into the
             // death chime (as after a guest restart) when devices are serviced every 256
             // instructions. Mac OS X runs from RAM, so it keeps the faster slices.
-            let inROM = cpu.pc >= 0xFF80_0000
+            // Classic Mac OS's 68K emulator runs at the ROM's logical 0x68xxxxxx mapping:
+            // with 256-instruction slices Mac OS 9.2.1's startup hangs there (Ticks stay 0,
+            // the disk is never read), so it counts as ROM code too.
+            let inROM = cpu.pc >= 0xFF80_0000 || cpu.pc & 0xFF00_0000 == 0x6800_0000
             let slice = min(remaining, compiled && !inROM && !cuda.busy ? jitSliceLength : 64)
             let startCycles = cpu.elapsedCycles
             var executed = 0

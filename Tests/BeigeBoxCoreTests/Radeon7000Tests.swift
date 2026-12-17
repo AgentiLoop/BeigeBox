@@ -397,10 +397,16 @@ final class Radeon2DTests: XCTestCase {
     }
 
     /// CPU writes through a tiled SURFACE and a blit from the same memory as a
-    /// macro-tiled source agree, whatever the tile geometry.
+    /// macro-tiled source agree, whatever the tile geometry. Also for a surface that does
+    /// not start on an 8-row band boundary (Tiger's SURFACE0 starts at 0x599000 with pitch
+    /// 6400): tiling absolute addresses there rotated every window's rows.
     func testSurfaceWritesAndTiledBlitSourceAgree() throws {
+        for src in [0x10_0000, 0x10_0400] { try surfaceWritesAndTiledBlitSourceAgree(src: src) }
+    }
+
+    private func surfaceWritesAndTiledBlitSourceAgree(src: Int) throws {
         let (m, c) = try card()
-        let base: UInt32 = 0x9000_0000, src = 0x10_0000, pitch = 1024
+        let base: UInt32 = 0x9000_0000, pitch = 1024
         try w(m, 0xB04, UInt32(src)); try w(m, 0xB08, UInt32(src + pitch * 16 - 1))
         try w(m, 0xB0C, UInt32(pitch / 16))
         for y in 0..<16 { for x in 0..<8 {

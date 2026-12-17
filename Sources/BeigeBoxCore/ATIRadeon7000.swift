@@ -313,7 +313,9 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
                 let pitch = Int(info & 0x3FF) * 16
                 if pitch > 0 {
                     guard info >> 16 & 3 == 0 else { throw unsupported(0xB0C + i * 16, width: 4, value: info, write: false) }
-                    address = Self.macroTiled(linear & ~3, pitch: pitch) | linear & 3
+                    // Relative to the surface's start, as the 2D and 3D engines tile
+                    // relative to their buffer offsets (2D address(), 3D writePixel()).
+                    address = lower + Self.macroTiled((linear - lower) & ~3, pitch: pitch) | linear & 3
                 }
                 break
             }
@@ -323,8 +325,8 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     }
 
     /// Macro tiling as modelled: 256-byte by 8-row tiles (2 KiB), tiles of a band laid
-    /// out left to right, bands top to bottom, applied to the absolute linear address
-    /// (row = address / pitch). The CPU surface path and the 2D engine use this same
+    /// out left to right, bands top to bottom, applied to the offset from the buffer's
+    /// start (row = offset / pitch). The CPU surface path and the 2D engine use this same
     /// function, so data written through one reads back correctly through the other.
     /// The real RV100 tile geometry is NOT established; scanout and 3D of tiled
     /// surfaces will need it.

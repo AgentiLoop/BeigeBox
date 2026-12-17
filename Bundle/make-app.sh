@@ -4,7 +4,8 @@
 # and settings chosen there, and Start runs them; run as
 # .build/BeigeBox.app/Contents/MacOS/BeigeBox it takes the usual command-line options.
 # libslirp and the GLib libraries it needs are copied into Contents/Frameworks.
-# SIGN_ID may name a code-signing identity; the default is ad-hoc.
+# SIGN_ID may name a code-signing identity; the default is this Mac's first Apple Development
+# identity, or ad-hoc (SIGN_ID=-) when there is none.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,7 +49,11 @@ while (( ${#queue} )); do
 done
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$exe" 2>/dev/null || true
 
-sign_id="${SIGN_ID:--}"
+# macOS remembers privacy permissions (Documents folder access) per signing identity. An
+# ad-hoc signature changes with every build, so each new build asked again; sign with this
+# Mac's first Apple Development identity when there is one, so permission is asked once.
+sign_id="${SIGN_ID:-$(security find-identity -v -p codesigning | awk '/Apple Development/ { print $2; exit }')}"
+sign_id="${sign_id:--}"
 for lib in "$app"/Contents/Frameworks/*(N); do codesign --force --sign "$sign_id" "$lib"; done
 codesign --force --sign "$sign_id" "$app"
 codesign --verify --deep --strict "$app"

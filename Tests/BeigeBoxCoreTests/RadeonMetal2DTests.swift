@@ -26,7 +26,9 @@ final class RadeonMetal2DTests: XCTestCase {
             let rop = pick([UInt32(0xCC), 0xF0, 0x66, 0x5A, 0xAA, 0x00, 0xFF, 0x88, UInt32(next() & 0xFF)])
             let brush = pick([UInt32(13), 0, 15])
             let clip = next() % 3 == 0
-            var master = 3 | (clip ? 8 : 0) | brush << 4 | datatype << 8 | 3 << 12 | rop << 16 | 2 << 24 | 1 << 28
+            let clipBit: UInt32 = clip ? 8 : 0
+            var master: UInt32 = 3 | clipBit | brush << 4 | datatype << 8
+            master |= 3 << 12 | rop << 16 | 2 << 24 | 1 << 28
             if next() & 1 == 0 { master |= 1 << 30 }
             let dstTiled = next() & 1 == 0, srcTiled = next() & 1 == 0
             let dst = UInt32(0x10000 >> 10) | 16 << 22 | (dstTiled ? 1 << 30 : 0)
@@ -144,7 +146,9 @@ final class RadeonMetal2DTests: XCTestCase {
             let datatype = pick([UInt32(2), 3, 4, 6])
             let rop = pick([UInt32(0xCC), 0x66, 0x88, 0xEE, UInt32(next() & 0xFF)])
             let clip = next() % 3 == 0
-            var master = 3 | (clip ? 8 : 0) | 13 << 4 | datatype << 8 | 3 << 12 | rop << 16 | 2 << 24 | 1 << 28
+            let clipBit: UInt32 = clip ? 8 : 0
+            var master: UInt32 = 3 | clipBit | 13 << 4 | datatype << 8
+            master |= 3 << 12 | rop << 16 | 2 << 24 | 1 << 28
             if next() & 1 == 0 { master |= 1 << 30 }
             let source = UInt32(0x1000_0000 + Int(next() % 64) * 1024) >> 10 | UInt32(4 + next() % 20) << 22
             let registers: [(Int, UInt32)] = [

@@ -380,9 +380,10 @@ final class Radeon3DTests: XCTestCase {
             try quad(c, color: 0xFFFF_FFFF, textured: true)
             for y in 0..<4 { for x in 0..<4 {
                 let alpha = alphaInMap ? x * 64 : 255
-                let expected = [48, 32, 16].enumerated().map { k, value in
-                    UInt8((Float(value) + Float([96, 64, 32][k]) * Float(255 - alpha) / 255).rounded())
-                } + [255]
+                let source: [Float] = [48, 32, 16], under: [Float] = [96, 64, 32]
+                let weight = Float(255 - alpha) / 255
+                var expected: [UInt8] = (0..<3).map { k -> UInt8 in UInt8((source[k] + under[k] * weight).rounded()) }
+                expected.append(255)
                 XCTAssertEqual(pixelBytes(c, x: x, y: y), expected, "alpha in map \(alphaInMap), pixel \(x),\(y)")
             } }
             XCTAssertEqual(pixelBytes(c, x: 4, y: 0), [0, 0, 0, 0])

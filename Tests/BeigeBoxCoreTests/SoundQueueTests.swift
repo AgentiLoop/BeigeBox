@@ -10,7 +10,13 @@ final class SoundQueueTests: XCTestCase {
     /// Frames `first`..<`first + count` of a sound whose n-th frame is n + 1 on the left and
     /// its negative on the right (so that silence, 0, is never a frame of it).
     private func block(_ first: Int, _ count: Int) -> [Int16] {
-        (first..<first + count).flatMap { [Int16($0 % 30000 + 1), -Int16($0 % 30000 + 1)] }
+        var samples: [Int16] = []
+        for k in first..<first + count {
+            let value = Int16(k % 30000 + 1)
+            samples.append(value)
+            samples.append(-value)
+        }
+        return samples
     }
 
     /// What the host hears in its next `frames` frames: the left channel, 0 for silence.

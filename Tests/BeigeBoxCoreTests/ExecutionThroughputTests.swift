@@ -162,10 +162,10 @@ func testPrintCompiledArithmeticAndMemoryThroughput() throws {
     }
 
 func testPrintCompiledCRMoveAndLogicThroughput() throws {
-        for (name, instruction, expected): (String, UInt32, UInt32) in [
-            ("mcrf", 19 << 26 | 28 << 16, 0x9596_3C79),
-            ("crxor", 19 << 26 | 31 << 11 | 193 << 1, 0xA596_3C79)
-        ] {
+        let mcrf: UInt32 = 19 << 26 | 28 << 16
+        let crxor: UInt32 = 19 << 26 | 31 << 11 | 193 << 1
+        let cases: [(String, UInt32, UInt32)] = [("mcrf", mcrf, 0x9596_3C79), ("crxor", crxor, 0xA596_3C79)]
+        for (name, instruction, expected) in cases {
             let machine = try machine([UInt32](repeating: instruction, count: 15) + [0x4BFF_FFC4])
             machine.cpu.cr = 0xA596_3C79
             machine.cpu.xer = 0xE000_007F

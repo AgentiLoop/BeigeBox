@@ -44,7 +44,10 @@ final class ExecutionPerformanceTests: XCTestCase {
         XCTAssertEqual(machine.cpu.exceptionCounts[0x900], 1)
         XCTAssertEqual(machine.cpu.timeBase, 1)
     }
-    func testMSRTranslationChangesInvalidateEveryCachedEntry() throws {
+    /// A mode switch (PR, IR or DR: every exception entry and rfi) drops the fetch page,
+    /// which maps effective addresses of the current mode, but keeps the TLB: its entries are
+    /// tagged with PR and only consulted while translation is on (793428e).
+    func testMSRTranslationChangesDropTheFetchPageAndKeepTheTLB() throws {
         let cpu = try machine().cpu
         for bit in [PowerPC750.msrPR, PowerPC750.msrIR, PowerPC750.msrDR] {
             for index in 0..<PowerPC750.tlbSize {
@@ -57,9 +60,11 @@ final class ExecutionPerformanceTests: XCTestCase {
             cpu.msr ^= bit
             XCTAssertEqual(cpu.fetchPage, 1)
             XCTAssertNil(cpu.fetchBase)
-            XCTAssertTrue(cpu.iTag.values.allSatisfy { $0 == 0 })
-            XCTAssertTrue(cpu.rTag.values.allSatisfy { $0 == 0 })
-            XCTAssertTrue(cpu.wTag.values.allSatisfy { $0 == 0 })
+            for index in 0..<PowerPC750.tlbSize {
+                XCTAssertEqual(cpu.iTag[index], UInt32(index + 1))
+                XCTAssertEqual(cpu.rTag[index], UInt32(index + 2))
+                XCTAssertEqual(cpu.wTag[index], UInt32(index + 3))
+            }
         }
     }
 

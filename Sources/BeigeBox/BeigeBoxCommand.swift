@@ -1046,7 +1046,9 @@ struct BeigeBoxCommand {
             if let spec = ProcessInfo.processInfo.environment["BEIGEBOX_DUMP"] {
                 let parts = spec.split(separator: ",").compactMap { UInt32($0, radix: 16) }
                 if parts.count == 2 {
-                    let bytes = (0..<parts[1]).map { UInt8(cpu.peek(parts[0] &+ $0) ?? 0) }
+                    // A loop, not a closure: Swift 6.1 rejects capturing `cpu` in one here.
+                    var bytes: [UInt8] = []
+                    for offset in 0..<parts[1] { bytes.append(UInt8(cpu.peek(parts[0] &+ offset) ?? 0)) }
                     try? Data(bytes).write(to: URL(fileURLWithPath: "/tmp/guest-dump.bin"))
                     print("Dumped \(bytes.count) bytes from \(hex(parts[0])) to /tmp/guest-dump.bin")
                 }
@@ -1063,9 +1065,9 @@ struct BeigeBoxCommand {
                 let topPages: [String] = pages.sorted { $0.value > $1.value }.prefix(16).map { "\(hex($0.key)):\($0.value)" }
                 print("68k PC samples (page: count): " + topPages.joined(separator: " "))
                 for (pc, n) in samples.sorted(by: { $0.value > $1.value }).prefix(24) {
-                    let words: [String] = (0..<16).map { (k: Int) -> String in
-                        guard let w = cpu.peek(pc &- 4 &+ UInt32(k * 2), width: 2) else { return "????" }
-                        return String(format: "%04X", w)
+                    var words: [String] = []
+                    for k in 0..<16 {
+                        words.append(cpu.peek(pc &- 4 &+ UInt32(k * 2), width: 2).map { String(format: "%04X", $0) } ?? "????")
                     }
                     print("  68k \(hex(pc)) x\(n): [-4] \(words.joined(separator: " "))")
                 }

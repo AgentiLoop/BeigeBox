@@ -2,6 +2,8 @@
 
 An original Swift emulator of the **Beige Power Macintosh G3** (PowerPC 750, Grackle, Heathrow, ATI 3D Rage Pro) for Apple Silicon Macs. It runs real Apple ROMs and real install media. No emulator source was copied or consulted.
 
+**Download:** [the latest release](https://github.com/AgentiLoop/BeigeBox/releases/latest) (Apple silicon, signed and notarized), or build it with `Bundle/make-app.sh`.
+
 **Status: not stable yet.** Expect bugs, missing hardware and breaking changes. What has been seen running so far:
 
 | System | What runs | Notes |
@@ -10,6 +12,7 @@ An original Swift emulator of the **Beige Power Macintosh G3** (PowerPC 750, Gra
 | **Mac OS 9.2.1** | Installer CD, installed disk, apps and web browsing | Usually run with `BEIGEBOX_DISPLAY=xhd` |
 | **Rhapsody Developer Release 2** | Boots from CD into the installer; Mac-side install; root login reaches Workspace Manager | Needs the `79D68D63` (OF 2.0f1) ROM for its installed NVRAM script |
 | **Mac OS X Server 1.2** | Installed from CD; boots from disk to the login panel and Workspace Manager; Blue Box (Mac OS 8.6) runs | Use `--cpu-speed 4.5` |
+| **Mac OS X Tiger 10.4.11** | Boots from disk to the desktop and Dock | `--video-card radeon7000-agp --cpu-speed 4.5`; Radeon drawing on Metal |
 
 The screenshots below were taken from the live BeigeBox window. The repository has Mac OS **9.2.1** media (`cds/MacOS921.iso`, `disks/MacOS921.img`); 9.2.2 has not been tested separately.
 
@@ -74,7 +77,7 @@ Open `Package.swift` in Xcode to browse the package; there is no Xcode applicati
 
 ## The app
 
-`Bundle/make-app.sh` builds `.build/BeigeBox.app` (this Mac's architecture, with its "BB" icon, libslirp and its libraries inside, ad-hoc signed; `SIGN_ID` names another identity). Opened from the Finder it shows its window as MacXT does. The toolbar has Start, Pause and Reset; ROM, Hard Disk and CD-ROM; and pop-ups for CPU speed, JIT or interpreter, and the display (21", HD, XHD). The menus:
+`Bundle/make-app.sh` builds `.build/BeigeBox.app` (`--release` signs it with a Developer ID and the Hardened Runtime, notarizes and staples it, and writes `.build/BeigeBox-<version>-arm64.zip` with `SHA256SUMS.txt`) (this Mac's architecture, with its "BB" icon, libslirp and its libraries inside, ad-hoc signed; `SIGN_ID` names another identity). Opened from the Finder it shows its window as MacXT does. The toolbar has Start, Pause and Reset; ROM, Hard Disk and CD-ROM; and pop-ups for CPU speed, JIT or interpreter, and the display (21", HD, XHD). The menus:
 
 * **Machine**: Start, Pause, Reset; ROM, memory, CPU speed (`--cpu-speed`), JIT compiler (`--jit`), host routines, network (shared NAT, off, or bridged onto an interface: `--ethernet`); NVRAM file (`--nvram`); Command-Line Options…, every option of the next Start as one command line to edit by hand.
 * **Drives**: hard disk image, new blank image, IDE master or slave (`--disk-unit`); CD-ROM image (ISO) or a disc in this Mac's drive (`--physical-cdrom`), eject, and the CD's connection: IDE channel 1 or 0 (`--cdrom-channel`) or SCSI ID 3 (`--scsi-cdrom`).

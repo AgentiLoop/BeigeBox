@@ -154,8 +154,9 @@ public final class Machine {
     public func addProcessors(_ total: Int) throws {
         guard (1...4).contains(total) else { throw EmulationError.configuration("--cpus requires 1, 2, 3 or 4") }
         guard total > 1, secondaryCores.isEmpty else { return }
-        secondaryCores = (1..<total).map { _ in
+        secondaryCores = (1..<total).map { index in
             let core = PowerPC750(bus: bus, usesCoreClock: cpu.usesCoreClock)
+            core.processorIndex = index
             core.timeBaseDivider = cpu.timeBaseDivider
             core.pllConfiguration = cpu.pllConfiguration
             if cpu.jit != nil { core.enableJIT() }

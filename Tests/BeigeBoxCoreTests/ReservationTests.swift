@@ -80,4 +80,37 @@ final class ReservationTests: XCTestCase {
             XCTAssertNil(cpu.reservation)
         }
     }
+
+    /// Two processors on one bus: one's exception or stwcx. elsewhere must not drop the
+    /// other's reservation in a way that lets a store to its block go unnoticed.
+    func testOtherProcessorsExceptionDoesNotHideAStoreToTheBlock() throws {
+        for drop in 0..<2 {
+            let first = try cpu()
+            let second = PowerPC750(bus: first.bus)
+            second.processorIndex = 1
+            second.msr = 0; second.pc = 0
+            second.gpr[3] = 0x1000; second.gpr[4] = 0x2000
+            try second.execute(lwarx)
+            if drop == 0 { first.deliver(0x500, srr1Bits: 0, returnPC: 0) }
+            else { first.gpr[3] = 0x1800; try first.execute(lwarx); try first.execute(stwcx) }
+            try first.bus.write(0x1000, value: 0xCAFE_F00D) // the first processor takes the lock word
+            try second.execute(stwcx)
+            XCTAssertEqual(second.cr >> 28, 0, "drop \(drop): the second processor's stwcx. must fail")
+            XCTAssertEqual(try first.bus.read(0x1000), 0xCAFE_F00D)
+        }
+    }
+
+    func testEachProcessorKeepsItsOwnReservation() throws {
+        let first = try cpu()
+        let second = PowerPC750(bus: first.bus)
+        second.processorIndex = 1
+        second.msr = 0; second.pc = 0
+        second.gpr[3] = 0x1800; second.gpr[4] = 0x2000
+        try first.execute(lwarx)
+        try second.execute(lwarx)
+        try second.execute(stwcx)
+        XCTAssertEqual(second.cr >> 28, 2)
+        try first.execute(stwcx)
+        XCTAssertEqual(first.cr >> 28, 2, "a store to another block keeps the first processor's reservation")
+    }
 }

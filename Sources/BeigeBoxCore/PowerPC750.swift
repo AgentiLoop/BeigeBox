@@ -144,7 +144,9 @@ public final class PowerPC750 {
     public internal(set) var softwareDrawingPatches = 0
 
     var reservation: UInt32? = nil
-    var reservationGeneration: UInt64 = 0
+    /// This processor's number on the board (0 is the one the ROM starts): which of the
+    /// bus's reservations is its own (MemoryBus.reserve).
+    var processorIndex = 0
 
     // Software TLB: direct-mapped, tag = page | PR<<20 | valid<<21.
     static let tlbSize = 1024
@@ -177,7 +179,7 @@ public final class PowerPC750 {
         segments = [UInt32](repeating: 0, count: 16)
         externalInterrupt = false; decrementerPending = false
         reservation = nil
-        bus.clearReservation()
+        bus.clearReservation(processor: processorIndex)
         flushTLB()
     }
 
@@ -375,7 +377,7 @@ public final class PowerPC750 {
         msr = keep | (msr & Self.msrILE != 0 ? Self.msrLE : 0)
         pc = (msr & Self.msrIP != 0 ? 0xFFF0_0000 : 0) | offset
         reservation = nil
-        bus.clearReservation()
+        bus.clearReservation(processor: processorIndex)
     }
 
     // MARK: - Decode and execute
@@ -484,7 +486,7 @@ public final class PowerPC750 {
             msr = (msr & ~0x87C0_FF73) | (srr1 & 0x87C0_FF73)
             next = srr0 & ~3
             reservation = nil
-            bus.clearReservation()
+            bus.clearReservation(processor: processorIndex)
         case 150: break
         case 33, 129, 193, 225, 257, 289, 417, 449:
             let left = crBit(a), right = crBit(b)
@@ -560,14 +562,14 @@ public final class PowerPC750 {
             let physical = try translate(ea, kind: .read)
             gpr[d] = try bus.read(physical)
             reservation = physical
-            reservationGeneration = bus.reserve(physical)
+            bus.reserve(physical, processor: processorIndex)
         case 150:
             if ea & 3 != 0 { throw PPCInterrupt.alignment(dar: ea, dsisr: alignmentDSISR(i)) }
             let physical = try translate(ea, kind: .write)
-            let success = reservation == physical && reservationGeneration == bus.reservationGeneration
+            let success = reservation == physical && bus.holdsReservation(physical, processor: processorIndex)
             if success { try bus.write(physical, value: s) }
             reservation = nil
-            bus.clearReservation()
+            bus.clearReservation(processor: processorIndex)
             setField(0, (success ? 2 : 0) | ((xer >> 31) & 1))
         case 23, 55: // lwzx, lwzux
             if xo == 55 && (a == 0 || a == d) { throw PPCInterrupt.program(0x80000) }

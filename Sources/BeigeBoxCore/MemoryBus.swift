@@ -36,24 +36,42 @@ public final class MemoryBus {
     public let rom: [UInt8]
     let romPointer: UnsafeMutablePointer<UInt8>
     public private(set) var writeGeneration: UInt64 = 0
-    private var reservationBlock: UInt32?
-    private(set) var reservationGeneration: UInt64 = 0
+    /// Each processor's reservation (lwarx), by processor number: the 32-byte block it
+    /// reserved, or `noReservation`. A store to the block by any processor, or by DMA,
+    /// cancels every processor's reservation on it; a processor's own exception, rfi or
+    /// stwcx. cancels only its own. (One reservation for the whole bus let a second
+    /// processor's exception or stwcx. elsewhere drop the first's block without cancelling
+    /// it, so a store to it no longer did, and both processors' stwcx. could succeed.)
+    static let maxProcessors = 4
+    private static let noReservation: UInt32 = 1 // never a block address (blocks are 32-aligned)
+    private var reservations = [UInt32](repeating: noReservation, count: maxProcessors)
+    /// Bit k set while processor k holds a reservation: stores skip the check when it is 0.
+    private var reservationMask: UInt32 = 0
 
-    func reserve(_ address: UInt32) -> UInt64 {
-        reservationBlock = address & ~31
-        reservationGeneration &+= 1
-        return reservationGeneration
+    func reserve(_ address: UInt32, processor: Int) {
+        reservations[processor] = address & ~31
+        reservationMask |= 1 << UInt32(processor)
     }
 
-    func clearReservation() { reservationBlock = nil }
+    func clearReservation(processor: Int) {
+        reservations[processor] = Self.noReservation
+        reservationMask &= ~(1 << UInt32(processor))
+    }
+
+    /// Whether `processor` still holds its reservation on the block of `address`.
+    func holdsReservation(_ address: UInt32, processor: Int) -> Bool {
+        reservations[processor] == address & ~31
+    }
 
     @inline(__always)
     private func invalidateReservation(_ address: UInt32, count: Int) {
-        guard let block = reservationBlock,
-              UInt64(address) < UInt64(block) + 32,
-              UInt64(block) < UInt64(address) + UInt64(count) else { return }
-        reservationBlock = nil
-        reservationGeneration &+= 1
+        guard reservationMask != 0 else { return }
+        for k in 0..<Self.maxProcessors where reservationMask & (1 << UInt32(k)) != 0 {
+            let block = reservations[k]
+            if UInt64(address) < UInt64(block) + 32, UInt64(block) < UInt64(address) + UInt64(count) {
+                clearReservation(processor: k)
+            }
+        }
     }
     /// Which parts of memory have been written since `forgetWrittenPages()`: bit k is set
     /// when a 4 KiB page whose number ends in k has been written. It tells work from

@@ -214,17 +214,17 @@ public final class Cuda {
 
     private func autopollInput() {
         inputLock.lock(); defer { inputLock.unlock() }
-        if owedX != 0 || owedY != 0 || steering.busy {
+        if owedX != 0 || owedY != 0 || steering.sent != nil {
             if let at = pointerPosition?() {
-                // Watch the cursor every poll; steer again only once the last counts have gone out.
-                var owed = (x: owedX, y: owedY)
-                if let counts = steering.next(at: at, owed: &owed, canSend: hostDX == 0 && hostDY == 0) {
-                    hostDX = counts.dx; hostDY = counts.dy
+                // Steer again only once the last counts have gone out.
+                if hostDX == 0 && hostDY == 0 {
+                    var owed = (x: owedX, y: owedY)
+                    if let counts = steering.next(at: at, owed: &owed) { hostDX = counts.dx; hostDY = counts.dy }
+                    (owedX, owedY) = owed
                 }
-                (owedX, owedY) = owed
             } else {
                 hostDX += owedX; hostDY += owedY
-                owedX = 0; owedY = 0; steering.forget()
+                owedX = 0; owedY = 0; steering.sent = nil
             }
         }
         if !hostKeys.isEmpty {

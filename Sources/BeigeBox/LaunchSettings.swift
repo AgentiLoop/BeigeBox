@@ -251,7 +251,7 @@ struct LaunchSettings: Codable, Equatable {
         return URL(fileURLWithPath: expanded, relativeTo: base).standardizedFileURL.path
     }
 
-    private var absolutePaths: LaunchSettings {
+    var absolutePaths: LaunchSettings {
         var settings = self
         settings.rom = rom.map(Self.absolutePath)
         settings.disk = disk.map(Self.absolutePath)

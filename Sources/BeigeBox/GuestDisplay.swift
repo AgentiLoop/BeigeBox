@@ -164,6 +164,8 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private var statusLabel: NSTextField?
     private var hintLabel: NSTextField?
     private var starting = false
+    /// Machine ▸ My Machines ▸ Manage Machines….
+    private let machineManager = MachineManager()
     /// The app's window before the first Start: no machine runs behind it.
     private var idle: Bool
     private let traceFrames = ProcessInfo.processInfo.environment["BEIGEBOX_FRAME_TRACE"] == "1"
@@ -657,6 +659,7 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
             submenu("Presets", LaunchSettings.presets.indices.map {
                 item(LaunchSettings.presets[$0].title, #selector(applyPreset(_:)), tag: $0)
             }),
+            submenu("My Machines", [], delegate: true),
             item("ROM…", #selector(chooseROM)),
             submenu("Memory", LaunchSettings.memorySizes.map { item("\($0) MB", #selector(setMemory(_:)), tag: $0) }),
             speedMenu(),
@@ -751,6 +754,19 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     /// Menus filled when they open: the discs in this Mac's drives, and its network interfaces.
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if menu.title == "My Machines" {
+            let machines = MachineStore.machines
+            if machines.isEmpty { menu.addItem(item("No Saved Machines", nil)) }
+            for machine in machines {
+                let entry = item(machine.name, #selector(chooseMachine(_:)), value: machine.name)
+                entry.toolTip = machine.summary
+                menu.addItem(entry)
+            }
+            menu.addItem(.separator())
+            menu.addItem(item("Save Current as…", #selector(saveMachine)))
+            menu.addItem(item("Manage Machines…", #selector(manageMachines)))
+            return
+        }
         if menu.title == "Bridge to Interface" {
             let names = LaunchSettings.networkInterfaces
             if names.isEmpty { menu.addItem(item("No Ethernet or Wi-Fi Interface", nil)) }
@@ -778,6 +794,8 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
         case #selector(reset): return !starting && !idle && !shared.poweredOff
         case #selector(start): return !starting && !changingCD
         case #selector(setMemory(_:)): check(menuItem.tag == settings.ramMiB)
+        case #selector(chooseMachine(_:)): check(value == MachineStore.current)
+        case #selector(manageMachines): return !MachineStore.machines.isEmpty
         case #selector(setTurbo(_:)): check(menuItem.tag == settings.turboLevel)
         case #selector(setProcessors(_:)): check(menuItem.tag == Int(settings.other["--cpus"] ?? "1"))
         case #selector(setSpeed(_:)): check(value == settings.cpuSpeed)
@@ -872,7 +890,43 @@ extension GuestDisplay: NSToolbarDelegate, NSMenuItemValidation, NSMenuDelegate 
     private func change(_ edit: (inout LaunchSettings) -> Void) {
         edit(&settings)
         settings.save()
+        // A setting changed by hand: the set-up is no longer the saved machine as saved.
+        if let name = MachineStore.current, MachineStore.machines.first(where: { $0.name == name })?.settings != settings.absolutePaths {
+            MachineStore.current = nil
+        }
         refreshToolbar()
+    }
+
+    /// Machine ▸ My Machines: a saved machine becomes the set-up for the next Start.
+    @objc private func chooseMachine(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String,
+              let machine = MachineStore.machines.first(where: { $0.name == name }) else { return }
+        settings = machine.settings
+        settings.save()
+        MachineStore.current = name
+        refreshToolbar()
+    }
+
+    @objc private func saveMachine() {
+        view?.releaseInput()
+        let entry = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        entry.stringValue = MachineStore.current
+            ?? settings.disk.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent } ?? "My Beige G3"
+        let alert = NSAlert()
+        alert.messageText = "Save this machine as"
+        alert.informativeText = "The ROM, disks, NVRAM file and every setting of the menus are saved under this name, and Machine ▸ My Machines lists it. A machine of the same name is replaced."
+        alert.accessoryView = entry
+        alert.window.initialFirstResponder = entry
+        ["Save", "Cancel"].forEach { alert.addButton(withTitle: $0) }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        MachineStore.save(settings, as: entry.stringValue)
+        refreshToolbar()
+    }
+
+    @objc private func manageMachines() {
+        view?.releaseInput()
+        machineManager.changed = { [weak self] in self?.refreshToolbar() }
+        machineManager.show()
     }
 
     private func choose(_ message: String) -> String? {

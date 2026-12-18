@@ -535,8 +535,10 @@ struct BeigeBoxCommand {
                                        interval: holdMilliseconds == 0 ? 0 : UInt64(frame))
                 // What the guest had drawn when it was last looked at, when the last picture
                 // was taken (host time), and whether one is owed that was not taken then.
+                // Pictures are taken at up to 120 a second so the window, drawing at 60 on the
+                // host display's refresh, always finds one no older than half its frame.
                 var drawn = m.displayDrawCount
-                var presentation = FramePresentation(), pictureDue = false
+                var presentation = FramePresentation(interval: 1.0 / 120.0), pictureDue = false
                 var idleFrames = 0, activity = UInt64(0), inputs = UInt64(0)
                 var audioFrames = 0, audioActiveUntil = 0.0
                 var diskCommands = UInt64(0), diskActiveUntil = 0.0
@@ -574,7 +576,7 @@ struct BeigeBoxCommand {
                     + (turbo ? ", Turbo 2: full execution, no idle skipping" : "")
                     + (turbo || deepest == 1 ? ", no idle skipping" : ", idle polling down to 1/\(deepest)")
                     + (turboLevel == 1 ? ", full idle wait, 5-second disk/network boost (BEIGEBOX_TURBO=1)" : "")
-                    + ", display: 60 Hz host-time capture deadlines, settled redraws preferred")
+                    + ", display: 120 Hz host-time capture deadlines, 60 fps on the host display's refresh, settled redraws preferred")
                 while done < budget && !shared.stop {
                     shared.processCD(on: m)
                     // Pause and Reset from the window's Machine menu and toolbar.

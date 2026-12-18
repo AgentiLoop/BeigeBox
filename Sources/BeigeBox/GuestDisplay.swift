@@ -16,8 +16,9 @@ import BeigeBoxCore
 /// moment of the display's choosing (`FrameHold`, in the emulation loop), so the window
 /// does not show a redraw half done. The guest goes on writing video memory while the
 /// window draws the copy. The main thread converts and copies no pixels; it only encodes
-/// the draw. The window is not animated: it redraws only when a new frame was captured, so
-/// a guest sitting at an idle desktop costs the main thread nothing at all.
+/// the draw. The window checks for a new frame on each refresh of the host display, at 60
+/// a second, and draws only when one was captured, so a guest sitting at an idle desktop
+/// costs the main thread next to nothing.
 final class GuestFrame: @unchecked Sendable {
     private let lock = NSCondition()
     struct CDRequest: Sendable {
@@ -73,8 +74,6 @@ final class GuestFrame: @unchecked Sendable {
     private var inputs: UInt64 = 0
     /// Set when a published frame differs from the one the window last drew.
     private var changed = true
-    /// The window asks to be redrawn through this; set once the view exists.
-    var needsDisplay: (() -> Void)?
     /// Copies the guest's picture into a frame for the window, and says whether it could
     /// (`MetalScanout.capture`). The window sets it after the emulation thread has started.
     private var capture: (@Sendable (DisplayState) -> Bool)?
@@ -106,7 +105,6 @@ final class GuestFrame: @unchecked Sendable {
         state = s
         changed = true
         lock.unlock()
-        needsDisplay?()
     }
 
     /// The state to draw, and false when nothing has moved since the last call.
@@ -168,6 +166,9 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     /// The app's window before Start: no machine runs behind it.
     private let idle: Bool
     private let traceFrames = ProcessInfo.processInfo.environment["BEIGEBOX_FRAME_TRACE"] == "1"
+    /// The next refresh draws even without a new picture: the window changed size, or the
+    /// machine was switched off.
+    private var redrawWanted = true
 
     init(device: MTLDevice, shared: GuestFrame, video: ATIRage, settings: LaunchSettings, idle: Bool = false, machine: Machine? = nil) throws {
         self.idle = idle
@@ -217,11 +218,13 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         }
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        // Not animated: the emulation asks for a redraw when the guest's picture has moved,
-        // and a guest that is drawing nothing costs the main thread nothing. At most one
-        // redraw is outstanding, so a busy guest still draws at the display's own rate.
-        view.isPaused = true
-        view.enableSetNeedsDisplay = true
+        // Driven by the host display's refresh at 60 frames a second (every refresh of a
+        // 60 Hz screen, every other one of a 120 Hz screen), so pictures reach the screen
+        // evenly. A refresh with no new picture draws nothing (draw(in:)), so a guest that
+        // is drawing nothing costs the main thread next to nothing.
+        view.isPaused = false
+        view.enableSetNeedsDisplay = false
+        view.preferredFramesPerSecond = 60
         view.delegate = self
         view.autoresizingMask = [.width, .height]
         window.contentView = view
@@ -247,17 +250,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         window.makeFirstResponder(view)
         self.window = window
         self.view = view
-        let traceFrames = self.traceFrames
-        shared.needsDisplay = { [weak view] in
-            let requested = traceFrames ? ProcessInfo.processInfo.systemUptime : 0
-            DispatchQueue.main.async {
-                if traceFrames {
-                    print(String(format: "VIDEO request host=%.6f main_queue_ms=%.3f",
-                                 requested, (ProcessInfo.processInfo.systemUptime - requested) * 1000))
-                }
-                view?.needsDisplay = true
-            }
-        }
+
         // The guest's shut-down and the status in the title still have to be noticed while
         // nothing is being drawn; four times a second is enough for both.
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -287,7 +280,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
             if view?.onMouse != nil {
                 view?.onMouse = nil
                 view?.onKey = nil
-                view?.needsDisplay = true
+                redrawWanted = true
             }
             diagnostic?.isHidden = true
             window?.title = "BeigeBox — Powered Off"
@@ -349,13 +342,18 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         NSApplication.shared.terminate(nil)
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { view.needsDisplay = true }
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { redrawWanted = true }
 
     /// Draw one host frame: hand the GPU the frame last captured, with the CRTC registers
     /// and the colour table it was captured with. The processor touches no pixels here.
+    /// Called on every refresh of the host display (at most 60 a second); one with no new
+    /// picture and nothing else to redraw returns at once, keeping what is on screen.
     func draw(in view: MTKView) {
         let start = traceFrames ? ProcessInfo.processInfo.systemUptime : 0
-        let enabled = shared.take().state != nil && !shared.poweredOff
+        let taken = shared.take()
+        guard taken.changed || redrawWanted else { return }
+        redrawWanted = false
+        let enabled = taken.state != nil && !shared.poweredOff
         guard let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
               let command = scanout.queue.makeCommandBuffer() else { return }
         if enabled, let state = scanout.encodeCaptured(pass: pass, command: command,

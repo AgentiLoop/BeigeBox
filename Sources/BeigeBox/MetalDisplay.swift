@@ -153,7 +153,7 @@ final class MetalDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         window.minSize = NSSize(width: 480, height: 360)
         let view = MTKView(frame: .zero, device: device)
         view.colorPixelFormat = .bgra8Unorm
-        view.preferredFramesPerSecond = 30
+        view.preferredFramesPerSecond = 60
         view.delegate = self
         let label = NSTextField(labelWithString: "HOST METAL TEST • No guest framebuffer or OS boot")
         label.alignment = .center

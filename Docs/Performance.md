@@ -69,3 +69,38 @@ of equal performance across different guest architectures:
 BeigeBox's existing RAM fast paths and fetch-page cache were retained. No 68K
 bus behavior was transplanted into PowerPC device accesses, and no JIT, guest
 instruction skipping, or clock-rate change was introduced.
+
+# JIT benchmarks — December 17, 2026
+
+Interpreter (`--jit off`), the JIT before b912b90 ("old JIT", 96–97% of instructions
+compiled) and the JIT with every instruction allowed in a block ("new JIT", 99.8–99.9%).
+Headless release builds on an M4, `BEIGEBOX_FAST=1`, `--ethernet off`, 10,000,000,000
+attempted steps from power-on, each run on a fresh APFS clone of the disk. The three
+configurations of a round ran side by side, so compare within a round only (the Mac
+was also running a live BeigeBox; during Mac OS 9 round 2 its load rose to 11–14).
+
+Tiger 10.4.11 (`Tiger-10.4.11-latest-20261217.img`, radeon7000-agp, flat direct boot,
+512 MiB, `--cpu-speed 4.5`):
+
+| Round | Interpreter | Old JIT | New JIT |
+|---|---|---|---|
+| 1 | 118.2 s, 75.4 M instr/s | 55.4 s, 161.4 M/s | 51.9 s, 172.2 M/s |
+| 2 | 118.8 s, 75.9 M/s | 55.4 s, 161.1 M/s | 51.2 s, 174.3 M/s |
+
+Old and new JIT end each run at the same retired count, PC, MSR and CR (8,941,163,274 /
+0x907C6D60 in round 1), so the new JIT gives the same output and only the speed changed:
+about 7–8% faster than the old JIT and 2.3x the interpreter. CUDA ended idle with
+autopoll on and 49 packets in every run.
+
+Mac OS 9.2.1 (`disks/MacOS921.img`, 256 MiB):
+
+| Round | Interpreter | Old JIT | New JIT |
+|---|---|---|---|
+| 1 | 163.7 s, 52.3 M/s | 64.2 s, 132.1 M/s | 63.7 s, 134.6 M/s |
+| 2 (busy host) | 153.9 s, 55.4 M/s | 95.0 s, 90.3 M/s | 91.5 s, 92.7 M/s |
+
+All Mac OS 9 runs reach the Finder and finish idle at PC 0x001BD1D4. Retired counts
+differ by about 1% between runs because idle time is skipped, so instructions per second
+is the measure here: the new JIT is 2–4% faster than the old one and 2.5x the interpreter.
+Classic Mac OS gains less than Tiger because its 68K emulator code at 0x68xxxxxx and the
+ROM run with 64-instruction device slices (see Machine.run).

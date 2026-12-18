@@ -213,7 +213,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         view.onMouse = { [weak self] dx, dy, buttons in
             guard let self else { return }
             shared.noteInput()
-            input?.point(dx: dx, dy: dy, buttons: buttons)
+            input?.mouse(dx: dx, dy: dy, buttons: buttons)
             // A display the guest put to sleep wakes only for a brisk movement (Cuda.nudge).
             if hadVideo, !shared.hasVideo, dx != 0 || dy != 0 { input?.nudge() }
         }
@@ -526,12 +526,10 @@ final class GuestView: MTKView {
         modifiers = event.modifierFlags
     }
 
-    /// Host motion in Mac points becomes guest pixels at the window's scale, as ../MacXT does.
     private func moveMouse(_ event: NSEvent) {
-        guard captured, bounds.width > 0, bounds.height > 0, guestSize.width > 0, guestSize.height > 0 else { return }
-        let ratio = min(bounds.width / guestSize.width, bounds.height / guestSize.height)
-        remainder.x += event.deltaX / ratio
-        remainder.y += event.deltaY / ratio
+        guard captured else { return }
+        remainder.x += event.deltaX
+        remainder.y += event.deltaY
         let dx = Int(remainder.x), dy = Int(remainder.y)
         remainder.x -= CGFloat(dx)
         remainder.y -= CGFloat(dy)

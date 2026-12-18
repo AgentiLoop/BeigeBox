@@ -97,10 +97,6 @@ public final class Machine {
         }
         cuda.onReset = { [unowned self] in self.resetRequested = true }
         cuda.onPowerDown = { [unowned self] in self.poweredOff = true }
-        cuda.pointerPosition = { [unowned self] in
-            guard let s = self.displayState(), s.cursorVisible, s.width > 0, s.height > 0 else { return nil }
-            return (s.cursorLeft - s.cursorSkipX, s.cursorTop - s.cursorSkipY, s.width, s.height)
-        }
         // Sound output/input DMA (channels 8/9) stream 16-bit stereo frames at the codec's sample rate.
         let sound = heathrow.sound, cyclesPerSecond = cuda.instructionsPerSecond
         for channel in heathrow.dbdma { channel.cyclesPerSecond = cyclesPerSecond }

@@ -1020,13 +1020,24 @@ struct BeigeBoxCommand {
                 print("Wrote \(bus.ramSize) bytes of guest RAM to \(path)")
             }
             if !samples.isEmpty {
-                print("68k PC samples (page: count): " + Dictionary(grouping: samples, by: { $0.key & ~0xFF }).mapValues { $0.reduce(0) { $0 + $1.value } }.sorted { $0.value > $1.value }.prefix(16).map { "\(hex($0.key)):\($0.value)" }.joined(separator: " "))
+                var pages: [UInt32: Int] = [:]
+                for (pc, n) in samples { pages[pc & ~0xFF, default: 0] += n }
+                let topPages: [String] = pages.sorted { $0.value > $1.value }.prefix(16).map { "\(hex($0.key)):\($0.value)" }
+                print("68k PC samples (page: count): " + topPages.joined(separator: " "))
                 for (pc, n) in samples.sorted(by: { $0.value > $1.value }).prefix(24) {
-                    let bytes = (0..<16).map { k in cpu.peek(pc &- 4 &+ UInt32(k * 2), width: 2).map { String(format: "%04X", $0) } ?? "????" }.joined(separator: " ")
-                    print("  68k \(hex(pc)) x\(n): [-4] \(bytes)")
+                    let words: [String] = (0..<16).map { (k: Int) -> String in
+                        guard let w = cpu.peek(pc &- 4 &+ UInt32(k * 2), width: 2) else { return "????" }
+                        return String(format: "%04X", w)
+                    }
+                    print("  68k \(hex(pc)) x\(n): [-4] \(words.joined(separator: " "))")
                 }
-                print("PPC PC samples outside emulator: " + ppcSamples.sorted { $0.value > $1.value }.prefix(12).map { "\(hex($0.key)):\($0.value)" }.joined(separator: " "))
-                let name = (0..<32).compactMap { cpu.peek(0x910 + UInt32($0)) }.map { $0 >= 32 && $0 < 127 ? String(UnicodeScalar(UInt8($0))) : "." }.joined()
+                let topPPC: [String] = ppcSamples.sorted { $0.value > $1.value }.prefix(12).map { "\(hex($0.key)):\($0.value)" }
+                print("PPC PC samples outside emulator: " + topPPC.joined(separator: " "))
+                var name = ""
+                for k in 0..<32 {
+                    guard let c = cpu.peek(0x910 + UInt32(k)) else { continue }
+                    name += c >= 32 && c < 127 ? String(UnicodeScalar(UInt8(c))) : "."
+                }
                 print("CurApName(0x910): \(name)")
             }
             if !ring.lines.isEmpty { print("CUDA trace tail:"); for line in ring.lines.suffix(60) { print("  " + line) } }

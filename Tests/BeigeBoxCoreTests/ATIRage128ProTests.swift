@@ -466,7 +466,7 @@ final class ATIRage128ProTests: XCTestCase {
         XCTAssertEqual(try get(card, 0x1C88), 0x0002_0002)
         XCTAssertEqual(try get(card, 0x1C8C), 0x0005_0005)
         try submit(card, [0x4000_0000 | (0x1D44 / 4) << 11 | 0x1C88 / 4, 0, 0xFF])
-        try submit(card, [0x0001_8000 | 0x1D44 / 4, 0, UInt32.max])
+        try submit(card, [UInt32(0x0001_8000 | 0x1D44 / 4), 0, UInt32.max])
         try submit(card, [0x8000_0000, 0xC000_1000, 0xDEAD_BEEF])
         try triangle(card, color: 0xFF12_3456)
         XCTAssertEqual(pixel(card, 1, 1), 0xFF12_3456)

@@ -777,14 +777,31 @@ struct BeigeBoxCommand {
                     let interacting = m.cuda.inputNeedsPacing || typed || shared.inputCount != inputs
                     let sounding = now < audioActiveUntil
                     let wait: Double
+                    // Burst for I/O only. Drawing is paced to real time like everything else:
+                    // Tiger times its animations (the genie, sheets, Exposé) by the time base,
+                    // so a redraw that ran ahead of the host clock played them fast, and the
+                    // next paced pass slowed them again.
                     let activeBurst = turbo || diskWorking || now < ioActiveUntil
-                        || wrote > 0 || rectangles > 0 || redraw.isDrawing
                     if !interacting && !sounding && activeBurst {
-                        // Burst for drawing and I/O, not merely because a quiet guest writes RAM.
                         clockPacing.restart(at: now)
                         wait = 0
                     } else {
                         wait = clockPacing.wait(cycles: elapsedGuest, rate: rate, started: started, now: now)
+                        // A pass the host could not run in real time (a heavy redraw) leaves
+                        // the guest's clock behind. Let that time pass unexecuted, at most a
+                        // frame per pass, as a slower real Mac's time base keeps counting: the
+                        // animation then drops frames instead of slowing down. Not while the
+                        // guest keeps interrupts off (a kernel timing its own instructions)
+                        // or before it has reached its startup disk.
+                        if wait == 0 && !interruptsOff && commands != commandsAtStart {
+                            let behind = clockPacing.catchUp(now: now, limit: 1.0 / 60.0)
+                            let owed = Int(behind * rate)
+                            if owed > 0 {
+                                let from = m.cpu.elapsedCycles
+                                m.idle(owed)
+                                guestCycles += m.cpu.elapsedCycles - from
+                            }
+                        }
                     }
                     if wait > 0 {
                         let deadline = now + wait

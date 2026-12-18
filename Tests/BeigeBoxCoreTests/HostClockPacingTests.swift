@@ -37,6 +37,17 @@ final class HostClockPacingTests: XCTestCase {
         XCTAssertEqual(clock.wait(cycles: 20, rate: 1000, started: 20.002, now: 20.003), 0.019, accuracy: 0.000001)
     }
 
+    func testCatchUpCountsLagAsElapsedUpToLimit() {
+        var clock = HostClockPacing(hostTime: 0)
+        // 20 ms of guest time took 50 ms of host time: 30 ms behind.
+        XCTAssertEqual(clock.wait(cycles: 20, rate: 1000, started: 0, now: 0.05), 0)
+        XCTAssertEqual(clock.catchUp(now: 0.05, limit: 0.01), 0.01, accuracy: 0.000001)
+        XCTAssertEqual(clock.catchUp(now: 0.05, limit: 1), 0.02, accuracy: 0.000001)
+        // Caught up: the next pass is paced from the host's time again.
+        XCTAssertEqual(clock.catchUp(now: 0.05, limit: 1), 0)
+        XCTAssertEqual(clock.wait(cycles: 20, rate: 1000, started: 0.05, now: 0.051), 0.019, accuracy: 0.000001)
+    }
+
     func testSlowExecutionDoesNotAddSleep() {
         var clock = HostClockPacing(hostTime: 0)
         XCTAssertEqual(clock.wait(cycles: 20, rate: 1000, started: 0, now: 0.1), 0)

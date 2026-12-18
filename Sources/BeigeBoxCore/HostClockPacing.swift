@@ -16,4 +16,13 @@ public struct HostClockPacing {
         deadline = max(deadline, started - 0.03) + Double(cycles) / rate
         return max(0, deadline - now)
     }
+
+    /// How far the guest's clock is behind the host's, up to `limit` seconds, now counted
+    /// as having passed: the caller lets that much guest time pass without executing it, as
+    /// a slower real machine's time base keeps counting while its processor falls behind.
+    public mutating func catchUp(now: Double, limit: Double) -> Double {
+        let behind = min(limit, max(0, now - deadline))
+        deadline += behind
+        return behind
+    }
 }

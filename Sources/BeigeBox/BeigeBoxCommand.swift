@@ -48,12 +48,14 @@ struct BeigeBoxCommand {
     /// Every option that takes a value (`--survey` and `--display` take none).
     nonisolated static let optionNames: Set<String> = ["--rom", "--steps", "--ram-mib", "--trace", "--screenshot", "--cdrom", "--disk", "--disk-unit", "--disk-mode", "--new-disk-mib", "--cdrom-channel", "--scsi-cdrom", "--physical-cdrom", "--ethernet", "--mach64", "--graphics", "--video-card", "--cpu-speed", "--cpus", "--jit", "--host-routines", "--boot-device", "--boot-file", "--boot-command", "--direct-boot", "--boot-args", "--verbose-boot", "--nvram", "--usb-storage"]
 
-    static func run() throws {
-        if CommandLine.arguments.count == 1, Bundle.main.bundleURL.pathExtension == "app" {
+    /// `arguments` nil: the command line. `window`: run the machine in this window (Start),
+    /// instead of opening one.
+    static func run(_ arguments: [String]? = nil, in window: GuestDisplay? = nil) throws {
+        if arguments == nil, CommandLine.arguments.count == 1, Bundle.main.bundleURL.pathExtension == "app" {
             try runAppWindow()
             return
         }
-        let args = Array(CommandLine.arguments.dropFirst())
+        let args = arguments ?? Array(CommandLine.arguments.dropFirst())
         if args.isEmpty || args == ["--help"] {
             print("""
             BeigeBox — original Swift Beige Power Macintosh G3 emulator (bring-up stage)
@@ -879,6 +881,10 @@ struct BeigeBoxCommand {
                     log("Wrote \(m.bus.ramSize) bytes of guest RAM to \(path)\n\(m.diagnostics())")
                 }
                 keepNVRAM(m)
+                // The next Start runs in this process: let go of the host's sound output and
+                // network stack, which a stopped machine no longer uses.
+                audio.stop()
+                m.heathrow.ethernet.link = nil
                 shared.finished = true
                 if done >= budget {
                     let hostSeconds = max(0.001, ProcessInfo.processInfo.systemUptime - pacingFrom)
@@ -893,9 +899,15 @@ struct BeigeBoxCommand {
             emulation.qualityOfService = .userInteractive
             emulation.name = "BeigeBox emulation"
             emulation.start()
+            let started = LaunchSettings(options: survey ? options.merging(["--survey": "on"]) { a, _ in a } : options,
+                                         environment: ProcessInfo.processInfo.environment)
+            if let window {
+                do { try window.begin(shared: shared, machine: machine, settings: started) }
+                catch { shared.stop = true; throw error }
+                return
+            }
             let display = try GuestDisplay(device: device, shared: shared, video: machine.video,
-                                           settings: LaunchSettings(options: survey ? options.merging(["--survey": "on"]) { a, _ in a } : options,
-                                                                    environment: ProcessInfo.processInfo.environment), machine: machine)
+                                           settings: started, machine: machine)
             display.input = machine.cuda
             display.run()
             return

@@ -271,28 +271,15 @@ struct LaunchSettings: Codable, Equatable {
         if let data = try? JSONEncoder().encode(absolutePaths) { UserDefaults.standard.set(data, forKey: Self.key) }
     }
 
-    /// Start BeigeBox again with these settings, then call `started` (which quits this one).
-    func launch(then started: @escaping @MainActor @Sendable () -> Void) throws {
-        var environment = ProcessInfo.processInfo.environment
-        environment["BEIGEBOX_DISPLAY"] = display.isEmpty ? nil : display
-        environment["BEIGEBOX_NVRAM"] = nil // `--nvram` says which file, or none
-        environment["BEIGEBOX_TURBO"] = String(turboLevel)
-        environment["BEIGEBOX_SERIAL"] = serial
-        if Bundle.main.bundleURL.pathExtension == "app" {
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.arguments = arguments
-            configuration.environment = environment
-            configuration.createsNewApplicationInstance = true
-            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, _ in
-                Task { @MainActor in started() }
-            }
-        } else {
-            let process = Process()
-            process.executableURL = Bundle.main.executableURL
-            process.arguments = arguments
-            process.environment = environment
-            try process.run()
-            Task { @MainActor in started() }
+    /// The environment a run with these settings reads, set in this process: Start runs the
+    /// next machine in the same window (`GuestDisplay.begin`), not in a new instance.
+    func applyEnvironment() {
+        func set(_ key: String, _ value: String?) {
+            if let value { setenv(key, value, 1) } else { unsetenv(key) }
         }
+        set("BEIGEBOX_DISPLAY", display.isEmpty ? nil : display)
+        set("BEIGEBOX_NVRAM", nil) // `--nvram` says which file, or none
+        set("BEIGEBOX_TURBO", String(turboLevel))
+        set("BEIGEBOX_SERIAL", serial)
     }
 }

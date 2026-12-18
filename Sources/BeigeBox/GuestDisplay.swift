@@ -132,8 +132,9 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private let device: MTLDevice
     /// The card's scanout on the GPU (BeigeBoxCore/MetalScanout.swift): the same pipeline
     /// `--screenshot` and the tests draw with, encoding straight into this window's drawable.
-    private let scanout: MetalScanout
-    private let shared: GuestFrame
+    /// Start replaces it and `shared` with the next machine's.
+    private var scanout: MetalScanout
+    private var shared: GuestFrame
     private var window: NSWindow?
     private var view: GuestView?
     private var shownSize = CGSize.zero
@@ -162,9 +163,9 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
     private var toolbarItems: [NSToolbarItem.Identifier: NSToolbarItem] = [:]
     private var statusLabel: NSTextField?
     private var hintLabel: NSTextField?
-    private var starting = false, launched = false
-    /// The app's window before Start: no machine runs behind it.
-    private let idle: Bool
+    private var starting = false
+    /// The app's window before the first Start: no machine runs behind it.
+    private var idle: Bool
     private let traceFrames = ProcessInfo.processInfo.environment["BEIGEBOX_FRAME_TRACE"] == "1"
     /// The next refresh draws even without a new picture: the window changed size, or the
     /// machine was switched off.
@@ -176,18 +177,23 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         self.shared = shared
         self.startedWith = settings
         self.settings = settings
-        let memory = machine?.displayMemory ?? (pointer: video.vram, size: ATIRage.vramSize)
-        // A Radeon's pictures are captured by the GPU, in order with its Metal drawing.
-        let scanout: MetalScanout
-        if let machine, machine.displayCard == .radeon7000 || machine.displayCard == .radeon7000AGP,
-           let radeon = machine.radeon7000 {
-            scanout = try MetalScanout(device: device, radeon: radeon)
-        } else {
-            scanout = try MetalScanout(device: device, vram: memory.pointer, size: memory.size)
-        }
+        let scanout = try Self.scanout(device: device, video: video, machine: machine)
         self.scanout = scanout
         super.init()
-        let traceFrames = self.traceFrames
+        Self.capture(into: shared, with: scanout, trace: traceFrames)
+    }
+
+    private static func scanout(device: MTLDevice, video: ATIRage, machine: Machine?) throws -> MetalScanout {
+        // A Radeon's pictures are captured by the GPU, in order with its Metal drawing.
+        if let machine, machine.displayCard == .radeon7000 || machine.displayCard == .radeon7000AGP,
+           let radeon = machine.radeon7000 {
+            return try MetalScanout(device: device, radeon: radeon)
+        }
+        let memory = machine?.displayMemory ?? (pointer: video.vram, size: ATIRage.vramSize)
+        return try MetalScanout(device: device, vram: memory.pointer, size: memory.size)
+    }
+
+    private static func capture(into shared: GuestFrame, with scanout: MetalScanout, trace traceFrames: Bool) {
         shared.captures { state in
             let start = traceFrames ? ProcessInfo.processInfo.systemUptime : 0
             let captured = scanout.capture(state)
@@ -196,6 +202,18 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
                              start, (ProcessInfo.processInfo.systemUptime - start) * 1000, captured ? 1 : 0))
             }
             return captured
+        }
+    }
+
+    /// Host keys and mouse to whichever machine is running in the window.
+    private func connectInput(_ view: GuestView) {
+        view.onKey = { [weak self] code, down in self?.shared.noteInput(); self?.input?.key(code, down: down) }
+        view.onMouse = { [weak self] dx, dy, buttons in
+            guard let self else { return }
+            shared.noteInput()
+            input?.mouse(dx: dx, dy: dy, buttons: buttons)
+            // A display the guest put to sleep wakes only for a brisk movement (Cuda.nudge).
+            if hadVideo, !shared.hasVideo, dx != 0 || dy != 0 { input?.nudge() }
         }
     }
 
@@ -215,14 +233,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         window.titleVisibility = .hidden
         window.contentAspectRatio = NSSize(width: 4, height: 3)
         let view = GuestView(frame: window.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 640, height: 480), device: device)
-        view.onKey = { [weak self] code, down in self?.shared.noteInput(); self?.input?.key(code, down: down) }
-        view.onMouse = { [weak self] dx, dy, buttons in
-            guard let self else { return }
-            shared.noteInput()
-            input?.mouse(dx: dx, dy: dy, buttons: buttons)
-            // A display the guest put to sleep wakes only for a brisk movement (Cuda.nudge).
-            if hadVideo, !shared.hasVideo, dx != 0 || dy != 0 { input?.nudge() }
-        }
+        connectInput(view)
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         // Driven by the host display's refresh at 60 frames a second (every refresh of a
@@ -301,11 +312,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
                 + "\n\nChoose the ROM, disks and settings in the toolbar or the Machine, Drives, Boot, View and Debug menus, then click Start."
             if window?.title != "BeigeBox" { window?.title = "BeigeBox" }
             refreshToolbar()
-            if starting, !launched {
-                launched = true
-                do { try settings.launch { NSApplication.shared.terminate(nil) } }
-                catch { statusLabel?.stringValue = "Could not start BeigeBox: \(error)" }
-            }
+            if starting { startHere() }
             return
         } else {
             let status = shared.status
@@ -331,14 +338,40 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
             if title != self.title { self.title = title; window?.title = title }
         }
         refreshToolbar()
-        if starting, !launched, shared.finished {
-            launched = true
-            do {
-                try settings.launch { NSApplication.shared.terminate(nil) }
-            } catch {
-                statusLabel?.stringValue = "Could not start BeigeBox: \(error)"
-            }
+        if starting, shared.finished { startHere() }
+    }
+
+    /// Start, once the last machine has stopped and written back its disk and NVRAM: the
+    /// next one runs in this window, in this process.
+    private func startHere() {
+        starting = false
+        settings.applyEnvironment()
+        do {
+            try BeigeBoxCommand.run(settings.arguments, in: self)
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Could not start BeigeBox"
+            alert.informativeText = "\(error)\n\nCheck the ROM and drive settings, then try Start again."
+            alert.runModal()
         }
+        refreshToolbar()
+    }
+
+    /// A machine `BeigeBoxCommand.run` has just started, shown in this window from now on.
+    func begin(shared: GuestFrame, machine: Machine, settings started: LaunchSettings) throws {
+        let scanout = try Self.scanout(device: device, video: machine.video, machine: machine)
+        Self.capture(into: shared, with: scanout, trace: traceFrames)
+        self.scanout = scanout
+        self.shared = shared
+        input = machine.cuda
+        idle = false
+        startedWith = started
+        settings = started
+        hadVideo = false
+        shownSize = .zero
+        redrawWanted = true
+        if let view { connectInput(view) }
+        diagnostic?.isHidden = true
     }
 
     func windowDidResignKey(_ notification: Notification) { view?.releaseInput() }

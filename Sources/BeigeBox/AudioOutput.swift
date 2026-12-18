@@ -87,6 +87,12 @@ final class AudioOutput: @unchecked Sendable {
         return true
     }
 
+    /// Emulation thread, when the machine has stopped: release the host's output device.
+    func stop() {
+        engine.stop()
+        failed = true // no later frames restart it
+    }
+
     /// Emulation thread: the next frames (interleaved stereo) at `rate` frames per second.
     /// Returns at once; the frames are heard one lead later (`SoundQueue`).
     func play(_ samples: [Int16], rate: Int) {

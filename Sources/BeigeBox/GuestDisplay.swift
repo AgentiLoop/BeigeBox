@@ -213,7 +213,7 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         view.onMouse = { [weak self] dx, dy, buttons in
             guard let self else { return }
             shared.noteInput()
-            input?.mouse(dx: dx, dy: dy, buttons: buttons)
+            input?.hostMouse(dx: dx, dy: dy, buttons: buttons)
             // A display the guest put to sleep wakes only for a brisk movement (Cuda.nudge).
             if hadVideo, !shared.hasVideo, dx != 0 || dy != 0 { input?.nudge() }
         }
@@ -441,12 +441,12 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
 /// the view has the focus.
 final class GuestView: MTKView {
     var onKey: ((UInt8, Bool) -> Void)?
-    /// Movement, and the buttons held: bit 0 the left button, bit 1 the right.
-    var onMouse: ((Int, Int, UInt8) -> Void)?
+    /// Movement in Mac points, fractions included, and the buttons held: bit 0 the left
+    /// button, bit 1 the right.
+    var onMouse: ((Double, Double, UInt8) -> Void)?
     var guestSize = CGSize(width: 640, height: 480)
     private(set) var captured = false
     private var buttonsDown: UInt8 = 0
-    private var remainder = NSPoint.zero
     private var modifiers: NSEvent.ModifierFlags = []
     private var held: Set<UInt8> = []
     private var tracking: NSTrackingArea?
@@ -527,13 +527,8 @@ final class GuestView: MTKView {
     }
 
     private func moveMouse(_ event: NSEvent) {
-        guard captured else { return }
-        remainder.x += event.deltaX
-        remainder.y += event.deltaY
-        let dx = Int(remainder.x), dy = Int(remainder.y)
-        remainder.x -= CGFloat(dx)
-        remainder.y -= CGFloat(dy)
-        if dx != 0 || dy != 0 { onMouse?(dx, dy, buttonsDown) }
+        guard captured, event.deltaX != 0 || event.deltaY != 0 else { return }
+        onMouse?(event.deltaX, event.deltaY, buttonsDown)
     }
 
     override func mouseMoved(with event: NSEvent) { moveMouse(event) }
@@ -545,7 +540,6 @@ final class GuestView: MTKView {
         if !captured {
             guard onMouse != nil, window?.isKeyWindow == true, CGAssociateMouseAndMouseCursorPosition(0) == .success else { return }
             captured = true
-            remainder = .zero
             NSCursor.hide()
             flagsChanged(with: event)
             return // The capturing click is not sent to the guest.

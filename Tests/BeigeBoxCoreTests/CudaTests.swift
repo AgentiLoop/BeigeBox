@@ -134,6 +134,34 @@ func testHeldKeyAndItsReleaseNeedPacingUntilDelivered() throws {
         }
     }
 
+    /// Host motion in points: one count a point through the classic 200-cpi protocol, two
+    /// through the 400-cpi extended one, fractions carried; fast moves split at 63 and 127.
+    func testHostMotionScalesToTheMouseResolution() throws {
+        try send([1, 0x01, 1])
+        _ = try receive(); _ = try readShiftRegister()
+        cuda.hostMouse(dx: 1.5, dy: -0.75, buttons: 0)
+        XCTAssertEqual(try receive(), [0, 0x40, 0x3C, 0x80, 0x81], "1 count across; the fractions wait")
+        _ = try readShiftRegister()
+        cuda.hostMouse(dx: 0.5, dy: -0.25, buttons: 0)
+        try waitFor("classic carry") { treq }
+        XCTAssertEqual(try receive(), [0, 0x40, 0x3C, 0x80 | 0x7F, 0x81], "1 + 1 across, -1 down")
+        _ = try readShiftRegister()
+        try send([0, 0x3B, 3, 4])
+        XCTAssertEqual(try receive(), [0, 0, 0x3B])
+        _ = try readShiftRegister()
+        cuda.hostMouse(dx: 1.5, dy: 0.5, buttons: 0)
+        try waitFor("extended move") { treq }
+        XCTAssertEqual(try receive(), [0, 0x40, 0x3C, 0x81, 0x83, 0x88], "3 and 1 counts")
+        _ = try readShiftRegister()
+        cuda.hostMouse(dx: 100, dy: 0, buttons: 0)
+        try waitFor("extended fast move") { treq }
+        XCTAssertEqual(try receive(), [0, 0x40, 0x3C, 0x80, 0xFF, 0x88], "127 counts first")
+        _ = try readShiftRegister()
+        try waitFor("rest of the fast move") { treq }
+        XCTAssertEqual(try receive(), [0, 0x40, 0x3C, 0x80, 0x80 | 73, 0x88], "then 73")
+        _ = try readShiftRegister()
+    }
+
     func testResetClearsInputPacing() {
         cuda.key(0x36, down: true)
         cuda.mouse(dx: 0, dy: 0, buttons: 1)

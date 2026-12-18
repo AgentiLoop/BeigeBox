@@ -28,7 +28,7 @@ final class ADBMouseTests: XCTestCase {
         let (description, timedOut) = bus.command(talk1, [])
         XCTAssertFalse(timedOut)
         XCTAssertEqual(description.count, 8)
-        XCTAssertEqual(Array(description[4...]), [0x00, 0xC8, 1, 2], "200 counts to the inch, a mouse, two buttons")
+        XCTAssertEqual(Array(description[4...]), [0x01, 0x90, 1, 2], "400 counts to the inch, a mouse, two buttons")
         _ = bus.command(listen3, [0x03, 3])
         XCTAssertEqual(bus.command(talk3, []).0, [0x63, 4], "handlers it does not have are refused")
         XCTAssertTrue(bus.command(0x2D, []).1, "the keyboard has no such register")

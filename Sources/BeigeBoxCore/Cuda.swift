@@ -61,7 +61,7 @@ public final class Cuda {
         autopoll = false; oneSecondMode = 0; secondTimer = 0; pollTimer = 0; settle = nil
         adb = ADBBus()
         inputLock.lock()
-        hostKeys = []; heldKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; mouseButtons = 0; nudges = []
+        hostKeys = []; heldKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; hostPX = 0; hostPY = 0; mouseButtons = 0; nudges = []
         inputLock.unlock()
         via.inputB = 0xFF
     }
@@ -148,6 +148,8 @@ public final class Cuda {
     private var heldKeys: Set<UInt8> = []
     private var hostButtons: [UInt8] = []
     private var hostDX = 0, hostDY = 0
+    /// Host pointer motion in Mac points not yet sent as counts (`hostMouse`).
+    private var hostPX = 0.0, hostPY = 0.0
     /// Horizontal moves each sent in an autopoll packet of their own (`nudge`).
     private var nudges: [Int] = []
     private var mouseButtons: UInt8 = 0
@@ -183,6 +185,18 @@ public final class Cuda {
         inputLock.unlock()
     }
 
+    /// The host's pointer motion in Mac points, fractions included, and the buttons held
+    /// (thread-safe). A point is one count of a 200-cpi mouse, as before, and two counts of the
+    /// 400-cpi extended mouse: the same speed through a guest that scales by the resolution
+    /// it reads (Mac OS X: IOHIPointing's acceleration curve is in inches, `resolution()` from
+    /// register 1), in steps half the size.
+    public func hostMouse(dx: Double, dy: Double, buttons: UInt8) {
+        inputLock.lock()
+        hostPX += dx; hostPY += dy
+        if buttons & 3 != (hostButtons.last ?? mouseButtons) { hostButtons.append(buttons & 3) }
+        inputLock.unlock()
+    }
+
     /// Move the pointer 40 counts right and back, in two packets (thread-safe). With its display
     /// asleep, Mac OS X 10.4 wakes it only for pointer motion of 20 counts within 50 ms
     /// (IOHIDFamily-172.8 IOHIDSystem::relativePointerEventGated, kIOHIDRelativeTickleThresholdPixel),
@@ -203,9 +217,18 @@ public final class Cuda {
         } else if !nudges.isEmpty {
             queue.append([0, 0x40, adb.devices[1].address << 4 | 0x0C]
                          + adb.mouseReport(dx: nudges.removeFirst(), dy: 0, buttons: mouseButtons))
-        } else if hostDX != 0 || hostDY != 0 || !hostButtons.isEmpty {
+        } else {
+            let extended = adb.devices[1].handler == 4
+            let perPoint = Double(extended ? ADBBus.extendedResolution / 200 : 1)
+            let cx = Int(hostPX * perPoint), cy = Int(hostPY * perPoint)
+            hostPX -= Double(cx) / perPoint; hostPY -= Double(cy) / perPoint
+            hostDX += cx; hostDY += cy
+            guard hostDX != 0 || hostDY != 0 || !hostButtons.isEmpty else { return }
             if !hostButtons.isEmpty { mouseButtons = hostButtons.removeFirst() }
-            let dx = max(-63, min(63, hostDX)), dy = max(-63, min(63, hostDY))
+            // The extended protocol carries ten-bit movements; 127 keeps the old 63-count
+            // limit's distance at twice the resolution.
+            let limit = extended ? 127 : 63
+            let dx = max(-limit, min(limit, hostDX)), dy = max(-limit, min(limit, hostDY))
             hostDX -= dx; hostDY -= dy
             queue.append([0, 0x40, adb.devices[1].address << 4 | 0x0C]
                          + adb.mouseReport(dx: dx, dy: dy, buttons: mouseButtons))
@@ -392,6 +415,8 @@ public final class Cuda {
 public struct ADBBus {
     public struct Device { var address: UInt8; var handler: UInt8; var pending: [UInt8] = [] }
     public var devices = [Device(address: 2, handler: 1), Device(address: 3, handler: 1)]
+    /// Counts to the inch the extended (handler 4) mouse reports in register 1.
+    public static let extendedResolution = 400
 
     public init() {}
 
@@ -433,9 +458,9 @@ public struct ADBBus {
                 return ([0x60 | devices[index].address, devices[index].handler], false)
             }
             if register == 1 && index == 1 && devices[index].handler == 4 {
-                // The extended mouse's description: identifier, 200 counts to the inch (what
+                // The extended mouse's description: identifier, 400 counts to the inch,
                 // a host assumes of handler 2), class 1 = mouse, two buttons.
-                return (Array("bbox".utf8) + [0x00, 0xC8, 0x01, 0x02], false)
+                return (Array("bbox".utf8) + [UInt8(Self.extendedResolution >> 8), UInt8(Self.extendedResolution & 0xFF), 0x01, 0x02], false)
             }
             if register == 0 {
                 if devices[index].pending.isEmpty { return ([], true) }

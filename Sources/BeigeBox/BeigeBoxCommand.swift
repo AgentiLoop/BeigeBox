@@ -448,6 +448,13 @@ struct BeigeBoxCommand {
             card.writeTrace = { offset, value in
                 file.write(Data(String(format: "%llu %04X %08X pc %08X lr %08X\n", cpu.retired, offset, value, cpu.pc, cpu.lr).utf8))
             }
+            // BEIGEBOX_RADEON_READS=1: reads too, marked R, except the vblank/status polls.
+            if ProcessInfo.processInfo.environment["BEIGEBOX_RADEON_READS"] == "1" {
+                card.readTrace = { offset, value in
+                    guard ![0x44, 0x5C, 0x210].contains(offset) else { return }
+                    file.write(Data(String(format: "%llu R%04X %08X pc %08X lr %08X\n", cpu.retired, offset, value, cpu.pc, cpu.lr).utf8))
+                }
+            }
         }
         if let path = ProcessInfo.processInfo.environment["BEIGEBOX_RADEON_P3LOG"], let card = machine.radeon7000,
            FileManager.default.createFile(atPath: path, contents: nil), let file = FileHandle(forWritingAtPath: path) {

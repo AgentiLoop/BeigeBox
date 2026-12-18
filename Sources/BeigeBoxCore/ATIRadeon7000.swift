@@ -151,6 +151,9 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     /// Called for every register write (offset, register-order value) when set; for
     /// bring-up traces (BEIGEBOX_RADEON_TRACE).
     public var writeTrace: ((Int, UInt32) -> Void)?
+    /// Called for every register read (offset, register-order value) when set
+    /// (BEIGEBOX_RADEON_READS): what a driver waits for.
+    public var readTrace: ((Int, UInt32) -> Void)?
     /// Survey diagnostics: the first PACKET3 bodies with 3D state (BEIGEBOX_RADEON_P3LOG).
     public var packetLog: ((String) -> Void)?
     var packetsLogged = 0
@@ -437,6 +440,12 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         0x2084, 0x2140, 0x3258,
         // Unnamed in the Linux headers; written by ATIRadeon.kext, stored only.
         0x790, 0x7B0, 0x7D0, 0x19E4, 0x3268,
+        // Read (never written) by Tiger's RV100 NDRV while re-probing outputs after a
+        // wake from system sleep, next to the TV DAC and DISP_HW_DEBUG accesses; reads 0.
+        0x280,
+        // Next to TV_DAC_CNTL: the same output re-probe saves it, writes 0x01F56667, reads it
+        // back and restores it (no TV attached); stored and read back.
+        0x888,
     ]
 
     /// Engine set-up registers ATIRadeon::stop_promo4_engine and its successor clear
@@ -501,7 +510,11 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
         case 0x7C0: return 0                                      // CP_STAT: idle
         case 0xE7C: return 0                                      // RBBM_CMDFIFO_STAT
         case 0x1D4: return 0                                      // AIC_STAT: no faults
-        case 0x150: return 0x4                                    // MC_STATUS: MC_IDLE
+        // MC_STATUS: MEM_PWRUP_COMPL_A/B (bits 0, 1) and MC_IDLE (bit 2). Memory power-up is
+        // instant here. Tiger's RV100 NDRV polls the power-up bits after pulsing
+        // MEM_SDRAM_RESET (0x158 bit 31) when waking from system sleep; with MC_IDLE alone
+        // it polled forever and the display never came back.
+        case 0x150: return 0x7
         case 0x44: return reg(0x44)                               // GEN_INT_STATUS
         // CRTC_STATUS: VBLANK_CUR from the raster when the machine provides a clock;
         // otherwise it alternates on every read so a wait-for-vblank loop still ends.
@@ -541,7 +554,9 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
             let word = UInt32(palette[i]) << 16 | UInt32(palette[i + 1]) << 8 | UInt32(palette[i + 2])
             return busValue(word, offset: 0, width: 4)
         }
-        return busValue(try registerWord(base), offset: offset & 3, width: width)
+        let word = try registerWord(base)
+        if let readTrace, !(0x60...0x6B).contains(base) { readTrace(base, word) }
+        return busValue(word, offset: offset & 3, width: width)
     }
 
     func writeRegister(_ offset: Int, width: Int, value: UInt32) throws {

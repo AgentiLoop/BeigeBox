@@ -113,19 +113,33 @@ final class RadeonMetal2DTests: XCTestCase {
         XCTAssertEqual((0..<0x9000).filter { a.vram[$0] != b.vram[$0] }.count, 0)
     }
 
-    private func agp(_ c: ATIRadeon7000) {
+    private func agp(_ c: ATIRadeon7000, bulk: Bool = false) {
         c.put(0x14C, 0x10FF_1000)               // AGP aperture 0x1000_0000...0x10FF_FFFF
         c.agpTranslate = { $0 }
-        c.systemMemory = { a in (a &* 2654435761) ^ (a >> 7) }
+        let word: (UInt32) -> UInt32 = { a in (a &* 2654435761) ^ (a >> 7) }
+        c.systemMemory = { a in word(a) }
+        // The same memory a page run at a time, byte k of each word as its big-endian lane k.
+        if bulk {
+            c.systemCopy = { physical, destination, count in
+                for i in 0..<count {
+                    let a = physical + UInt32(i)
+                    destination.storeBytes(of: UInt8(truncatingIfNeeded: word(a & ~3) >> ((3 - (a & 3)) * 8)),
+                                           toByteOffset: i, as: UInt8.self)
+                }
+            }
+        }
     }
     /// Copies from AGP memory: random depths, ROPs, masks, scissors, source byte orders
     /// and unaligned starts, against the CPU's system-memory reads.
-    func testGPUSystemMemoryCopiesMatchCPUBytes() throws {
+    func testGPUSystemMemoryCopiesMatchCPUBytes() throws { try systemMemoryCopies(bulk: false) }
+    /// The same copies with the source read as raw page runs and assembled into pixels on the GPU.
+    func testGPUAssembledSystemMemoryCopiesMatchCPUBytes() throws { try systemMemoryCopies(bulk: true) }
+    private func systemMemoryCopies(bulk: Bool) throws {
         var seed: UInt64 = 0xA6A6_0001
         func next() -> UInt64 { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return seed >> 11 }
         func pick<T>(_ v: [T]) -> T { v[Int(next() % UInt64(v.count))] }
         let cpu = try card(gpu: false), gpu = try card(gpu: true)
-        agp(cpu); agp(gpu)
+        agp(cpu); agp(gpu, bulk: bulk)
         for round in 0..<200 {
             let datatype = pick([UInt32(2), 3, 4, 6])
             let rop = pick([UInt32(0xCC), 0x66, 0x88, 0xEE, UInt32(next() & 0xFF)])

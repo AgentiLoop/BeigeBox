@@ -85,6 +85,9 @@ public final class ATIRadeon7000: MemoryMappedDevice, PCIMemoryTarget, PCIIOTarg
     public internal(set) var indirectBuffers: UInt64 = 0
     /// Reads a big-endian word of guest physical memory, for CP and GART fetches.
     public var systemMemory: ((UInt32) throws -> UInt32)?
+    /// Copies `count` bytes of guest physical memory from `physical`, in bus order, into
+    /// the pointer (one page or less at a time): bulk reads for 2D uploads.
+    public var systemCopy: ((UInt32, UnsafeMutableRawPointer, Int) throws -> Void)?
     /// Writes a big-endian word of guest physical memory (scratch write-back).
     public var systemStore: ((UInt32, UInt32) throws -> Void)?
     /// Scratch register write-backs performed.

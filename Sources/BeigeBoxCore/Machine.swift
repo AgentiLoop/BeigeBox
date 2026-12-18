@@ -311,6 +311,12 @@ public final class Machine {
             let p = self.bus.ramPointer + Int(physical)
             return UInt32(p[0]) << 24 | UInt32(p[1]) << 16 | UInt32(p[2]) << 8 | UInt32(p[3])
         }
+        card.systemCopy = { [unowned self] physical, destination, count in
+            guard count >= 0, UInt64(physical) + UInt64(count) <= UInt64(self.bus.ramSize) else {
+                throw EmulationError.configuration(String(format: "Radeon 7000: bus-master read outside RAM at 0x%08X", physical))
+            }
+            destination.copyMemory(from: self.bus.ramPointer + Int(physical), byteCount: count)
+        }
         card.systemStore = { [unowned self] physical, value in
             guard UInt64(physical) + 4 <= UInt64(self.bus.ramSize) else {
                 throw EmulationError.configuration(String(format: "Radeon 7000: bus-master write outside RAM at 0x%08X", physical))

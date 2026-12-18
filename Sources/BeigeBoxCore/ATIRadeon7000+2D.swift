@@ -212,11 +212,17 @@ extension ATIRadeon7000 {
             return
         }
         if let gpu = metal3D, s.needsS, let rect = metalRectangle(s, x0: x0, y0: y0, w: w, h: h, systemSource: true),
-           gpu.hasPendingWork || Int(rect.cols) * Int(rect.rows) >= metal2DMinimumPixels,
-           let source = try systemSource(s, rect, w: w, h: h) {
-            touch(rect, source: false)
-            gpu.rectangle(rect, source: source)
-            return
+           gpu.hasPendingWork || Int(rect.cols) * Int(rect.rows) >= metal2DMinimumPixels {
+            if let (raw, upload) = try systemSourceBytes(s, rect) {
+                touch(rect, source: false)
+                gpu.rectangle(rect, raw: raw, upload: upload)
+                return
+            }
+            if let source = try systemSource(s, rect, w: w, h: h) {
+                touch(rect, source: false)
+                gpu.rectangle(rect, source: source)
+                return
+            }
         }
         syncMetal("2D on CPU")   // the CPU paths below read and write VRAM
         if !s.needsS && !s.needsD && (!s.needsP || m >> 4 & 0xF == 13) {
@@ -396,6 +402,41 @@ extension ATIRadeon7000 {
     /// (every pixel of the unclipped rectangle, same order, same faults), then cut to the
     /// clipped range. Nil when any read could reach VRAM (the span touches the frame
     /// buffer range, or a pixel straddles a dword), since queued GPU work may change it.
+    /// The clipped source rows of a system-memory 2D copy as raw bus bytes, a page run at a
+    /// time, for the GPU to assemble into pixels (`MetalRadeon3D.rectangle(_:raw:upload:)`);
+    /// nil where `systemSource` is needed (3-byte pixels, no bulk connection) or applies.
+    private func systemSourceBytes(_ s: Setup, _ rect: MetalRadeon3D.Rect2D) throws -> ([UInt8], MetalRadeon3D.Upload)? {
+        guard let copy = systemCopy, s.bpp != 3, rect.cols > 0, rect.rows > 0 else { return nil }
+        let (src, pitch, tiled) = try selectedSurface(0x1428, enabled: master & 1 != 0)
+        let sx = Int(reg(0x1414)), sy = Int(reg(0x1418)), endian = [0, 1, 3, 2][Int(reg(0x15D4) & 3)]
+        let fb = reg(0x148), fbStart = Int((fb & 0xFFFF) << 16), fbTop = Int((fb >> 16) << 16 | 0xFFFF)
+        let cols = Int(rect.cols), rows = Int(rect.rows)
+        let first = src + (sy + Int(rect.row0)) * pitch + (sx + Int(rect.col0)) * s.bpp
+        let last = first + (rows - 1) * pitch + cols * s.bpp - 1
+        guard !tiled, src % s.bpp == 0, pitch % s.bpp == 0, first >= 0, last + 4 <= Int(UInt32.max),
+              last < fbStart || first > fbTop else { return nil }
+        let stride = (cols * s.bpp + 8) & ~3
+        var raw = [UInt8](repeating: 0, count: stride * rows)
+        var cache: [UInt32: Int] = [:]
+        try raw.withUnsafeMutableBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            for row in 0..<rows {
+                let start = first + row * pitch
+                var address = start & ~3
+                let end = (start + cols * s.bpp + 3) & ~3
+                var out = base + row * stride
+                while address < end {
+                    let page = address & ~0xFFF
+                    let count = min(end, page + 0x1000) - address
+                    let physical = try systemPage(UInt32(page), cache: &cache)
+                    try copy(UInt32(physical + (address & 0xFFF)), out, count)
+                    address += count; out += count
+                }
+            }
+        }
+        return (raw, MetalRadeon3D.Upload(rowStart: Int64(first), pitch: Int32(pitch), bpp: Int32(s.bpp),
+                                          endian: Int32(endian), stride: Int32(stride), cols: rect.cols, rows: rect.rows))
+    }
     private func systemSource(_ s: Setup, _ rect: MetalRadeon3D.Rect2D, w: Int, h: Int) throws -> [UInt32]? {
         let (src, pitch, tiled) = try selectedSurface(0x1428, enabled: master & 1 != 0)
         let sx = Int(reg(0x1414)), sy = Int(reg(0x1418)), endian = [0, 1, 3, 2][Int(reg(0x15D4) & 3)]

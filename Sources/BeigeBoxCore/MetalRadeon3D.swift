@@ -56,6 +56,7 @@ final class MetalRadeon3D {
     private(set) var texturedTriangles = 0
     private let sourcePipeline: MTLComputePipelineState
     private let rectanglePipeline: MTLComputePipelineState
+    private let systemSourcePipeline: MTLComputePipelineState
     /// Source snapshot for 2D copies (one UInt32 per pixel), so overlapping copies read
     /// every source pixel before any destination pixel is written, as the CPU path does.
     private let scratch: MTLBuffer
@@ -310,6 +311,19 @@ final class MetalRadeon3D {
         }
         scratch[g.y * uint(r.cols) + g.x] = value;
     }
+    struct Upload { long rowStart; int pitch, bpp, endian, stride, cols, rows; };
+    // A pixel of system memory as the 2D engine reads it over the bus: byte k of the pixel
+    // is lane ((address & 3) + k) ^ endian of the big-endian word holding it.
+    kernel void radeon2DSystemSource(device const uchar *raw [[buffer(0)]], constant Upload &u [[buffer(1)]],
+                                     device uint *out [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+        if (int(g.x) >= u.cols || int(g.y) >= u.rows) return;
+        long row = u.rowStart + long(g.y) * u.pitch;
+        long a = row + long(g.x) * u.bpp;
+        long word = long(g.y) * u.stride + ((a & ~3L) - (row & ~3L));
+        uint value = 0;
+        for (int k = 0; k < u.bpp; ++k) value |= uint(raw[word + (((a & 3) + k) ^ u.endian)]) << (8 * k);
+        out[g.y * uint(u.cols) + g.x] = value;
+    }
     static uint rop3(uint rop, uint p, uint s, uint d) {
         uint result = 0;
         for (int i = 0; i < 8; ++i)
@@ -351,9 +365,12 @@ final class MetalRadeon3D {
               let sourcePipeline = try? device.makeComputePipelineState(function: sourceFunction),
               let rectangleFunction = library.makeFunction(name: "radeon2DRectangle"),
               let rectanglePipeline = try? device.makeComputePipelineState(function: rectangleFunction),
+              let systemSourceFunction = library.makeFunction(name: "radeon2DSystemSource"),
+              let systemSourcePipeline = try? device.makeComputePipelineState(function: systemSourceFunction),
               let scratch = device.makeBuffer(length: Self.scratchPixels * 4, options: .storageModePrivate) else { return nil }
         self.sourcePipeline = sourcePipeline
         self.rectanglePipeline = rectanglePipeline
+        self.systemSourcePipeline = systemSourcePipeline
         self.scratch = scratch
         self.memory = memory
         self.queue = queue
@@ -404,6 +421,39 @@ final class MetalRadeon3D {
         encoder.setComputePipelineState(rectanglePipeline)
         encoder.dispatchThreads(MTLSize(width: Int(rect.cols), height: Int(rect.rows), depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: rectanglePipeline.threadExecutionWidth, height: 4, depth: 1))
+        rectangles += 1
+        uploadedRectangles += 1
+    }
+    /// Source rows copied from system memory as raw bus bytes; the GPU turns them into
+    /// pixels (`radeon2DSystemSource`). `rowStart` is the bus address of the first pixel of
+    /// the first row; each row of `raw` starts at that row's address rounded down to a word,
+    /// `stride` bytes after the previous one.
+    struct Upload {
+        var rowStart: Int64 = 0
+        var pitch: Int32 = 0, bpp: Int32 = 0, endian: Int32 = 0, stride: Int32 = 0, cols: Int32 = 0, rows: Int32 = 0
+    }
+    /// Encodes a 2D rectangle whose source is raw system-memory bytes: the byte-lane
+    /// swapping and pixel assembly the processor did per pixel run here, one thread a pixel.
+    func rectangle(_ rect: Rect2D, raw: [UInt8], upload: Upload) {
+        precondition(rect.needsS != 0 && upload.cols == rect.cols && upload.rows == rect.rows)
+        let device = memory.device
+        guard let input = device.makeBuffer(bytes: raw, length: max(4, raw.count), options: .storageModeShared),
+              let pixels = device.makeBuffer(length: max(4, Int(rect.cols) * Int(rect.rows) * 4), options: .storageModePrivate) else {
+            preconditionFailure("Metal source buffer allocation failed")
+        }
+        let encoder = encoder()
+        let grid = MTLSize(width: Int(rect.cols), height: Int(rect.rows), depth: 1)
+        var u = upload
+        encoder.setBuffer(input, offset: 0, index: 0)
+        encoder.setBytes(&u, length: MemoryLayout<Upload>.stride, index: 1)
+        encoder.setBuffer(pixels, offset: 0, index: 2)
+        encoder.setComputePipelineState(systemSourcePipeline)
+        encoder.dispatchThreads(grid, threadsPerThreadgroup: MTLSize(width: systemSourcePipeline.threadExecutionWidth, height: 4, depth: 1))
+        var r = rect
+        encoder.setBuffer(memory, offset: 0, index: 0)
+        encoder.setBytes(&r, length: MemoryLayout<Rect2D>.stride, index: 1)
+        encoder.setComputePipelineState(rectanglePipeline)
+        encoder.dispatchThreads(grid, threadsPerThreadgroup: MTLSize(width: rectanglePipeline.threadExecutionWidth, height: 4, depth: 1))
         rectangles += 1
         uploadedRectangles += 1
     }

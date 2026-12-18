@@ -189,20 +189,24 @@ extension ATIRadeon7000 {
     }
 
     func systemWord(_ address: UInt32, cache: inout [UInt32: Int]) throws -> UInt32 {
-        let page = address & ~0xFFF
-        let physical: Int
-        if let p = cache[page] { physical = p } else {
-            let agpLoc = reg(0x14C), agpStart = (agpLoc & 0xFFFF) << 16, agpTop = (agpLoc >> 16) << 16 | 0xFFFF
-            let base: UInt32
-            if let agpTranslate, agpLoc != 0, page >= agpStart, page <= agpTop {
-                base = try agpTranslate(reg(0x170) &+ (page - agpStart))
-            } else {
-                base = try gartPhysical(page)
-            }
-            physical = Int(base & ~0xFFF); cache[page] = physical
-        }
+        let physical = try systemPage(address & ~0xFFF, cache: &cache)
         guard let read = systemMemory else { throw cpFault("no system memory connection") }
         return try read(UInt32(physical) | (address & 0xFFC))
+    }
+
+    /// The physical page behind the bus page `page`, through the AGP aperture or the GART.
+    func systemPage(_ page: UInt32, cache: inout [UInt32: Int]) throws -> Int {
+        if let p = cache[page] { return p }
+        let agpLoc = reg(0x14C), agpStart = (agpLoc & 0xFFFF) << 16, agpTop = (agpLoc >> 16) << 16 | 0xFFFF
+        let base: UInt32
+        if let agpTranslate, agpLoc != 0, page >= agpStart, page <= agpTop {
+            base = try agpTranslate(reg(0x170) &+ (page - agpStart))
+        } else {
+            base = try gartPhysical(page)
+        }
+        let physical = Int(base & ~0xFFF)
+        cache[page] = physical
+        return physical
     }
 
     private func wrap(_ c: Int, _ size: Int, _ mode: UInt32) -> Int? {

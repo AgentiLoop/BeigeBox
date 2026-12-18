@@ -177,7 +177,14 @@ final class GuestDisplay: NSObject, MTKViewDelegate, NSWindowDelegate {
         self.startedWith = settings
         self.settings = settings
         let memory = machine?.displayMemory ?? (pointer: video.vram, size: ATIRage.vramSize)
-        let scanout = try MetalScanout(device: device, vram: memory.pointer, size: memory.size)
+        // A Radeon's pictures are captured by the GPU, in order with its Metal drawing.
+        let scanout: MetalScanout
+        if let machine, machine.displayCard == .radeon7000 || machine.displayCard == .radeon7000AGP,
+           let radeon = machine.radeon7000 {
+            scanout = try MetalScanout(device: device, radeon: radeon)
+        } else {
+            scanout = try MetalScanout(device: device, vram: memory.pointer, size: memory.size)
+        }
         self.scanout = scanout
         super.init()
         let traceFrames = self.traceFrames

@@ -68,20 +68,48 @@ public final class MetalScanout: @unchecked Sendable {
         try self.init(device: device, vram: video.vram, size: ATIRage.vramSize)
     }
 
-    /// Copy the framebuffer and cursor while the emulation thread owns VRAM. Shared buffers
-    /// let the CPU finish the snapshot without submitting to or waiting on the presentation
-    /// queue. The window keeps drawing its previous immutable capture until this one is ready.
+    /// A Radeon that draws on Metal: its pictures are captured on its own queue (`capture`).
+    private var radeon: ATIRadeon7000?
+
+    /// Capture the Radeon's pictures on the GPU, in order with its drawing.
+    public convenience init(device: MTLDevice, radeon: ATIRadeon7000) throws {
+        try self.init(device: device, vram: radeon.vram, size: ATIRadeon7000.vramSize)
+        self.radeon = radeon
+    }
+
+    /// Emulation thread. Take a picture of the framebuffer and cursor for the window, which
+    /// keeps drawing its previous picture until this one is ready.
+    ///
+    /// A Radeon drawing on Metal has it copied by the GPU, on the queue its drawing runs on:
+    /// the copy comes after every triangle and rectangle the guest has queued, so the
+    /// picture is of the drawing finished — a copy by the processor could catch the GPU
+    /// halfway through it — and the emulation thread neither copies nor waits. Other cards
+    /// are copied by the processor while the emulation thread owns video memory.
     public func capture(_ state: DisplayState) -> Bool {
-        let free = lock.withLock { frames.indices.first { $0 != latest?.frame && frames[$0].inFlight == 0 } }
-        guard let free else { return false }
-        func copy(_ offset: Int, _ count: Int) {
-            let from = min(max(0, offset), vramSize), length = min(max(0, count), vramSize - from)
-            guard length > 0 else { return }
-            memcpy(frames[free].buffer.contents() + from, vram.contents() + from, length)
+        let free: Int? = lock.withLock {
+            guard let free = frames.indices.first(where: { $0 != latest?.frame && frames[$0].inFlight == 0 }) else { return nil }
+            frames[free].inFlight += 1 // until filled
+            return free
         }
-        copy(state.start, state.pitch * state.height)
-        if state.cursorVisible { copy(state.cursorBase, state.cursorARGB != 0 ? 64 * 256 : 1024) }
-        lock.withLock { latest = (free, state) }
+        guard let free else { return false }
+        let frame = frames[free]
+        var ranges = [(low: state.start, high: state.start + state.pitch * state.height)]
+        if state.cursorVisible {
+            ranges.append((state.cursorBase, state.cursorBase + (state.cursorARGB != 0 ? 64 * 256 : 1024)))
+        }
+        if let gpu = radeon?.metal3D,
+           gpu.snapshot(ranges, into: frame.buffer, completed: { [self] in
+               lock.withLock { frame.inFlight -= 1; latest = (free, state) }
+           }) {
+            return true
+        }
+        radeon?.syncMetal("capture")
+        for range in ranges {
+            let from = min(max(0, range.low), vramSize), length = min(max(0, range.high - range.low), vramSize - from)
+            guard length > 0 else { continue }
+            memcpy(frame.buffer.contents() + from, vram.contents() + from, length)
+        }
+        lock.withLock { frame.inFlight -= 1; latest = (free, state) }
         return true
     }
 

@@ -441,6 +441,31 @@ final class MetalRadeon3D {
         if command.status != .completed { command.waitUntilCompleted(); waits += 1 }
         precondition(command.status == .completed, "Metal drawing failed: \(String(describing: command.error))")
     }
+    /// Copies the VRAM byte ranges [low, high) into `target` at the same offsets, on this
+    /// queue: after every triangle and rectangle already queued, so the copy shows the
+    /// drawing finished, and without the emulation thread waiting or copying. The ranges are
+    /// marked touched, so a CPU write to them waits for the copy (`overlaps`). `completed`
+    /// runs on a Metal thread once `target` holds the copy. False if `target` belongs to
+    /// another device; nothing is then queued.
+    func snapshot(_ ranges: [(low: Int, high: Int)], into target: MTLBuffer,
+                  completed: @escaping @Sendable () -> Void) -> Bool {
+        guard target.device === memory.device, target.length >= memory.length else { return false }
+        flush()
+        guard let command = queue.makeCommandBuffer(), let blit = command.makeBlitCommandEncoder() else { return false }
+        for range in ranges {
+            // Buffer copies on macOS move whole 32-bit words.
+            let low = max(0, range.low) & ~3, high = min(memory.length, (range.high + 3) & ~3)
+            guard high > low else { continue }
+            blit.copy(from: memory, sourceOffset: low, to: target, destinationOffset: low, size: high - low)
+            touch(low, high)
+        }
+        blit.endEncoding()
+        command.addCompletedHandler { _ in completed() }
+        command.commit()
+        inFlight = command
+        submissions += 1
+        return true
+    }
     /// Last committed command buffer (the queue is serial, so it completes last).
     private var inFlight: MTLCommandBuffer?
     /// True while any GPU work is queued or still running on VRAM.

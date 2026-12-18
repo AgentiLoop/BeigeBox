@@ -62,6 +62,7 @@ public final class Cuda {
         adb = ADBBus()
         inputLock.lock()
         hostKeys = []; heldKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; mouseButtons = 0; nudges = []
+        owedX = 0; owedY = 0; steering = PointerSteering()
         inputLock.unlock()
         via.inputB = 0xFF
     }
@@ -183,6 +184,24 @@ public final class Cuda {
         inputLock.unlock()
     }
 
+    /// Host pointer motion in guest screen pixels, and the buttons held (thread-safe). While
+    /// the guest shows a hardware cursor (`pointerPosition`), the counts sent are steered by
+    /// watching where it goes, so the guest's own acceleration (Mac OS X scales every report
+    /// by its size) does not pile on top of the host's. Otherwise the pixels go out as counts.
+    public func point(dx: Int, dy: Int, buttons: UInt8) {
+        inputLock.lock()
+        owedX += dx; owedY += dy
+        if buttons & 3 != (hostButtons.last ?? mouseButtons) { hostButtons.append(buttons & 3) }
+        inputLock.unlock()
+    }
+
+    /// Where the guest's pointer is (its hardware cursor's top left, clipping undone) on a
+    /// screen of `width` × `height`, or nil while no hardware cursor is shown. Emulation thread.
+    public var pointerPosition: (() -> (x: Int, y: Int, width: Int, height: Int)?)?
+    /// Pixels `point` has moved that the guest's pointer has not followed yet.
+    private var owedX = 0, owedY = 0
+    var steering = PointerSteering()
+
     /// Move the pointer 40 counts right and back, in two packets (thread-safe). With its display
     /// asleep, Mac OS X 10.4 wakes it only for pointer motion of 20 counts within 50 ms
     /// (IOHIDFamily-172.8 IOHIDSystem::relativePointerEventGated, kIOHIDRelativeTickleThresholdPixel),
@@ -195,6 +214,19 @@ public final class Cuda {
 
     private func autopollInput() {
         inputLock.lock(); defer { inputLock.unlock() }
+        if owedX != 0 || owedY != 0 || steering.sent != nil {
+            if let at = pointerPosition?() {
+                // Steer again only once the last counts have gone out.
+                if hostDX == 0 && hostDY == 0 {
+                    var owed = (x: owedX, y: owedY)
+                    if let counts = steering.next(at: at, owed: &owed) { hostDX = counts.dx; hostDY = counts.dy }
+                    (owedX, owedY) = owed
+                }
+            } else {
+                hostDX += owedX; hostDY += owedY
+                owedX = 0; owedY = 0; steering.sent = nil
+            }
+        }
         if !hostKeys.isEmpty {
             // Keyboard register 0: two transitions, bit 7 set = key up, 0xFF = none.
             let first = hostKeys.removeFirst()

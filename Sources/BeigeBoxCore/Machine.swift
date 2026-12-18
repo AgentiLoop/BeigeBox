@@ -264,6 +264,10 @@ public final class Machine {
         if card == .radeon7000 && radeon7000 == nil { try attachRadeon7000() }
         if card == .radeon7000AGP && radeon7000 == nil { try attachRadeon7000(agp: true) }
         displayCard = card
+        // The Radeon cards run Mac OS X (10.4), whose pointer acceleration the host can then
+        // undo (PointerCurve); other systems keep the plain counts.
+        cuda.pointerCurve = card == .radeon7000 || card == .radeon7000AGP
+            ? PointerCurve(resolution: ADBBus.extendedResolution, tracking: 0.3125) : nil
     }
 
     public var displayMemory: (pointer: UnsafeMutablePointer<UInt8>, size: Int) {

@@ -61,7 +61,7 @@ public final class Cuda {
         autopoll = false; oneSecondMode = 0; secondTimer = 0; pollTimer = 0; settle = nil
         adb = ADBBus()
         inputLock.lock()
-        hostKeys = []; heldKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; hostPX = 0; hostPY = 0; mouseButtons = 0; nudges = []
+        hostKeys = []; heldKeys = []; hostButtons = []; hostDX = 0; hostDY = 0; hostPX = 0; hostPY = 0; curveWait = 0; mouseButtons = 0; nudges = []
         inputLock.unlock()
         via.inputB = 0xFF
     }
@@ -197,6 +197,17 @@ public final class Cuda {
         inputLock.unlock()
     }
 
+    /// Mac OS X's acceleration of the extended mouse's reports. When set, host motion is one
+    /// guest pixel a point: each poll sends the report that moves the pointer furthest toward
+    /// the pixels still owed without passing them, as ../MacXT does for NeXTSTEP.
+    public var pointerCurve: PointerCurve?
+    /// Polls to skip before the next `pointerCurve` report. IOHIDSystem::relativePointerEventGated
+    /// (IOHIDFamily-172.8) rescales a report that comes less than a display frame after the
+    /// last by frame time over the time since the last posted move, or holds it for the next
+    /// one: measured, four 11 ms reports for 300 pixels moved 261. Every other poll (22 ms)
+    /// each report moves what PointerCurve says, as ../MacXT sends NeXTSTEP one every 16 ms.
+    private var curveWait = 0
+
     /// Move the pointer 40 counts right and back, in two packets (thread-safe). With its display
     /// asleep, Mac OS X 10.4 wakes it only for pointer motion of 20 counts within 50 ms
     /// (IOHIDFamily-172.8 IOHIDSystem::relativePointerEventGated, kIOHIDRelativeTickleThresholdPixel),
@@ -219,10 +230,20 @@ public final class Cuda {
                          + adb.mouseReport(dx: nudges.removeFirst(), dy: 0, buttons: mouseButtons))
         } else {
             let extended = adb.devices[1].handler == 4
-            let perPoint = Double(extended ? ADBBus.extendedResolution / 200 : 1)
-            let cx = Int(hostPX * perPoint), cy = Int(hostPY * perPoint)
-            hostPX -= Double(cx) / perPoint; hostPY -= Double(cy) / perPoint
-            hostDX += cx; hostDY += cy
+            if extended, let curve = pointerCurve {
+                if curveWait > 0 {
+                    curveWait -= 1
+                } else if let r = curve.report(toward: hostPX, hostPY, limit: 127) {
+                    hostPX -= r.x; hostPY -= r.y
+                    hostDX += r.dx; hostDY += r.dy
+                    curveWait = 1
+                }
+            } else {
+                let perPoint = Double(extended ? ADBBus.extendedResolution / 200 : 1)
+                let cx = Int(hostPX * perPoint), cy = Int(hostPY * perPoint)
+                hostPX -= Double(cx) / perPoint; hostPY -= Double(cy) / perPoint
+                hostDX += cx; hostDY += cy
+            }
             guard hostDX != 0 || hostDY != 0 || !hostButtons.isEmpty else { return }
             if !hostButtons.isEmpty { mouseButtons = hostButtons.removeFirst() }
             // The extended protocol carries ten-bit movements; 127 keeps the old 63-count

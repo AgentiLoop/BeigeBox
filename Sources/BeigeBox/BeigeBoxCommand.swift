@@ -1162,6 +1162,14 @@ struct BeigeBoxCommand {
                         scriptOtherButtons = c[0] == "rdown" ? 2 : 0
                         machine.cuda.mouse(dx: 0, dy: 0, buttons: (scriptButton ? 1 : 0) | scriptOtherButtons); scriptPC += 1; scriptWait = scriptClock + 3_000_000
                     case "keydown", "keyup": machine.cuda.key(UInt8(c[1], radix: 16) ?? 0, down: c[0] == "keydown"); scriptPC += 1; scriptWait = scriptClock + 2_000_000
+                    case "hrel": // host window motion in points, as the live window sends it
+                        machine.cuda.hostMouse(dx: Double(c[1]) ?? 0, dy: Double(c[2]) ?? 0, buttons: (scriptButton ? 1 : 0) | scriptOtherButtons)
+                        scriptPC += 1; scriptWait = scriptClock + 800_000
+                    case "pos": // the hardware cursor's position, for measuring the guest's pointer
+                        if let d = machine.displayState() {
+                            print("SCRIPT pos \(c.count > 1 ? c[1] : "") cycles \(cpu.elapsedCycles) cursor \(d.cursorVisible ? 1 : 0) x \(d.cursorLeft - d.cursorSkipX) y \(d.cursorTop - d.cursorSkipY)")
+                        }
+                        fflush(stdout); scriptPC += 1
                     case "snap":
                         print("SCRIPT snap \(c[1]) at \(cpu.retired / 1_000_000)M mouse v\(cpu.peek(0x830, width: 2) ?? 0) h\(cpu.peek(0x832, width: 2) ?? 0) IDE " + machine.heathrow.ide[0].commandCounts.sorted { $0.key < $1.key }.map { String(format: "%02Xx%d", $0.key, $0.value) }.joined(separator: " "))
                         screenshot(machine, c[1]); fflush(stdout); scriptPC += 1

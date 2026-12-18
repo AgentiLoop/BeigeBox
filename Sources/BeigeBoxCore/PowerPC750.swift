@@ -205,6 +205,12 @@ public final class PowerPC750 {
     /// throws it where the interpreter would have.
     var jitFault: Error?
     var jitCodeLow: UnsafeMutablePointer<UInt8>? = nil, jitCodeHigh: UnsafeMutablePointer<UInt8>? = nil
+    /// The write counter of the running block's RAM page (nil: the block is not in RAM), so
+    /// an instruction handed to the interpreter that rewrote it ends the block.
+    var jitCodeVersion: UnsafeMutablePointer<UInt32>? = nil
+    /// Set when an instruction handed to the interpreter from compiled code raised an
+    /// exception, which was then delivered: the block's run counts that attempt.
+    var jitDelivered = false
 
     /// Host memory of the instruction at the pc, found as the interpreter's fetch would find
     /// it but without running anything: nil when the pc is not word-aligned, the code is
@@ -266,18 +272,25 @@ public final class PowerPC750 {
             retired &+= 1
             return instruction
         } catch let interrupt as PPCInterrupt {
-            switch interrupt {
-            case .dsi(let address, let status): dar = address; dsisr = status; deliver(0x300, srr1Bits: 0, returnPC: start)
-            case .isi(let bits): deliver(0x400, srr1Bits: bits, returnPC: start)
-            case .alignment(let address, let status): dar = address; dsisr = status; deliver(0x600, srr1Bits: 0, returnPC: start)
-            case .program(let bits):
-                if bits & 0x80000 != 0 { illegalOpcodes[lastInstruction, default: 0] += 1 }
-                if stopOnIllegal && bits & 0x80000 != 0 { pc = start; throw stop(lastInstruction, "Illegal instruction") }
-                deliver(0x700, srr1Bits: bits, returnPC: start)
-            case .fpUnavailable: deliver(0x800, srr1Bits: 0, returnPC: start)
-            case .systemCall: retired &+= 1; deliver(0xC00, srr1Bits: 0, returnPC: start &+ 4)
-            }
+            try take(interrupt, at: start)
             return lastInstruction
+        }
+    }
+
+    /// What follows when `lastInstruction`, at `start`, raised `interrupt`: the exception is
+    /// delivered (or, if asked, an illegal instruction stops the emulator). Compiled code
+    /// that hands an instruction to the interpreter does the same.
+    func take(_ interrupt: PPCInterrupt, at start: UInt32) throws {
+        switch interrupt {
+        case .dsi(let address, let status): dar = address; dsisr = status; deliver(0x300, srr1Bits: 0, returnPC: start)
+        case .isi(let bits): deliver(0x400, srr1Bits: bits, returnPC: start)
+        case .alignment(let address, let status): dar = address; dsisr = status; deliver(0x600, srr1Bits: 0, returnPC: start)
+        case .program(let bits):
+            if bits & 0x80000 != 0 { illegalOpcodes[lastInstruction, default: 0] += 1 }
+            if stopOnIllegal && bits & 0x80000 != 0 { pc = start; throw stop(lastInstruction, "Illegal instruction") }
+            deliver(0x700, srr1Bits: bits, returnPC: start)
+        case .fpUnavailable: deliver(0x800, srr1Bits: 0, returnPC: start)
+        case .systemCall: retired &+= 1; deliver(0xC00, srr1Bits: 0, returnPC: start &+ 4)
         }
     }
 

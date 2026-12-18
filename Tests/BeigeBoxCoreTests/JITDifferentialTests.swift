@@ -46,7 +46,7 @@ final class JITDifferentialTests: XCTestCase {
         func here() -> Int { Int(Self.programAt) + code.count * 4 }
         while code.count < length {
             let base = UInt32(1 + random.below(2)), t = random.target(), s = random.any()
-            switch random.below(40) {
+            switch random.below(48) {
             case 0: code.append(d(14, t, random.below(3) == 0 ? 0 : random.any(), random.below(65536)))          // addi, li
             case 1: code.append(d(15, t, random.below(3) == 0 ? 0 : random.any(), random.below(65536)))          // addis, lis
             case 2: code.append(d(UInt32(24 + random.below(4)), s, t, random.below(65536)))                      // ori, oris, xori, xoris
@@ -98,7 +98,38 @@ final class JITDifferentialTests: XCTestCase {
                          d(36, 30, 0, here() + 4 * 4), d(14, 29, 29, 1), d(14, 29, 29, 1)]
             case 38: // a decrementer about to run out, with interrupts on
                 code += [d(14, 31, 0, 1 + random.below(40)), spr(467, 31, 22)]
-            default: code.append(19 << 26 | 150 << 1) // isync
+            case 39: code.append(19 << 26 | 150 << 1) // isync
+            // Instructions interpreted whole from inside a block (the handlers below skip
+            // the ones that fault, so that every kind of exception is met mid-block).
+            case 40: // lfs, lfsu, lfd, lfdu, stfs, stfsu, stfd, stfdu
+                let op = UInt32(48 + random.below(8))
+                code.append(d(op, UInt32(random.below(32)), base, op & 1 != 0 ? random.below(128) - 64 : random.below(0x1000) - 0x800))
+            case 41: // fadd, fsub, fmul, fdiv, fmadd, fcmpu, fctiwz, frsp, fmr, fneg, mffs, fadds, fmuls
+                let (a, b, c) = (UInt32(random.below(32)), UInt32(random.below(32)), UInt32(random.below(32)))
+                let rc = UInt32(random.below(4) == 0 ? 1 : 0)
+                let forms: [UInt32] = [
+                    63 << 26 | a << 21 | b << 16 | c << 11 | 21 << 1, 63 << 26 | a << 21 | b << 16 | c << 11 | 20 << 1,
+                    63 << 26 | a << 21 | b << 16 | c << 6 | 25 << 1, 63 << 26 | a << 21 | b << 16 | c << 11 | 18 << 1,
+                    63 << 26 | a << 21 | b << 16 | c << 11 | b << 6 | 29 << 1, 63 << 26 | UInt32(random.below(8)) << 23 | b << 16 | c << 11,
+                    63 << 26 | a << 21 | c << 11 | 15 << 1, 63 << 26 | a << 21 | c << 11 | 12 << 1,
+                    63 << 26 | a << 21 | c << 11 | 72 << 1, 63 << 26 | a << 21 | c << 11 | 40 << 1, 63 << 26 | a << 21 | 583 << 1,
+                    59 << 26 | a << 21 | b << 16 | c << 11 | 21 << 1, 59 << 26 | a << 21 | b << 16 | c << 6 | 25 << 1]
+                code.append(forms[random.below(forms.count)] | rc)
+            case 42: // lmw, stmw, sometimes misaligned
+                let offset = random.below(64) * 4 - 128 + (random.below(8) == 0 ? 2 : 0)
+                code.append(d(random.below(2) == 0 ? 46 : 47, UInt32(20 + random.below(12)), base, offset))
+            case 43: // lwarx then stwcx., or stwcx. alone
+                if random.below(2) == 0 { code.append(x(t, base, 3, 20)) }
+                code.append(x(s, base, 3, 150, rc: 1))
+            case 44: // sc, an unconditional trap, an illegal word, lswi/stswi
+                code.append([17 << 26 | 2, x(31, 0, 0, 4), 0, x(24, base, 5, 597), x(24, base, 7, 725)][random.below(5)])
+            case 45: // mfmsr, then flip FP or EE and mtmsr
+                code += [x(30, 0, 0, 83), d(26, 30, 30, random.below(2) == 0 ? 0x2000 : 0x8000), x(30, 0, 0, 146)]
+            case 46: // dcbz, dcbf, dcbst, icbi, dcbt
+                code.append(x(0, base, 3, [1014, 86, 54, 982, 278][random.below(5)]))
+            default: // mfsprg/mtsprg, mfsr, mfdec
+                code.append([spr(339, t, 272 + UInt32(random.below(4))), spr(467, s, 272 + UInt32(random.below(4))),
+                             x(t, UInt32(random.below(16)), 0, 595), spr(339, t, 22)][random.below(4)])
             }
         }
         code += [UInt32](repeating: 0x6000_0000, count: 4) // nops for a last branch to land on
@@ -116,6 +147,18 @@ final class JITDifferentialTests: XCTestCase {
         for offset in stride(from: 0x38000, to: 0x50000, by: 4) { try machine.bus.write(UInt32(offset), value: random.word()) }
         for (index, word) in code.enumerated() { try machine.bus.write(Self.programAt + UInt32(index * 4), value: word) }
         try machine.bus.write(0x900, value: 19 << 26 | 50 << 1) // the decrementer's handler: rfi
+        try machine.bus.write(0xC00, value: 19 << 26 | 50 << 1) // sc's: rfi (to the next instruction)
+        // DSI, alignment and program exceptions: skip the instruction (srr0 += 4), using r30.
+        for vector: UInt32 in [0x300, 0x600, 0x700] {
+            for (k, word) in ([spr(339, 30, 26), d(14, 30, 30, 4), spr(467, 30, 26), 19 << 26 | 50 << 1] as [UInt32]).enumerated() {
+                try machine.bus.write(vector + UInt32(k * 4), value: word)
+            }
+        }
+        // Floating point unavailable: turn it on (srr1 |= FP) and run the instruction again.
+        for (k, word) in ([spr(339, 30, 27), d(24, 30, 30, 0x2000), spr(467, 30, 27), 19 << 26 | 50 << 1] as [UInt32]).enumerated() {
+            try machine.bus.write(0x800 + UInt32(k * 4), value: word)
+        }
+        for index in 0..<32 { machine.cpu.fpr[index] = UInt64(random.word()) << 32 | UInt64(random.word()) }
         if translated {
             // One block translation over the first 256 MiB for code and for data.
             machine.cpu.ibat = [0x0000_1FFE, 0x0000_0002] + [UInt32](repeating: 0, count: 6)
@@ -416,6 +459,9 @@ final class JITDifferentialTests: XCTestCase {
         for index in 0..<32 { check("r\(index)", p.gpr[index], q.gpr[index]) }
         check("pc", p.pc, q.pc); check("cr", p.cr, q.cr); check("xer", p.xer, q.xer)
         check("lr", p.lr, q.lr); check("ctr", p.ctr, q.ctr); check("msr", p.msr, q.msr)
+        for index in 0..<32 { check("f\(index)", p.fpr[index], q.fpr[index]) }
+        check("fpscr", p.fpscr, q.fpscr); check("sprg", p.sprg, q.sprg); check("dar", p.dar, q.dar)
+        check("exceptions", p.exceptionCounts, q.exceptionCounts)
         check("srr0", p.srr0, q.srr0); check("srr1", p.srr1, q.srr1)
         check("retired", p.retired, q.retired); check("attempted", p.attemptedSteps, q.attemptedSteps)
         check("cycles", p.elapsedCycles, q.elapsedCycles); check("time base", p.timeBase, q.timeBase)
@@ -546,8 +592,8 @@ final class JITDifferentialTests: XCTestCase {
     }
     func testNativeCRMovesAndLogicAcrossEveryOperand() throws {
         #if arch(arm64)
-        let interpreted = try machine([0, 0, 0], seed: 1, translated: false, compiled: false)
-        let compiled = try machine([0, 0, 0], seed: 1, translated: false, compiled: true)
+        let interpreted = try machine([0, 0, 0x4800_0000], seed: 1, translated: false, compiled: false)
+        let compiled = try machine([0, 0, 0x4800_0000], seed: 1, translated: false, compiled: true)
         guard compiled.compilesBlocks else { throw XCTSkip("no block compiler on this host") }
         let fallback: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> Void = { raw, instruction, pc in
             let cpu = Unmanaged<PowerPC750>.fromOpaque(raw).takeUnretainedValue()
@@ -557,6 +603,8 @@ final class JITDifferentialTests: XCTestCase {
         }
         UnsafeMutableRawPointer(compiled.cpu.state + JITEngine.helperSlot)
             .storeBytes(of: unsafeBitCast(fallback, to: UInt.self), toByteOffset: 16, as: UInt.self)
+        // A branch after the two instructions keeps the blocks short: tens of thousands of
+        // them are compiled, and a full code buffer would interpret one instead.
         func check(_ instruction: UInt32, values: [UInt32]) throws -> Bool {
             for machine in [interpreted, compiled] {
                 try machine.bus.write(Self.programAt, value: instruction)

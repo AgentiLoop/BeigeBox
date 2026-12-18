@@ -27,10 +27,12 @@ import Darwin
 // - Loads and stores go through helpers that use the interpreter's own translation and bus
 //   code. One that faults leaves the block with the pc at that instruction and nothing of
 //   it done; the interpreter then runs it and takes the exception.
-// - Only instructions that cannot change how code is fetched or interrupts are taken are
-//   compiled. The commonest get their own code; other register-only instructions are run
-//   by calling the interpreter's `execute` for that one instruction; everything else ends
-//   the block before it and is interpreted.
+// - Every instruction can be part of a block. The commonest get their own code; other
+//   register-only instructions are run by calling the interpreter's `execute` for that one
+//   instruction; everything else (floating point, multiple and string moves, lwarx/stwcx.,
+//   cache, segment, TLB and special registers, sc and rfi) is interpreted whole from inside
+//   the block, exceptions included. Those that change the msr, address translation, the
+//   decrementer or the pc end the block after them.
 
 #if arch(arm64)
 
@@ -150,6 +152,9 @@ private let jitTimeBaseEntry: @convention(c) (UnsafeMutableRawPointer, UInt32) -
         return UInt32(truncatingIfNeeded: index & 0x1_0000 != 0 ? cpu.timeBase >> 32 : cpu.timeBase)
     }
 }
+private let jitInterpretEntry: @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32, UInt32) -> UInt32 = { raw, instruction, pc, index in
+    processor(raw) { $0.jitInterpret(instruction, at: pc, index: Int(index)) }
+}
 
 extension PowerPC750 {
     /// Turn the block compiler on. False (and nothing changes) when the host gives no
@@ -164,6 +169,8 @@ extension PowerPC750 {
         let helpers = UnsafeMutableRawPointer(state + JITEngine.helperSlot)
         helpers.storeBytes(of: unsafeBitCast(jitLoadEntry, to: UInt.self), toByteOffset: 0, as: UInt.self)
         helpers.storeBytes(of: unsafeBitCast(jitStoreEntry, to: UInt.self), toByteOffset: 8, as: UInt.self)
+
+        helpers.storeBytes(of: unsafeBitCast(jitInterpretEntry, to: UInt.self), toByteOffset: JITEngine.interpretHelper - JITEngine.loadHelper, as: UInt.self)
         helpers.storeBytes(of: unsafeBitCast(jitExecuteEntry, to: UInt.self), toByteOffset: 16, as: UInt.self)
         helpers.storeBytes(of: unsafeBitCast(jitTimeBaseEntry, to: UInt.self), toByteOffset: 24, as: UInt.self)
         jit = engine
@@ -252,6 +259,31 @@ extension PowerPC750 {
             return 1
         }
     }
+
+    /// An instruction compiled code hands to the interpreter whole, with everything `step`
+    /// would do around it: floating point, the string and multiple-word moves, the
+    /// reservation pair, cache and supervisor instructions, and the invalid forms. Guest
+    /// time is brought up to it first (it may reach a device or read the decrementer).
+    /// 0: done, the block goes on. 1: it raised an exception, now delivered (the pc is the
+    /// handler's), or met a stop (`jitFault`; the pc is its own): the block ends before it.
+    /// 2: done, but it wrote into the running block's page, so the block ends after it.
+    func jitInterpret(_ instruction: UInt32, at start: UInt32, index: Int) -> UInt32 {
+        pc = start
+        lastInstruction = instruction
+        jitSync(index + 1)
+        let version = jitCodeVersion?.pointee
+        do {
+            try execute(instruction)
+        } catch let interrupt as PPCInterrupt {
+            do { try take(interrupt, at: start); jitDelivered = true } catch { jitFault = error }
+            return 1
+        } catch {
+            pc = start
+            jitFault = error
+            return 1
+        }
+        return jitCodeVersion?.pointee == version ? 0 : 2
+    }
 }
 
 /// The compiled blocks of one processor and the memory they live in.
@@ -263,6 +295,8 @@ final class JITEngine {
     /// Word index of the four helper addresses (load, store, execute, time base).
     static let helperSlot = 40
     static let loadHelper = helperSlot * 4, storeHelper = loadHelper + 8, executeHelper = loadHelper + 16, timeBaseHelper = loadHelper + 24
+    /// The helper that interprets one instruction whole (`jitInterpret`), at word 52.
+    static let interpretHelper = loadHelper + 48
 
     // One slot per block, found by the host address of its first instruction and the guest
     // address it runs at: those two, the first word it was compiled from, how many
@@ -398,15 +432,20 @@ final class JITEngine {
         cpu.jitSynced = 0
         cpu.jitCodeLow = host
         cpu.jitCodeHigh = host + count * 4
+        cpu.jitCodeVersion = page
         let block = unsafeBitCast(entry, to: (@convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutableRawPointer, UInt32) -> UInt32).self)
         let done = Int(block(cpu.state, Unmanaged.passUnretained(cpu).toOpaque(), UInt32(limit)))
         if done > cpu.jitSynced { cpu.skipTime(done - cpu.jitSynced) }
         // A stop was met in instruction `done`: the interpreter would have counted the
-        // attempt and its cycle (which the device access already brought time up to).
-        cpu.countCompiled(done, attempted: cpu.jitFault == nil ? done : done + 1)
+        // attempt and its cycle (which the device access already brought time up to). So
+        // it would for an exception raised there, which the block has delivered already:
+        // that attempt is part of what was done.
+        let delivered = cpu.jitDelivered
+        cpu.jitDelivered = false
+        cpu.countCompiled(done, attempted: cpu.jitFault == nil && !delivered ? done : done + 1)
         runs &+= 1
         instructions &+= UInt64(done)
-        return done
+        return delivered ? done + 1 : done
     }
 
     // MARK: - Compiling
@@ -417,6 +456,8 @@ final class JITEngine {
         /// A store's stub: the register `ea` is written back to when the store was done
         /// and the block has to end after it (-1: no update), or nil for a load's stub.
         let update: Int?
+        /// An interpreted instruction's stub: the helper has put the pc in place already.
+        var interpreted = false
     }
 
     private func compile(_ slot: UnsafeMutablePointer<Slot>, host: UnsafeMutablePointer<UInt8>, pc: UInt32) {
@@ -487,7 +528,14 @@ final class JITEngine {
         }
         for stub in stubs {
             a.bind(stub.label)
-            if let update = stub.update {
+            if stub.interpreted {
+                // The helper said 1 (ended before it) or 2 (done: end after it).
+                a.cmpImm(0, 2)
+                a.movImm(0, UInt32(stub.index))
+                a.movImm(8, UInt32(stub.index + 1))
+                a.csel(0, 8, 0, ARM64Assembler.eq)
+                a.b(leave)
+            } else if let update = stub.update {
                 // The store helper said 1 (not done: interpret it) or 2 (done: end here).
                 let done = a.label()
                 a.cmpImm(0, 1)
@@ -1036,7 +1084,7 @@ final class JITEngine {
                 a.cmpReg(8, 9)
                 setField(&a, d >> 2, signed: xo == 0)
                 return true
-            case 598, 854: return true // sync, eieio
+            case 598, 854, 246, 278: return true // sync, eieio, dcbtst, dcbt
             case 23, 55, 87, 119, 279, 311, 343, 375: // lwzx, lbzx, lhzx, lhax and their update forms
                 let update = xo & 32 != 0
                 if update && (ra == 0 || ra == d) { return nil }
@@ -1068,13 +1116,43 @@ final class JITEngine {
             }
         default: break
         }
-        guard Self.registerOnly(i) else { return nil }
+        guard Self.registerOnly(i) else {
+            // Everything else is interpreted from inside the block, one instruction at a time.
+            var stub = Stub(label: a.label(), index: index, pc: pc, update: nil)
+            stub.interpreted = true
+            stubs.append(stub)
+            a.movX(0, 20)
+            a.movImm(1, i)
+            a.movImm(2, pc)
+            a.movImm(3, UInt32(index))
+            a.ldrX(16, 19, Self.interpretHelper)
+            a.blr(16)
+            a.cbnz(0, stub.label)
+            guard Self.changesFetching(i) else { return true }
+            // Where the pc goes next, and whether interrupts may be taken, is decided anew:
+            // the helper left the pc in place.
+            a.movImm(0, UInt32(index + 1))
+            a.b(leave)
+            return false
+        }
         a.movX(0, 20)
         a.movImm(1, i)
         a.movImm(2, pc)
         a.ldrX(16, 19, Self.executeHelper)
         a.blr(16)
         return true
+    }
+
+    /// Instructions after which a block may not go on: they change the msr, the address
+    /// translation or the decrementer (any mtspr but the three compiled above), or the pc
+    /// (sc, rfi).
+    private static func changesFetching(_ i: UInt32) -> Bool {
+        switch i >> 26 {
+        case 17: return true
+        case 19: return (i >> 1) & 1023 == 50
+        case 31: return [146, 210, 242, 306, 370, 467].contains((i >> 1) & 1023)
+        default: return false
+        }
     }
 }
 
